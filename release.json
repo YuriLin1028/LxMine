@@ -1,45 +1,45 @@
 {
-  "tag_name": "v1.3.1",
-  "html_url": "https://github.com/YuriLin1028/LxMine/releases/tag/v1.3.1",
-  "published_at": "2026-11-25T04:09:21Z",
-  "body": "## LxMine v1.3.1 更新日志\n\n### 全端新增与核心升级\n- **局域网同步新增「设备信任圈」与「信任圈成员互通」开关**：仅已信任设备可收发手动与自动同步，支持 6 位验证码配对、双向撤销确认与独立 128 位配对令牌；开启「信任圈成员互通」后，新设备配对加入时可安全自动互通原圈内其余设备（离线设备进入 7 天待补发队列），关闭时仅单点配对；同步发送入口统一收敛至信任设备板块，并修正设备数量统计。\n- **修复导入 `.lxmc` 收藏歌单文件不显示的问题（#3 / #4）**：三端通过「曲库 → 导入歌单」导入名为「我的收藏 / 我喜欢的」的 `.lxmc` 或 JSON 歌单时，不再被强制吞并或隐藏，恢复与 `v1.2.1` 一致的独立歌单卡片显示；同时启动自动恢复 `v1.3.0` 阶段已导入但被隐藏的历史歌单。\n- **批量收藏与播控打磨**：三端新增批量收藏到指定歌单 / 新建歌单、「下一首播放」图标对齐、Android 桌面悬浮歌词及 Folia 3D 舞台稳定性优化。\n\n### 平台重点修复\n- **Windows**：彻底修复应用内在线静默更新覆盖自定义安装目录失败及中文用户名路径乱码的恶性 Bug（修复 NSIS `installer.nsh` 寄存器覆盖与 `/D=` 解析、为 `apply-update.ps1` 写入 UTF-8 BOM、增加进程退出轮询与版本回执核验，静默失败自动回退可视化安装向导）。\n- **Android**：全量同步设备信任圈、成员互通（含拉取通道担保补发）、`.lxmc` 收藏歌单导入修复与桌面悬浮歌词。\n- **HarmonyOS（手机 / 平板 / PC 2in1 / HiCar）**：全量同步设备信任圈、成员互通与 `.lxmc` 导入修复；Store 邀测版（`com.lxmine.player`，`versionCode 1310001`）仅走华为应用市场邀请测试分发。\n\n### 华为应用市场邀请测试（HarmonyOS 手机 / 平板 / PC 2in1 推荐）\n- 邀测链接：https://appgallery.huawei.com/link/invite-test-wap?taskId=cb0477c12f7f41de8b3af93a13bb9483&invitationCode=1Klp9jEJXOp\n- 本轮测试至：**2027-02-22 23:02（北京时间）**（邀请码有效至 2026-12-16 12:46）\n- 所有公开安装包均不含任何内置音源（`BadSources = 0`），音源由用户自行导入。\n",
+  "tag_name": "v1.3.4",
+  "html_url": "https://github.com/YuriLin1028/LxMine/releases/tag/v1.3.4",
+  "published_at": "2026-11-30T04:11:33Z",
+  "body": "## LxMine v1.3.4 更新日志\n\n### 全端新增与体验升级\n- **多设备协同声场（Beta）**：同一局域网（含手机热点）内支持 Windows、Android 与 HarmonyOS 手机/平板/PC 跨端组建多设备立体声场，自由分配左右声道与位置分组；内置时钟校准、成员进度手动微调、中途加入自动对齐，解散声场后被控端自动恢复本机音源解析与独立播放。\n- **音乐漫游电台**：播放详情页与首页快捷区新增「音乐漫游」，结合收藏、播放历史与当前歌曲自动续播相似曲目。\n- **不喜欢歌曲与屏蔽歌手**：支持将单曲标记为「不喜欢」或直接「屏蔽该歌手」，立即跳过并在后续漫游、每日推荐与自动切歌中过滤（可在设置中随时查看或恢复）。\n- **自定义曲库卡片样式（DIY）**：曲库顶部新增卡片样式自定义面板，支持调整比例、圆角、封面布局与背景氛围。\n- **歌单与队列拖动排序**：三端统一支持长按拖动排序，调整歌单与播放队列顺序更顺手。\n\n### 重点稳定性与平台修复\n- **全端歌词与闪退专项修复**：\n  - 修复长时间播放或切歌过程中，歌词偶发消失（需手动拖动底部进度条才恢复）的渲染与时间轴同步问题；\n  - 集中排查并修复切后台播放、导入大型 `.lxmc` / 在线歌单、快速切页、锁屏播控及弱网环境下的多处闪退与卡死。\n- **Windows**：彻底修复 Windows 11 24H2 / 25H2 下应用内自动更新无法覆盖安装的问题（改用独立桌面上下文启动与 `ready.flag` 握手协议，完整保留自定义安装目录检测、SHA-256 校验与版本回执防死循环）；同步修复导入歌单/切歌白屏与首页快捷胶囊体验。\n  > 提示：当前处于 `v1.3.1` 及更早版本的 Windows 用户，请先手动下载安装本次 `LxMine-1.3.4-Setup.exe` 一次，此后后续版本即可正常使用应用内一键自动更新。\n- **Android**：全量同步协同声场、音乐漫游、不喜欢/屏蔽、曲库 DIY 与拖动排序；强化后台播放服务与媒体通知稳定性，优化桌面悬浮歌词与车机蓝牙歌词。\n- **HarmonyOS（手机 / 平板 / PC 2in1 / HiCar）**：全量同步上述新功能与歌词/闪退修复；Store 邀测版（`com.lxmine.player`，`versionCode 1340000`）纯走华为应用市场邀请测试分发，HiCar 兼容版（`cn.migu.music`）继续通过下方未签名 HAP 分发。\n\n### 华为应用市场邀请测试（HarmonyOS 手机 / 平板 / PC 2in1 推荐）\n- 邀测链接：https://appgallery.huawei.com/link/invite-test-wap?taskId=8ea072f9b34bcb57df196ca1059968a1&invitationCode=1Klp9jEJXOp\n- 本轮测试至：**2027-02-28 00:00（北京时间）**（邀请码有效至 **2026-12-16 12:46**）\n- 所有公开安装包均不含任何内置音源（`BadSources = 0`），音源由用户自行导入。",
   "draft": false,
   "prerelease": false,
   "assets": [
     {
-      "name": "LxMine-1.3.1-Android.apk",
-      "size": 33453170,
-      "browser_download_url": "https://github.com/YuriLin1028/LxMine/releases/download/v1.3.1/LxMine-1.3.1-Android.apk",
-      "digest": "sha256:210bd933a1604154d064c89ae70214709c8cb0c129dee2eac1dff6a7d084e0d5",
-      "updated_at": "2026-11-25T04:08:27Z"
+      "name": "LxMine-1.3.4-Android.apk",
+      "size": 33707498,
+      "browser_download_url": "https://github.com/YuriLin1028/LxMine/releases/download/v1.3.4/LxMine-1.3.4-Android.apk",
+      "digest": "sha256:6fa8afdbb23a69d384a22b5c335b0c05922440a5c48f6c7b5f2edc404e8fff4e",
+      "updated_at": "2026-11-30T04:11:05Z"
     },
     {
-      "name": "LxMine-1.3.1-HiCar-unsigned.hap",
-      "size": 26051063,
-      "browser_download_url": "https://github.com/YuriLin1028/LxMine/releases/download/v1.3.1/LxMine-1.3.1-HiCar-unsigned.hap",
-      "digest": "sha256:a3375a631bdc55b6ad4ff0073d4e47f63915f77d5269fefecad1f9166681eef0",
-      "updated_at": "2026-11-25T04:08:22Z"
+      "name": "LxMine-1.3.4-HiCar-unsigned.hap",
+      "size": 27139295,
+      "browser_download_url": "https://github.com/YuriLin1028/LxMine/releases/download/v1.3.4/LxMine-1.3.4-HiCar-unsigned.hap",
+      "digest": "sha256:ba06d3b097eae6dc55659bfaebae6506a8840e73f628b0965639df75b6c93232",
+      "updated_at": "2026-11-30T04:11:00Z"
     },
     {
-      "name": "LxMine-1.3.1-Portable.exe",
-      "size": 110227280,
-      "browser_download_url": "https://github.com/YuriLin1028/LxMine/releases/download/v1.3.1/LxMine-1.3.1-Portable.exe",
-      "digest": "sha256:c8d56399fd43ddd78503bde7b51dcbad1df00ed859bfcd4b94fa7a2e537f91f6",
-      "updated_at": "2026-11-25T04:09:13Z"
+      "name": "LxMine-1.3.4-Portable.exe",
+      "size": 110290527,
+      "browser_download_url": "https://github.com/YuriLin1028/LxMine/releases/download/v1.3.4/LxMine-1.3.4-Portable.exe",
+      "digest": "sha256:3b9f85d2944e283396126af32c20b9938e10dfeb92bb710e4bdd8c84d0d3c27e",
+      "updated_at": "2026-11-30T04:11:30Z"
     },
     {
-      "name": "LxMine-1.3.1-Setup.exe",
-      "size": 124691743,
-      "browser_download_url": "https://github.com/YuriLin1028/LxMine/releases/download/v1.3.1/LxMine-1.3.1-Setup.exe",
-      "digest": "sha256:a862d94058f66a6e999e33fd012bc52dbc3398a7a617a8edf69330401e970936",
-      "updated_at": "2026-11-25T04:09:19Z"
+      "name": "LxMine-1.3.4-Setup.exe",
+      "size": 124767923,
+      "browser_download_url": "https://github.com/YuriLin1028/LxMine/releases/download/v1.3.4/LxMine-1.3.4-Setup.exe",
+      "digest": "sha256:abe7b9a6a72e40d72f76b7f6ec0e773752fbd8499726e03fd67085ee7eae74a4",
+      "updated_at": "2026-11-30T04:11:32Z"
     },
     {
       "name": "SHA256SUMS.txt",
       "size": 370,
-      "browser_download_url": "https://github.com/YuriLin1028/LxMine/releases/download/v1.3.1/SHA256SUMS.txt",
-      "digest": "sha256:6e71d0fde846f20cb3eb3e9ebc66586183f353828d7428e4dd542a88d34b0a0e",
-      "updated_at": "2026-11-25T04:07:57Z"
+      "browser_download_url": "https://github.com/YuriLin1028/LxMine/releases/download/v1.3.4/SHA256SUMS.txt",
+      "digest": "sha256:3ea3e97ece75a5a34eb19650e1e807034fdbfc502da4c49af19402d329a4f106",
+      "updated_at": "2026-11-30T04:10:32Z"
     }
   ]
 }
