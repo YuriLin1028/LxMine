@@ -35,7 +35,7 @@ export struct CatalogueResults {
             Text(item.kind === 'songlist' ? '导入' : item.song ? '播放' : '查看').fontSize(13).fontColor(MUTED)
           }.width('100%').padding({ top: 12, bottom: 12 }).onClick(() => this.onOpen(item))
         }
-      }, (item: CatalogueEntity) => `${item.source}:${item.kind}:${item.id}`)
+      }, (item: CatalogueEntity, index: number) => `${item.source}:${item.kind}:${item.id}#${index}`)
       if (this.hasMore) { ListItem() { Button(this.loading ? '加载中…' : '加载更多').attributeModifier(musicButtonPress).buttonStyle(ButtonStyleMode.TEXTUAL).fontColor(ACCENT).backgroundColor(Color.Transparent).enabled(!this.loading).onClick(() => this.onMore()) } }
     }.width('100%').height('100%').contentStartOffset(this.contentTop).contentEndOffset(180).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).fadingEdge(false)
       .onDidScroll((offset: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.scroller.currentOffset().yOffset); })

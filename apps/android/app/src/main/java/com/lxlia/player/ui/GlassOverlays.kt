@@ -78,6 +78,7 @@ import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
+import kotlinx.coroutines.launch
 import kotlin.math.hypot
 
 /**
@@ -139,8 +140,13 @@ val LocalRootGlassOverlay = staticCompositionLocalOf { GlassOverlayState() }
 
 class GlassMenuTrigger(val modifier: Modifier, val show: () -> Unit)
 
+private class MenuAnchorHolder {
+    var coords: androidx.compose.ui.layout.LayoutCoordinates? = null
+}
+
 /**
- * 给按钮挂一个液态玻璃锚点菜单：记录锚点位置，点击时把菜单交给根部的 [GlassOverlayHost]。
+ * 给按钮挂一个液态玻璃锚点菜单：仅保存节点引用，滚动期零坐标遍历与零 State 写入，
+ * 真正点击/长按呼出时才按需计算窗口位置并交给根部 [GlassOverlayHost]。
  */
 @Composable
 fun rememberGlassMenuTrigger(
@@ -149,17 +155,16 @@ fun rememberGlassMenuTrigger(
 ): GlassMenuTrigger {
     val overlay = LocalGlassOverlay.current
     val latestItems = rememberUpdatedState(items)
-    var anchor by remember { mutableStateOf(Rect.Zero) }
-    val modifier = remember {
+    val holder = remember { MenuAnchorHolder() }
+    val modifier = remember(holder) {
         Modifier.onGloballyPositioned { coordinates ->
-            if (coordinates.isAttached) {
-                anchor = coordinates.boundsInWindow()
-            }
+            holder.coords = coordinates
         }
     }
-    return remember(overlay, modifier, widthDp) {
+    return remember(overlay, modifier, widthDp, holder) {
         GlassMenuTrigger(modifier) {
-            overlay.showMenu(anchor, latestItems.value(), widthDp)
+            val rect = holder.coords?.takeIf { it.isAttached }?.let { runCatching { it.boundsInWindow() }.getOrNull() } ?: Rect.Zero
+            overlay.showMenu(rect, latestItems.value(), widthDp)
         }
     }
 }
@@ -404,39 +409,14 @@ fun Modifier.offsetPx(x: Float, y: Float): Modifier = this.then(
 )
 
 /**
- * 原地顶部渐进淡出：配合同层的 [layerBackdrop] 与上方 [TopProgressiveBlur]，
- * 让顶部滚动内容被真正的渐进模糊像素无缝替代，彻底消除深色不透明遮罩与清晰文字重影，
- * 同时底部完全不做遮罩（严格对齐鸿蒙「上模糊、下穿透」）。
+ * 顶部单向渐进模糊由上方 [TopProgressiveBlur] 独立完成（底部完全不做遮罩，严格对齐鸿蒙「上模糊、下穿透」）；
+ * 不再对下方整屏内容容器额外开启全屏 [CompositingStrategy.Offscreen]，彻底消除滚动期双倍全屏离屏 FBO 开销。
  */
-fun Modifier.topProgressiveFade(blurHeightDp: Float): Modifier =
-    if (blurHeightDp <= 0f || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-        this
-    } else {
-        this
-            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-            .drawWithContent {
-                drawContent()
-                val h = blurHeightDp.dp.toPx().coerceAtMost(size.height)
-                if (h > 1f) {
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            0.00f to Color.Transparent,
-                            0.46f to Color.White.copy(alpha = 0.14f),
-                            0.76f to Color.White.copy(alpha = 0.68f),
-                            1.00f to Color.White,
-                            startY = 0f,
-                            endY = h,
-                        ),
-                        size = Size(size.width, h),
-                        blendMode = BlendMode.DstIn,
-                    )
-                }
-            }
-    }
+fun Modifier.topProgressiveFade(@Suppress("UNUSED_PARAMETER") blurHeightDp: Float): Modifier = this
 
 /**
  * 顶部单向渐进模糊层（仅上模糊，绝无底部模糊遮罩）：
- * 采样下方 [backdrop] 的清晰画面做强雾化并由上到下渐隐至透明，只保留极轻通透底色以衬托标题可读性。
+ * 采样下方 [backdrop] 的清晰画面做轻盈渐进雾化，顶部实心雾化区完全替代下层清晰字形避免重影，向下自然过渡至通透。
  */
 @Composable
 internal fun TopProgressiveBlur(
@@ -446,18 +426,18 @@ internal fun TopProgressiveBlur(
 ) {
     val light = AppAppearance.light
     val scrimTop = when {
-        sheetMode && light -> Color(0x40E5E8EC)
-        sheetMode -> Color(0x3D101215)
-        light -> Color(0x46DCE0E5)
-        else -> Color(0x40151619)
+        sheetMode && light -> Color(0x46E5E8EC)
+        sheetMode -> Color(0x42101215)
+        light -> Color(0x4ADCE0E5)
+        else -> Color(0x45151619)
     }
     val scrimMid = when {
-        sheetMode && light -> Color(0x16E5E8EC)
-        sheetMode -> Color(0x14101215)
-        light -> Color(0x16DCE0E5)
-        else -> Color(0x14151619)
+        sheetMode && light -> Color(0x18E5E8EC)
+        sheetMode -> Color(0x16101215)
+        light -> Color(0x18DCE0E5)
+        else -> Color(0x16151619)
     }
-    val blurDp = if (sheetMode) 18.dp else 20.dp
+    val blurDp = if (sheetMode) 13.dp else 14.dp
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         Box(
             Modifier
@@ -469,8 +449,8 @@ internal fun TopProgressiveBlur(
                     drawRect(
                         Brush.verticalGradient(
                             0.00f to Color.White,
-                            0.48f to Color.White.copy(alpha = 0.90f),
-                            0.78f to Color.White.copy(alpha = 0.36f),
+                            0.54f to Color.White,
+                            0.78f to Color.White.copy(alpha = 0.48f),
                             1.00f to Color.Transparent,
                         ),
                         blendMode = BlendMode.DstIn,
@@ -571,11 +551,27 @@ fun GlassDialog(
 ) {
     val rootOverlay = LocalRootGlassOverlay.current
     val currentOnDismiss by rememberUpdatedState(onDismiss)
-    GlassModalPortal(dismissible = dismissible, onDismiss = { currentOnDismiss() }) {
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val appear = remember { Animatable(0f) }
+    var dismissing by remember { mutableStateOf(false) }
+    val dismissAnimated: () -> Unit = {
+        if (!dismissing) {
+            dismissing = true
+            scope.launch {
+                runCatching {
+                    appear.animateTo(
+                        0f,
+                        androidx.compose.animation.core.tween(160, easing = androidx.compose.animation.core.FastOutLinearInEasing),
+                    )
+                }
+                currentOnDismiss()
+            }
+        }
+    }
+    GlassModalPortal(dismissible = dismissible, onDismiss = dismissAnimated) {
         val maxDialogHeight = (LocalConfiguration.current.screenHeightDp * 0.86f).dp
-        val appear = remember { Animatable(0f) }
         LaunchedEffect(Unit) {
-            appear.animateTo(1f, spring(dampingRatio = 0.84f, stiffness = 500f))
+            appear.animateTo(1f, spring(dampingRatio = 0.88f, stiffness = 520f))
         }
         Box(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.Center) {
             Box(
@@ -583,7 +579,7 @@ fun GlassDialog(
                     .fillMaxSize()
                     .background(if (AppAppearance.light) Color(0x3D000000) else Color(0x66000000))
                     .graphicsLayer { alpha = appear.value }
-                    .scrimDismissPointer(dismissible = dismissible) { currentOnDismiss() },
+                    .scrimDismissPointer(dismissible = dismissible, onDismiss = dismissAnimated),
             )
             GlassSurface(
                 modifier = modifier
@@ -638,15 +634,31 @@ fun GlassSheet(
 ) {
     val rootOverlay = LocalRootGlassOverlay.current
     val currentOnDismiss by rememberUpdatedState(onDismiss)
-    GlassModalPortal(dismissible = true, onDismiss = { currentOnDismiss() }) {
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val appear = remember { Animatable(0f) }
+    var dismissing by remember { mutableStateOf(false) }
+    val dismissAnimated: () -> Unit = {
+        if (!dismissing) {
+            dismissing = true
+            scope.launch {
+                runCatching {
+                    appear.animateTo(
+                        0f,
+                        androidx.compose.animation.core.tween(175, easing = androidx.compose.animation.core.FastOutLinearInEasing),
+                    )
+                }
+                currentOnDismiss()
+            }
+        }
+    }
+    GlassModalPortal(dismissible = true, onDismiss = dismissAnimated) {
         val density = LocalDensity.current
         val screenHeightDp = LocalConfiguration.current.screenHeightDp
         val maxSheetHeight = (screenHeightDp * 0.86f).dp
         val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        val slidePx = with(density) { 28.dp.toPx() }
-        val appear = remember { Animatable(0f) }
+        val slidePx = with(density) { 72.dp.toPx() }
         LaunchedEffect(Unit) {
-            appear.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 460f))
+            appear.animateTo(1f, spring(dampingRatio = 0.90f, stiffness = 500f))
         }
         val shape = if (wide) {
             RoundedCornerShape(28.dp)
@@ -664,7 +676,7 @@ fun GlassSheet(
                     .fillMaxSize()
                     .background(if (AppAppearance.light) Color(0x3D000000) else Color(0x66000000))
                     .graphicsLayer { alpha = appear.value }
-                    .scrimDismissPointer(dismissible = true) { currentOnDismiss() },
+                    .scrimDismissPointer(dismissible = true, onDismiss = dismissAnimated),
             )
             GlassSurface(
                 modifier = modifier

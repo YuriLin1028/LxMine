@@ -540,7 +540,7 @@ export class PlayerService {
               }
             }, 1200);
           }
-          player.seek(seekTarget, media.SeekMode.SEEK_CLOSEST);
+          try { player.seek(seekTarget, media.SeekMode.SEEK_CLOSEST); } catch (_) { startPlayNow(); }
         } else {
           startPlayNow();
         }
@@ -1020,7 +1020,7 @@ export class PlayerService {
       if (requestId !== this.requestId) return;
       await player.reset();
       if (requestId !== this.requestId) return;
-      if (this.localFile) { fileIo.closeSync(this.localFile); this.localFile = null; }
+      if (this.localFile) { try { fileIo.closeSync(this.localFile); } catch (_) {} this.localFile = null; }
       this.clearInitialSeekTimer();
       this.current = song; this.lastPlayUrl = url; this.lastPlayFilePath = ''; this.loadedSongKey = `${song.source ?? 'kw'}:${song.id}`; this.initialPosition = Math.max(0, startMs); this.position = this.initialPosition;
       if (this.initialPosition > 200) {
@@ -1055,9 +1055,10 @@ export class PlayerService {
       if (requestId !== this.requestId) return;
       await player.reset();
       if (requestId !== this.requestId) return;
-      if (this.localFile) fileIo.closeSync(this.localFile);
+      if (this.localFile) { try { fileIo.closeSync(this.localFile); } catch (_) {} this.localFile = null; }
       this.clearInitialSeekTimer();
       this.localFile = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+      const fileSize = fileIo.statSync(path).size;
       this.current = song; this.lastPlayFilePath = path; this.lastPlayUrl = ''; this.loadedSongKey = `${song.source ?? 'kw'}:${song.id}`; this.initialPosition = Math.max(0, startMs); this.position = this.initialPosition;
       if (this.initialPosition > 200) {
         this.seekGuardTarget = this.initialPosition;
@@ -1070,7 +1071,7 @@ export class PlayerService {
       this.timeCallback?.(this.position);
       this.updateMetadata(false); this.updateSession(); this.updateSingleLyric(true);
       this.switching = false;
-      player.fdSrc = { fd: this.localFile.fd, offset: 0, length: fileIo.statSync(path).size };
+      player.fdSrc = { fd: this.localFile.fd, offset: 0, length: fileSize };
     });
     this.chain = operation; await operation;
   }
@@ -1160,6 +1161,30 @@ export class PlayerService {
     }
     return false;
   }
+  async resumeImmediateForSync(expectedSongKey?: string): Promise<boolean> {
+    this.cancelFade();
+    this.cancelPlayPauseFade(false);
+    this.autoPlay = true;
+    if (this.switching) return false;
+    if (expectedSongKey && this.loadedSongKey !== expectedSongKey) return false;
+    this.session?.activate().catch(() => {});
+    const target = this.player;
+    if (!target) return false;
+    try { target.setVolume(this.effectiveGain()); } catch (_) {}
+    if (target.state === 'playing') {
+      this.state = 'playing';
+      this.stateCallback?.('playing');
+      this.updateSession();
+      return true;
+    }
+    if (['paused', 'prepared', 'completed'].includes(target.state)) {
+      await this.beforePlayCallback?.();
+      try { target.setVolume(this.effectiveGain()); } catch (_) {}
+      await target.play();
+      return true;
+    }
+    return false;
+  }
   seek(time: number): void {
     this.cancelActiveCrossfade();
     this.clearInitialSeekTimer();
@@ -1168,7 +1193,9 @@ export class PlayerService {
       const target = Math.max(0, Math.min(Math.round(time), this.durationMs()));
       this.seekGuardTarget = target;
       this.seekGuardUntil = Date.now() + 1100;
-      this.player.seek(target, media.SeekMode.SEEK_CLOSEST);
+      try {
+        this.player.seek(target, media.SeekMode.SEEK_CLOSEST);
+      } catch (_) {}
       this.position = target;
       this.timeCallback?.(target);
       this.updateSession();

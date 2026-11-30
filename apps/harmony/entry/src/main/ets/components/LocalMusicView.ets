@@ -82,7 +82,7 @@ export struct LocalMusicView {
           }.width('100%').padding({ top: 44 })
         }
       }
-    }.width('100%').height('100%').scrollBar(BarState.Off).fadingEdge(false)
+    }.width('100%').height('100%').scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
       .contentStartOffset(this.contentTop + 12).contentEndOffset(180)
       .onDidScroll((offset: number, state: ScrollState) => {
         if (state !== ScrollState.Idle) this.onScroll(this.scroller.currentOffset().yOffset);

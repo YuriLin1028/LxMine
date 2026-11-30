@@ -34,9 +34,12 @@ export struct MineHome {
   onAddToPlaylist: (song: Song) => void = () => {};
   onDownloadSong: (song: Song) => void = () => {};
   onPlayNextSong: (song: Song) => void = () => {};
+  onDislikeSong: (song: Song) => void = () => {};
+  onBlockArtistSong: (song: Song) => void = () => {};
   onBatchCollectSongs: (songs: Song[]) => void = () => {};
   onBatchDownloadSongs: (songs: Song[]) => void = () => {};
   @Prop activeAnchor: string = 'banner';
+  @Prop hiddenSectionsJson: string = '[]';
   onChip: (anchor: string) => void = () => {};
   @Prop activeFeedId: string = '';
   @Prop playing: boolean = false;
@@ -49,7 +52,7 @@ export struct MineHome {
   onPlayer: () => void = () => {};
   onOpen: (playlist: MusicPlaylist) => void = () => {};
   onMore: (section: string, x: number, y: number, size: number) => void = () => {};
-  onScroll: (offset: number) => void = () => {};
+  onScroll: (offset: number, moving?: boolean) => void = () => {};
   // 滚动到达边缘（页底/页顶）时上报：页底判定不能用 maxScrollSeen 近似，
   // 否则首次下滑全程被当成页底，胶囊高亮失效。
   onEdge: (edge: Edge) => void = () => {};
@@ -57,6 +60,20 @@ export struct MineHome {
   @State private newSongsManual: string[] = [];
   @State private newSongsOrderOpen: boolean = false;
   @State private newSongsOrderSongs: Song[] = [];
+  private isSectionHidden(id: string): boolean {
+    try {
+      const parsed = JSON.parse(this.hiddenSectionsJson || '[]') as Object;
+      if (Array.isArray(parsed)) return parsed.includes(id);
+    } catch (_) {}
+    return false;
+  }
+  private hasAnyVisibleChip(): boolean {
+    const allIds: string[] = ['forYou', 'newSongs', 'playlists', 'charts', 'hot', 'category'];
+    for (const id of allIds) {
+      if (!this.isSectionHidden(id)) return true;
+    }
+    return false;
+  }
   private sortedNewSongs(): Song[] {
     return orderSongList(this.feed?.newSongs ?? [], this.newSongsSort, this.newSongsManual);
   }
@@ -192,7 +209,7 @@ export struct MineHome {
     List({ space: 12 }) {
       LazyForEach(this.rowSource('banner', this.bannerItems()), (item: Object) => {
         ListItem() { this.homeBanner(item as FeedPlaylist) }.width('46%')
-      }, (item: Object) => { const p = item as FeedPlaylist; return `${p.id}|${p.cover ?? ''}|${p.count}`; })
+      }, (item: Object, idx: number) => { const p = item as FeedPlaylist; return `${p.id}|${p.cover ?? ''}|${p.count}#${idx}`; })
     }.listDirection(Axis.Horizontal).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).cachedCount(3)
       .width('100%').height(238)
       .contentStartOffset(this.bleed()).contentEndOffset(this.bleed())
@@ -205,6 +222,10 @@ export struct MineHome {
       MenuItem({ content: '添加到歌单' }).onClick(() => this.onAddToPlaylist(song))
       if (song.source !== 'local') {
         MenuItem({ content: '下载歌曲' }).onClick(() => this.onDownloadSong(song))
+      }
+      MenuItem({ content: '不感兴趣' }).onClick(() => this.onDislikeSong(song))
+      if (song.singer && song.singer.trim() && song.singer.trim() !== '未知歌手') {
+        MenuItem({ content: '屏蔽歌手' }).onClick(() => this.onBlockArtistSong(song))
       }
     }
   }
@@ -226,14 +247,16 @@ export struct MineHome {
   }
   @Builder private feedSongLine(song: Song) {
     // 新歌速递行 = 标准 SongRow（与歌单详情/搜索一致），禁止自造列表样式。
-    SongRow({ song, index: 0, wide: this.wide, showPlayNext: true,
+    SongRow({ song, index: 0, wide: this.wide, showPlayNext: true, showDislike: true,
       active: this.playing && this.selectedKey === songKey(song),
       liked: this.likedSong(song),
       onPlay: () => this.onPlayFeedSong(song, this.sortedNewSongs()),
       onPlayNext: () => this.onPlayNextSong(song),
       onLike: () => this.onLikeSong(song),
       onMore: () => this.onAddToPlaylist(song),
-      onDownload: () => this.onDownloadSong(song) })
+      onDownload: () => this.onDownloadSong(song),
+      onDislike: () => this.onDislikeSong(song),
+      onBlockArtist: () => this.onBlockArtistSong(song) })
   }
   @Builder private localPlaylistCard(playlist: MusicPlaylist) {
     Column({ space: 8 }) {
@@ -256,7 +279,7 @@ export struct MineHome {
     List({ space: 12 }) {
       LazyForEach(this.rowSource('p:' + key, items), (item: Object) => {
         ListItem() { this.feedPlaylistCard(item as FeedPlaylist) }
-      }, (item: Object) => { const p = item as FeedPlaylist; return `${p.source ?? ''}:${p.id}|${p.cover ?? ''}`; })
+      }, (item: Object, idx: number) => { const p = item as FeedPlaylist; return `${p.source ?? ''}:${p.id}|${p.cover ?? ''}#${idx}`; })
     }.listDirection(Axis.Horizontal).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).cachedCount(3)
       .width('100%').height(216)
       .contentStartOffset(this.bleed()).contentEndOffset(this.bleed())
@@ -265,7 +288,7 @@ export struct MineHome {
     List({ space: 12 }) {
       LazyForEach(this.rowSource('s:' + key, items), (item: Object) => {
         ListItem() { this.feedSongCard(item as Song, items) }
-      }, (item: Object) => { const song = item as Song; return `${song.source}:${song.id}|${song.coverUrl ?? ''}`; })
+      }, (item: Object, idx: number) => { const song = item as Song; return `${song.source}:${song.id}|${song.coverUrl ?? ''}#${idx}`; })
     }.listDirection(Axis.Horizontal).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).cachedCount(3)
       .width('100%').height(194)
       .contentStartOffset(this.bleed()).contentEndOffset(this.bleed())
@@ -287,15 +310,18 @@ export struct MineHome {
             this.homeBannerRow()
           }.width('100%').id('section-banner')
         }
+        if (this.feed && this.hasAnyVisibleChip()) {
+          Row().width('100%').height(40).id('home-chips-slot')
+        }
 
-        if (this.feed && (this.feed.forYou?.length ?? 0) > 0) {
+        if (this.feed && !this.isSectionHidden('forYou') && (this.feed.forYou?.length ?? 0) > 0) {
           Column({ space: 12 }) {
             this.sectionTitle('猜你喜欢', (this.feed.topArtists?.length ? '基于常听：' + this.feed.topArtists.slice(0, 3).join(' · ') : '根据你的听歌口味推荐'), 'forYou')
             this.feedSongCardRow('forYou', this.feed.forYou ?? [])
           }.width('100%').alignItems(HorizontalAlign.Start).id('section-forYou')
         }
 
-        if (this.feed && this.feed.newSongs.length) {
+        if (this.feed && !this.isSectionHidden('newSongs') && this.feed.newSongs.length) {
           Column({ space: 10 }) {
             this.sectionTitle('新歌速递', '四平台新声同步汇聚', 'newSongs')
             SongListTools({ countText: `${this.feed.newSongs.length} 首歌曲`,
@@ -307,20 +333,22 @@ export struct MineHome {
               onBatchDownload: () => { const list = this.sortedNewSongs(); if (list.length) this.onBatchDownloadSongs(list); } })
               .padding({ left: this.bleed(), right: this.bleed() })
             Column({ space: 2 }) {
-              ForEach(this.sortedNewSongs().slice(0, 10), (song: Song) => { this.feedSongLine(song) }, (song: Song) => `${song.source}:${song.id}|${song.coverUrl ?? ''}`)
+              ForEach(this.sortedNewSongs().slice(0, 10), (song: Song) => { this.feedSongLine(song) }, (song: Song, idx: number) => `${song.source}:${song.id}|${song.coverUrl ?? ''}#${idx}`)
             }.width('100%').padding({ left: this.bleed(), right: this.bleed() })
           }.width('100%').alignItems(HorizontalAlign.Start).id('section-newSongs')
         }
         if(this.feed?.sections?.length){
           ForEach(this.feed.sections,(section:FeedSection)=>{
-            Column({space:12}){
-            if(section.kind==='playlist'){
-              this.sectionTitle(section.title,'',section.id)
-              if(section.items.length){this.feedPlaylistRow('sec-'+section.id, section.items)}
-              else {Text(section.error??'平台暂无内容').fontColor(MUTED).fontSize(13)}
+            if (!this.isSectionHidden(section.id)) {
+              Column({space:12}){
+              if(section.kind==='playlist'){
+                this.sectionTitle(section.title,'',section.id)
+                if(section.items.length){this.feedPlaylistRow('sec-'+section.id, section.items)}
+                else {Text(section.error??'平台暂无内容').fontColor(MUTED).fontSize(13)}
+              }
+              }.width('100%').alignItems(HorizontalAlign.Start).transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({x:12})))
+                .id('section-' + section.id)
             }
-            }.width('100%').alignItems(HorizontalAlign.Start).transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({x:12})))
-              .id('section-' + section.id)
           },(section:FeedSection)=>section.id)
         }
         if (this.feed && this.feed.similar.length) {
@@ -330,9 +358,15 @@ export struct MineHome {
           }.width('100%').id('section-similar')
         }
 
-      }.width('100%').padding({ bottom: 180, top: this.contentTop + 64 }).alignItems(HorizontalAlign.Start)
-    }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).fadingEdge(false)
-      .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.scroller.currentOffset().yOffset); })
+      }.width('100%').padding({ bottom: 180, top: this.contentTop + 12 }).alignItems(HorizontalAlign.Start)
+    }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
+      .onWillScroll((_xOffset: number, yOffset: number, state: ScrollState) => {
+        try {
+          const cur = this.scroller.currentOffset().yOffset;
+          this.onScroll(cur + yOffset, state !== ScrollState.Idle);
+        } catch (_) {}
+      })
+      .onDidScroll((_x: number, _y: number, state: ScrollState) => { this.onScroll(this.scroller.currentOffset().yOffset, state !== ScrollState.Idle); })
       .onScrollEdge((edge: Edge) => { this.onEdge(edge); })
       if (this.newSongsOrderOpen) {
         SongOrderDialog({ songs: this.newSongsOrderSongs, wide: this.wide, statusInset: this.statusInset, bottomInset: this.bottomInset,

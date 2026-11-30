@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('lxMusic', {
   feedTracks: item=>ipcRenderer.invoke('lxmine-feed-tracks',item),
   similarSongs: song=>ipcRenderer.invoke('lxmine-similar-songs',song),
   personalizedMix: payload=>ipcRenderer.invoke('lxmine-personalized-mix',payload||{}),
+  roamBatch: payload=>ipcRenderer.invoke('lxmine-roam-batch',payload||{}),
   syncStatus: () => ipcRenderer.invoke('lansync-status'),
   syncDevices: () => ipcRenderer.invoke('lansync-devices'),
   syncTrusted: () => ipcRenderer.invoke('lansync-trusted'),
@@ -24,6 +25,12 @@ contextBridge.exposeInMainWorld('lxMusic', {
   download: (song, quality) => ipcRenderer.invoke('lxmine-download', song, quality),
   downloadBatch: (songs, quality) => ipcRenderer.invoke('lxmine-download-batch', songs, quality),
   cancelDownload: id => ipcRenderer.invoke('lxmine-cancel-download', id),
+  pauseDownload: id => ipcRenderer.invoke('lxmine-pause-download', id),
+  resumeDownload: id => ipcRenderer.invoke('lxmine-resume-download', id),
+  prioritizeDownload: id => ipcRenderer.invoke('lxmine-prioritize-download', id),
+  pauseAllDownloads: () => ipcRenderer.invoke('lxmine-pause-all-downloads'),
+  resumeAllDownloads: () => ipcRenderer.invoke('lxmine-resume-all-downloads'),
+  retryFailedDownloads: () => ipcRenderer.invoke('lxmine-retry-failed-downloads'),
   removeDownload: (id, opts) => ipcRenderer.invoke('lxmine-remove-download', id, opts),
   removeDownloadsBatch: (ids, opts) => ipcRenderer.invoke('lxmine-remove-downloads-batch', ids, opts),
   revealDownload: id => ipcRenderer.invoke('lxmine-reveal-download', id),
@@ -61,6 +68,8 @@ contextBridge.exposeInMainWorld('lxMusic', {
 contextBridge.exposeInMainWorld('desktopWindow', {
   isDesktop: true,
   setBackgroundColor: (color) => ipcRenderer.invoke('desktop-window-set-background-color', String(color || '#151619')),
+  setAudioPlayingState: (playing) => ipcRenderer.send('desktop-audio-playing-state', !!playing),
+  recoverSurface: (reason) => ipcRenderer.invoke('desktop-window-recover-surface', String(reason || 'renderer')),
   minimize: () => ipcRenderer.invoke('desktop-window-minimize'),
   restore: () => ipcRenderer.invoke('desktop-window-restore'),
   toggleMaximize: () => ipcRenderer.invoke('desktop-window-toggle-maximize'),
@@ -212,6 +221,115 @@ contextBridge.exposeInMainWorld('desktopWindow', {
     const listener = (_event, state) => callback(state);
     ipcRenderer.on('desktop-window-state', listener);
     return () => ipcRenderer.removeListener('desktop-window-state', listener);
+  },
+  onSurfaceRefresh: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload || {});
+    ipcRenderer.on('desktop-window-surface-refresh', listener);
+    return () => ipcRenderer.removeListener('desktop-window-surface-refresh', listener);
+  },
+});
+
+contextBridge.exposeInMainWorld('soundfield', {
+  getState: () => ipcRenderer.invoke('soundfield-state'),
+  invite: (deviceId, opts) => ipcRenderer.invoke('soundfield-invite', String(deviceId || ''), opts || {}),
+  remove: (deviceId) => ipcRenderer.invoke('soundfield-remove', String(deviceId || '')),
+  dissolve: () => ipcRenderer.invoke('soundfield-dissolve'),
+  updateNode: (deviceId, patch) => ipcRenderer.invoke('soundfield-update-node', String(deviceId || ''), patch || {}),
+  setPreset: (presetId) => ipcRenderer.invoke('soundfield-set-preset', String(presetId || 'auto')),
+  chime: (deviceId, kind, leadMs) => ipcRenderer.invoke('soundfield-chime', String(deviceId || ''), String(kind || 'locate'), Number(leadMs) || 160),
+  respondInvite: (accept) => ipcRenderer.invoke('soundfield-respond-invite', accept === true),
+  leaveSlave: () => ipcRenderer.invoke('soundfield-leave-slave'),
+  setSlaveGain: (gain) => ipcRenderer.invoke('soundfield-set-slave-gain', Number(gain)),
+  recheckSync: (reason) => ipcRenderer.invoke('soundfield-recheck', String(reason || 'manual')),
+  remotePlayback: (op, posMs) => ipcRenderer.invoke('soundfield-remote-playback', String(op || 'toggle'), Number(posMs) || 0),
+  remotePlaySong: (song) => ipcRenderer.invoke('soundfield-remote-play-song', song || null),
+  reportBarrierReady: (payload) => ipcRenderer.send('soundfield-barrier-ready-local', payload || {}),
+  saveRoomPreset: (name) => ipcRenderer.invoke('soundfield-save-room-preset', String(name || '')),
+  deleteRoomPreset: (id) => ipcRenderer.invoke('soundfield-delete-room-preset', String(id || '')),
+  applyRoomPreset: (id) => ipcRenderer.invoke('soundfield-apply-room-preset', String(id || '')),
+  detectChirp: (samples, sampleRate) => ipcRenderer.invoke('soundfield-detect-chirp', samples, Number(sampleRate) || 48000),
+  pushMasterPcm: (pcmBytes, sampleRate, captureDelayMs, outputLatencyMs) => ipcRenderer.send('soundfield-master-pcm', {
+    pcm: pcmBytes,
+    sampleRate: Number(sampleRate) || 48000,
+    captureDelayMs: Number.isFinite(Number(captureDelayMs)) ? Number(captureDelayMs) : undefined,
+    outputLatencyMs: Number.isFinite(Number(outputLatencyMs)) ? Number(outputLatencyMs) : undefined,
+  }),
+  reportMasterLatency: (outputLatencyMs) => ipcRenderer.send('soundfield-master-latency', {
+    outputLatencyMs: Number.isFinite(Number(outputLatencyMs)) ? Number(outputLatencyMs) : 38,
+  }),
+  updatePlaybackMeta: (meta) => ipcRenderer.send('soundfield-playback-meta', meta || {}),
+  onMasterComp: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload || {});
+    ipcRenderer.on('soundfield-master-comp', listener);
+    return () => ipcRenderer.removeListener('soundfield-master-comp', listener);
+  },
+  onStateChange: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, state) => callback(state || {});
+    ipcRenderer.on('soundfield-state-changed', listener);
+    return () => ipcRenderer.removeListener('soundfield-state-changed', listener);
+  },
+  onSlaveStart: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload || {});
+    ipcRenderer.on('soundfield-slave-start', listener);
+    return () => ipcRenderer.removeListener('soundfield-slave-start', listener);
+  },
+  onSlaveStop: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload || {});
+    ipcRenderer.on('soundfield-slave-stop', listener);
+    return () => ipcRenderer.removeListener('soundfield-slave-stop', listener);
+  },
+  onSlavePcm: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload || {});
+    ipcRenderer.on('soundfield-slave-pcm', listener);
+    return () => ipcRenderer.removeListener('soundfield-slave-pcm', listener);
+  },
+  onSlaveSyncUrl: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload || {});
+    ipcRenderer.on('soundfield-slave-sync-url', listener);
+    return () => ipcRenderer.removeListener('soundfield-slave-sync-url', listener);
+  },
+  onPlayChime: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload || {});
+    ipcRenderer.on('soundfield-play-chime', listener);
+    return () => ipcRenderer.removeListener('soundfield-play-chime', listener);
+  },
+  onBarrierHold: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload || {});
+    ipcRenderer.on('soundfield-barrier-hold', listener);
+    return () => ipcRenderer.removeListener('soundfield-barrier-hold', listener);
+  },
+  onBarrierCommit: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload || {});
+    ipcRenderer.on('soundfield-barrier-commit', listener);
+    return () => ipcRenderer.removeListener('soundfield-barrier-commit', listener);
+  },
+  onSlaveBarrierPrepare: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload || {});
+    ipcRenderer.on('soundfield-slave-barrier-prepare', listener);
+    return () => ipcRenderer.removeListener('soundfield-slave-barrier-prepare', listener);
+  },
+  onSlaveBarrierCommit: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload || {});
+    ipcRenderer.on('soundfield-slave-barrier-commit', listener);
+    return () => ipcRenderer.removeListener('soundfield-slave-barrier-commit', listener);
+  },
+  onRemotePlaybackCmd: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload || {});
+    ipcRenderer.on('soundfield-remote-playback-cmd', listener);
+    return () => ipcRenderer.removeListener('soundfield-remote-playback-cmd', listener);
   },
 });
 

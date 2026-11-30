@@ -2,9 +2,10 @@
 var scene = new THREE.Scene();
 scene.background = null;
 var camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 100);
-var RENDER_DPR_CAP = window.__LXMINE_NATIVE_STAGE ? 2.15 : 1.35;
-var RENDER_PIXEL_BUDGET = window.__LXMINE_NATIVE_STAGE ? 1950000 : 2200000;
-var RENDER_MIN_DPR = window.__LXMINE_NATIVE_STAGE ? 1.15 : 0.80;
+var IS_ANDROID_NATIVE_STAGE = !!(typeof window !== 'undefined' && window.__LXMINE_NATIVE_STAGE && typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '') && !/OpenHarmony/i.test(navigator.userAgent || ''));
+var RENDER_DPR_CAP = IS_ANDROID_NATIVE_STAGE ? 1.35 : (window.__LXMINE_NATIVE_STAGE ? 2.15 : 1.35);
+var RENDER_PIXEL_BUDGET = IS_ANDROID_NATIVE_STAGE ? 820000 : (window.__LXMINE_NATIVE_STAGE ? 1950000 : 2200000);
+var RENDER_MIN_DPR = IS_ANDROID_NATIVE_STAGE ? 0.72 : (window.__LXMINE_NATIVE_STAGE ? 1.15 : 0.80);
 // 0 = display vsync. Foreground visible motion must keep VSync cadence.
 var RENDER_VISIBLE_VSYNC = true;
 var RENDER_IDLE_FPS = 72;
@@ -94,8 +95,8 @@ function sampleAdaptiveFrameCost(costMs, targetFps) {
   if (foregroundStage && now > 5000) {
     var scale = adaptiveFrameLoadState.resolutionScale;
     var elapsed = now - adaptiveFrameLoadState.lastResolutionAt;
-    var minResScale = window.__LXMINE_NATIVE_STAGE ? 0.85 : 0.72;
-    if (adaptiveFrameLoadState.level >= 2 && elapsed > 2000) scale = Math.max(minResScale, scale * (window.__LXMINE_NATIVE_STAGE ? 0.92 : 0.88));
+    var minResScale = IS_ANDROID_NATIVE_STAGE ? 0.65 : (window.__LXMINE_NATIVE_STAGE ? 0.85 : 0.72);
+    if (adaptiveFrameLoadState.level >= 2 && elapsed > 2000) scale = Math.max(minResScale, scale * (IS_ANDROID_NATIVE_STAGE ? 0.88 : (window.__LXMINE_NATIVE_STAGE ? 0.92 : 0.88)));
     else if (adaptiveFrameLoadState.level === 0 && adaptiveFrameLoadState.avgMs < budget * 0.45 && elapsed > 10000) scale = Math.min(1, scale * 1.05);
     if (Math.abs(scale - adaptiveFrameLoadState.resolutionScale) > 0.001) {
       adaptiveFrameLoadState.resolutionScale = scale;
@@ -154,6 +155,8 @@ function renderQualityProfile() {
   var quality = normalizePerformanceQuality(fx && fx.performanceQuality);
   var profile = (typeof runtimeHardwareProfile !== 'undefined' && runtimeHardwareProfile) ? runtimeHardwareProfile : null;
   var lowSpec = profile && profile.lowSpec;
+  if (IS_ANDROID_NATIVE_STAGE && quality === 'eco') return { cap: 1.10, min: 0.65, budget: 580000 };
+  if (IS_ANDROID_NATIVE_STAGE) return { cap: 1.35, min: 0.72, budget: 820000 };
   if (typeof window !== 'undefined' && window.__LXMINE_NATIVE_STAGE && quality === 'eco') return { cap: 1.40, min: 0.90, budget: 1100000 };
   if (typeof window !== 'undefined' && window.__LXMINE_NATIVE_STAGE && quality === 'balanced') return { cap: 1.65, min: 1.00, budget: 1500000 };
   if (quality === 'eco') return { cap: lowSpec ? 0.95 : 1.05, min: 0.65, budget: lowSpec ? 1500000 : 1850000 };

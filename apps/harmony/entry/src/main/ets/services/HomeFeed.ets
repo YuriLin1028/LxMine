@@ -184,9 +184,16 @@ export function applyCoversToSongs(songs: Song[], covers: Map<string, string>): 
   return changed ? next : songs;
 }
 
-export async function loadMergedHome(host: LxHost, algoSeed: number = 0): Promise<HomeFeed> {
+export async function loadMergedHome(
+  host: LxHost,
+  algoSeed: number = 0,
+  dislikedKeys: string[] = [],
+  blockedArtists: string[] = [],
+): Promise<HomeFeed> {
   const platforms: string[] = ['wy', 'tx', 'kw', 'kg'];
   const reasons: string[] = [];
+  const dislikedSet = new Set<string>(dislikedKeys);
+  const blockedNorms = new Set<string>(blockedArtists.map((a: string) => normArtistToken(a)).filter((n: string) => n.length > 0));
   const parts = await Promise.all(platforms.map((platform: string): Promise<PlatformLite | null> =>
     host.catalogue('home-lite', JSON.stringify({ source: platform }))
       .then((value: string): PlatformLite => JSON.parse(value) as PlatformLite)
@@ -233,10 +240,11 @@ export async function loadMergedHome(host: LxHost, algoSeed: number = 0): Promis
   });
   const newCovers = await hydrateSongCovers(host, newSongs);
   newSongs = applyCoversToSongs(newSongs, newCovers);
-  // 跨平台新歌按规范化歌名+主歌手去重，避免同一首热歌在四平台重复出现。
+  // 跨平台新歌按规范化歌名+主歌手去重，并过滤不感兴趣与屏蔽歌手，避免同一首热歌在四平台重复出现。
   const seenCanonicalNew = new Set<string>();
   const dedupedNew: Song[] = [];
   for (const s of newSongs) {
+    if (isSongHidden(s, dislikedSet, blockedNorms)) continue;
     const ck = canonicalSongKey(s);
     if (seenCanonicalNew.has(ck)) continue;
     seenCanonicalNew.add(ck);
@@ -301,22 +309,188 @@ interface HabitArtistStat {
   score: number;
   updatedAt: number;
 }
+interface SerializedHabitEntry {
+  s: number;
+  t: number;
+}
+interface SerializedHabitBlob {
+  artists?: Record<string, SerializedHabitEntry>;
+  platforms?: Record<string, number>;
+  skipped?: Record<string, number>;
+}
 const habitArtistStats: Map<string, HabitArtistStat> = new Map();
 const habitPlatformStats: Map<string, number> = new Map();
 const habitSkippedSongs: Map<string, number> = new Map();
+
+const IGNORED_ARTISTS: Set<string> = new Set<string>([
+  '未知', '未知歌手', '未知艺术家', '本地文件', '群星', 'unknown', 'various artists'
+]);
+const JUNK_TITLE_RE = /\b(?:dj|remix|sped\s*up|slowed|8d|ringtone|karaoke|instrumental|acapella)\b|(?:伴奏|铃声|片段|翻唱|变速|降调|升调|慢摇|串烧|喊麦|广场舞|抖音热播|热播版|吉他版|钢琴版|唢呐版|古筝版|女声版|男声版|童声版|烟嗓版|人声版|卡拉OK)/i;
+
+export function splitArtists(singer: string | undefined): string[] {
+  if (!singer) return [];
+  const raw = singer.replace(/\b(?:feat\.?|ft\.?|featuring)\b/gi, '、');
+  const parts = raw.split(/[\/、,&;，|]+/);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const name = part.trim();
+    if (!name || name.length > 42) continue;
+    if (name.length < 2 && /^[\x00-\x7f]+$/.test(name)) continue;
+    if (IGNORED_ARTISTS.has(name.toLowerCase())) continue;
+    const norm = normArtistToken(name);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(name);
+  }
+  return out;
+}
+
+export function normArtistToken(name: string | undefined): string {
+  return (name ?? '')
+    .toLowerCase()
+    .replace(/[\s\-_·.,，。!?！？'"`()（）\[\]【】]+/g, '')
+    .trim();
+}
 
 export function canonicalSongKey(song: Song): string {
   const cleanTitle = (song.name ?? '')
     .toLowerCase()
     .replace(/[\(\（\[\【][^\)\）\]\】]*[\)\）\]\】]/g, '')
-    .replace(/[\s\-_·.,，。!?！？'"]+/g, '')
+    .replace(/[\s\-_·.,，。!?！？'"`~～:：;；]+/g, '')
     .trim();
-  const cleanSinger = (song.singer ?? '')
-    .toLowerCase()
-    .split(/[\/、,&;，]+/)[0]
-    .replace(/[\s\-_·.,，。'"]+/g, '')
-    .trim();
-  return `${cleanTitle || song.id}|${cleanSinger}`;
+  const artists = splitArtists(song.singer);
+  const primary = artists.length > 0 ? artists[0] : (song.singer ?? '').split(/[\/、,&;，]+/)[0];
+  const cleanSinger = normArtistToken(primary);
+  return `${cleanTitle || (song.id ?? '').toLowerCase()}|${cleanSinger}`;
+}
+
+export function isArtistBlocked(singer: string | undefined, blockedNorms: Set<string>): boolean {
+  if (!blockedNorms.size || !singer) return false;
+  const artists = splitArtists(singer);
+  for (const a of artists) {
+    const n = normArtistToken(a);
+    if (n && blockedNorms.has(n)) return true;
+  }
+  const whole = normArtistToken(singer);
+  return whole.length > 0 && blockedNorms.has(whole);
+}
+
+export function isSongHidden(song: Song, dislikedSet: Set<string>, blockedNorms: Set<string>): boolean {
+  if (dislikedSet.size > 0) {
+    if (dislikedSet.has(`${song.source}:${song.id}`)) return true;
+    if (dislikedSet.has(canonicalSongKey(song))) return true;
+  }
+  return isArtistBlocked(song.singer, blockedNorms);
+}
+
+export function filterHomeFeed(feed: HomeFeed, dislikedKeys: string[], blockedArtists: string[]): HomeFeed {
+  if (!dislikedKeys.length && !blockedArtists.length) return feed;
+  const dislikedSet = new Set<string>(dislikedKeys);
+  const blockedNorms = new Set<string>(blockedArtists.map((a: string) => normArtistToken(a)).filter((n: string) => n.length > 0));
+  const keep = (s: Song): boolean => !isSongHidden(s, dislikedSet, blockedNorms);
+  const nextDailySongs = feed.dailySongs ? feed.dailySongs.filter(keep) : undefined;
+  const nextDaily: FeedPlaylist | undefined = feed.daily ? {
+    source: feed.daily.source,
+    kind: feed.daily.kind,
+    period: feed.daily.period,
+    id: feed.daily.id,
+    name: feed.daily.name,
+    cover: (nextDailySongs && nextDailySongs.find((s: Song) => s.coverUrl.length > 0)?.coverUrl) ?? feed.daily.cover,
+    count: nextDailySongs ? nextDailySongs.length : feed.daily.count,
+    playCount: feed.daily.playCount,
+    parts: feed.daily.parts,
+    request: feed.daily.request,
+  } : undefined;
+  return {
+    source: feed.source,
+    sections: feed.sections,
+    playlists: feed.playlists,
+    newSongs: feed.newSongs.filter(keep),
+    charts: feed.charts,
+    bannerCharts: feed.bannerCharts,
+    similar: feed.similar.filter(keep),
+    forYou: feed.forYou ? feed.forYou.filter(keep) : undefined,
+    personalized: feed.personalized,
+    topArtists: feed.topArtists ? feed.topArtists.filter((a: string) => !blockedNorms.has(normArtistToken(a))) : undefined,
+    daily: nextDaily,
+    dailySongs: nextDailySongs,
+  };
+}
+
+export function exportHabitState(): string {
+  const now = Date.now();
+  const artists: Record<string, SerializedHabitEntry> = {};
+  const entries = Array.from(habitArtistStats.entries())
+    .sort((a: [string, HabitArtistStat], b: [string, HabitArtistStat]) =>
+      (Math.abs(b[1].score) + b[1].updatedAt / 1e13) - (Math.abs(a[1].score) + a[1].updatedAt / 1e13))
+    .slice(0, 160);
+  for (const item of entries) {
+    artists[item[0]] = { s: Math.round(item[1].score * 100) / 100, t: item[1].updatedAt };
+  }
+  const platforms: Record<string, number> = {};
+  habitPlatformStats.forEach((cnt: number, src: string) => { platforms[src] = cnt; });
+  const skipped: Record<string, number> = {};
+  habitSkippedSongs.forEach((ts: number, k: string) => {
+    if (now - ts < 7 * 86400000) skipped[k] = ts;
+  });
+  const blob: SerializedHabitBlob = { artists, platforms, skipped };
+  return JSON.stringify(blob);
+}
+
+export function importHabitState(raw: string): void {
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw) as SerializedHabitBlob;
+    if (parsed.artists && typeof parsed.artists === 'object') {
+      habitArtistStats.clear();
+      const keys = Object.keys(parsed.artists);
+      for (const k of keys) {
+        const v = parsed.artists[k];
+        if (v && typeof v.s === 'number' && Number.isFinite(v.s)) {
+          habitArtistStats.set(k, { score: v.s, updatedAt: typeof v.t === 'number' ? v.t : Date.now() });
+        }
+      }
+    }
+    if (parsed.platforms && typeof parsed.platforms === 'object') {
+      habitPlatformStats.clear();
+      const keys = Object.keys(parsed.platforms);
+      for (const k of keys) {
+        const v = parsed.platforms[k];
+        if (typeof v === 'number' && Number.isFinite(v)) habitPlatformStats.set(k, v);
+      }
+    }
+    if (parsed.skipped && typeof parsed.skipped === 'object') {
+      habitSkippedSongs.clear();
+      const keys = Object.keys(parsed.skipped);
+      for (const k of keys) {
+        const v = parsed.skipped[k];
+        if (typeof v === 'number' && Number.isFinite(v)) habitSkippedSongs.set(k, v);
+      }
+    }
+  } catch (_) {}
+}
+
+export function getHabitArtistScores(): Record<string, number> {
+  const now = Date.now();
+  const out: Record<string, number> = {};
+  habitArtistStats.forEach((stat: HabitArtistStat, artist: string) => {
+    const decay = Math.exp(-Math.max(0, now - stat.updatedAt) / (21 * 86400000));
+    const val = stat.score * decay;
+    if (Math.abs(val) >= 0.08) out[artist] = Math.round(val * 100) / 100;
+  });
+  return out;
+}
+
+export function recordDislikeHabit(song: Song): void {
+  if (!song || !song.singer) return;
+  const now = Date.now();
+  for (const name of splitArtists(song.singer)) {
+    const prev = habitArtistStats.get(name);
+    const decay = prev ? Math.exp(-Math.max(0, now - prev.updatedAt) / (21 * 86400000)) : 1;
+    habitArtistStats.set(name, { score: Math.max(-25, (prev ? prev.score * decay : 0) - 2.5), updatedAt: now });
+  }
+  habitSkippedSongs.set(canonicalSongKey(song), now);
 }
 
 export function recordListenHabit(song: Song, listenedMs: number, durationMs: number, completed: boolean): void {
@@ -327,13 +501,10 @@ export function recordListenHabit(song: Song, listenedMs: number, durationMs: nu
   const isEarlySkip = !isComplete && listenedMs >= 1500 && listenedMs < 20000 && durationMs > 45000 && ratio < 0.22;
   const delta = isComplete ? 3.6 : (isEarlySkip ? -1.8 : (listenedMs >= 30000 ? 1.2 : 0));
   if (delta !== 0) {
-    const parts = (song.singer ?? '').split(/[\/、,&;，]+/);
-    for (const raw of parts) {
-      const name = raw.trim();
-      if (!name || name.length > 32 || name === '未知歌手' || name === '本地文件' || name === '群星') continue;
+    for (const name of splitArtists(song.singer)) {
       const prev = habitArtistStats.get(name);
       const decay = prev ? Math.exp(-Math.max(0, now - prev.updatedAt) / (21 * 86400000)) : 1;
-      habitArtistStats.set(name, { score: (prev ? prev.score * decay : 0) + delta, updatedAt: now });
+      habitArtistStats.set(name, { score: Math.max(-25, Math.min(60, (prev ? prev.score * decay : 0) + delta)), updatedAt: now });
     }
   }
   if (isComplete && song.source && song.source !== 'local') {
@@ -374,59 +545,71 @@ export async function enrichPersonalizedHome(
   playlists: MusicPlaylist[],
   host?: LxHost,
   algoSeed: number = 0,
-  searchHistory: string[] = [],
+  _searchHistory: string[] = [],
   dislikedKeys: string[] = [],
+  blockedArtists: string[] = [],
 ): Promise<HomeFeed> {
   const now = Date.now();
   const scores = new Map<string, number>();
+  const displayNames = new Map<string, string>();
   const recentBlocked = new Set<string>();
   const dislikedSet = new Set<string>(dislikedKeys);
-  const isDisliked = (s: Song): boolean => dislikedSet.has(`${s.source}:${s.id}`) || dislikedSet.has(canonicalSongKey(s));
+  const blockedNorms = new Set<string>(blockedArtists.map((a: string) => normArtistToken(a)).filter((n: string) => n.length > 0));
+  const isHidden = (s: Song): boolean => isSongHidden(s, dislikedSet, blockedNorms);
   for (const dk of dislikedKeys) recentBlocked.add(dk);
   const platformAffinity = new Map<string, number>();
-  const addArtistScore = (singer: string, weight: number): void => {
-    const parts = singer.split(/[\/、,&;，]+/);
-    for (const raw of parts) {
-      const name = raw.trim();
-      if (!name || name.length > 32 || name === '未知歌手' || name === '本地文件' || name === '群星' || name === 'Various Artists') continue;
-      scores.set(name, (scores.get(name) ?? 0) + weight);
+  const addArtistWeight = (singer: string, weight: number): void => {
+    for (const name of splitArtists(singer)) {
+      const norm = normArtistToken(name);
+      if (!norm || blockedNorms.has(norm)) continue;
+      if (!displayNames.has(norm)) displayNames.set(norm, name);
+      scores.set(norm, (scores.get(norm) ?? 0) + weight);
     }
   };
   // 1. 实时听歌习惯画像（完播加权 + 切歌负反馈 + 21 天时间衰减）
   habitArtistStats.forEach((stat: HabitArtistStat, artist: string) => {
+    const norm = normArtistToken(artist);
+    if (!norm || blockedNorms.has(norm)) return;
     const decay = Math.exp(-Math.max(0, now - stat.updatedAt) / (21 * 86400000));
-    scores.set(artist, (scores.get(artist) ?? 0) + stat.score * decay);
+    if (!displayNames.has(norm)) displayNames.set(norm, artist);
+    scores.set(norm, (scores.get(norm) ?? 0) + stat.score * decay);
   });
   habitPlatformStats.forEach((count: number, src: string) => {
     platformAffinity.set(src, (platformAffinity.get(src) ?? 0) + count * 1.5);
   });
-  // 2. 最近播放（前 6 首短期避让，其余按近因衰减加权）
+  // 2. 最近播放（前 6 首短期避让，其余按近因衰减加权；已屏蔽/不感兴趣不参与口味画像）
   for (let i = 0; i < Math.min(recentSongs.length, 50); i += 1) {
     const song = recentSongs[i];
+    if (isHidden(song)) continue;
     if (i < 6) recentBlocked.add(canonicalSongKey(song));
-    addArtistScore(song.singer, Math.max(0.7, 2.8 - i * 0.045));
+    addArtistWeight(song.singer, Math.max(0.8, 3.4 - i * 0.05));
     if (song.source && song.source !== 'local') {
       platformAffinity.set(song.source, (platformAffinity.get(song.source) ?? 0) + 1);
     }
   }
-  // 3. 收藏与自建歌单
+  // 3. 收藏与自建歌单（对数饱和封顶，避免静态老收藏永久压制实时听歌画像）
+  const favArtistCounts = new Map<string, number>();
   for (const list of playlists) {
-    const weight = list.isFavorite ? 4.0 : 1.4;
-    for (const song of (list.songs ?? []).slice(0, 100)) {
-      addArtistScore(song.singer, weight);
+    for (const song of (list.songs ?? []).slice(0, 120)) {
+      if (isHidden(song)) continue;
+      if (list.isFavorite) {
+        for (const name of splitArtists(song.singer)) {
+          const norm = normArtistToken(name);
+          if (!norm || blockedNorms.has(norm)) continue;
+          if (!displayNames.has(norm)) displayNames.set(norm, name);
+          favArtistCounts.set(norm, (favArtistCounts.get(norm) ?? 0) + 1);
+        }
+      } else {
+        addArtistWeight(song.singer, 0.9);
+      }
       if (song.source && song.source !== 'local') {
         platformAffinity.set(song.source, (platformAffinity.get(song.source) ?? 0) + (list.isFavorite ? 1.5 : 0.5));
       }
     }
   }
-  // 4. 最近搜索关键词偏好
-  const cleanSearches = searchHistory
-    .map((q: string) => q.trim())
-    .filter((q: string) => q.length >= 2 && q.length <= 24)
-    .slice(0, 6);
-  for (const q of cleanSearches) {
-    scores.set(q, (scores.get(q) ?? 0) + 1.8);
-  }
+  favArtistCounts.forEach((cnt: number, norm: string) => {
+    scores.set(norm, (scores.get(norm) ?? 0) + Math.log(1 + cnt) * 4.8);
+  });
   // 48 小时内频繁秒切的歌曲避让
   habitSkippedSongs.forEach((ts: number, key: string) => {
     if (now - ts < 48 * 3600000) recentBlocked.add(key);
@@ -437,98 +620,124 @@ export async function enrichPersonalizedHome(
   const daySeed = Math.floor(now / 86400000) + algoSeed * 7919;
   const bannerCharts = pickRandomBannerCharts(feed.charts, daySeed + algoSeed * 1301, 5);
   const allRanked: string[] = Array.from(scores.keys())
-    .filter((k: string) => (scores.get(k) ?? 0) > 0.2)
+    .filter((k: string) => (scores.get(k) ?? 0) > 0.3 && !blockedNorms.has(k))
     .sort((a: string, b: string) => (scores.get(b) ?? 0) - (scores.get(a) ?? 0))
-    .slice(0, 12);
+    .slice(0, 12)
+    .map((k: string) => displayNames.get(k) ?? k);
+  const cleanFeedNew = feed.newSongs.filter((s: Song) => !isHidden(s));
+  const cleanFeedSimilar = feed.similar.filter((s: Song) => !isHidden(s));
 
   if (!allRanked.length) {
-    // 无听歌历史时：用时段氛围召回 + 严格跨板块去重，保证猜你喜欢/每日三十首/新歌速递互不重复。
+    // 无听歌历史时：用时段氛围召回 + 严格过滤与跨板块去重，保证猜你喜欢/每日三十首/新歌速递互不重复。
     const moodWord = timeOfDayMoodQuery(new Date().getHours(), algoSeed);
     let moodSongs: Song[] = await searchLx('wy', moodWord, 1, 20).then((r): Song[] => r.items).catch((): Song[] => []);
+    moodSongs = moodSongs.filter((s: Song) => !isHidden(s) && !JUNK_TITLE_RE.test(s.name));
     if (host && moodSongs.length) {
       const mc = await hydrateSongCovers(host, moodSongs);
       moodSongs = applyCoversToSongs(moodSongs, mc);
     }
-    const forYou = moodSongs.filter((s: Song) => !isDisliked(s)).slice(0, 16);
+    const forYou = moodSongs.slice(0, 16);
     const usedForYou = new Set<string>(forYou.map(canonicalSongKey));
-    const freshPool = feed.newSongs.filter((s: Song) => !isDisliked(s) && !usedForYou.has(canonicalSongKey(s)));
-    const dailyBase = freshPool.length > 26 ? freshPool.slice(18).concat(moodSongs.slice(16)) : freshPool.concat(moodSongs.slice(16));
+    const freshPool = cleanFeedNew.filter((s: Song) => !usedForYou.has(canonicalSongKey(s)));
+    const extraMood = moodSongs.slice(16).filter((s: Song) => !isHidden(s));
+    const dailyBase = freshPool.length > 26 ? freshPool.slice(18).concat(extraMood) : freshPool.concat(extraMood);
     const dailySongs = dailyShuffle(dailyBase, daySeed);
     const usedDaily = new Set<string>(dailySongs.map(canonicalSongKey));
-    const reorderedNew = feed.newSongs.filter((s: Song) => !usedDaily.has(canonicalSongKey(s)) && !usedForYou.has(canonicalSongKey(s)))
-      .concat(feed.newSongs.filter((s: Song) => usedDaily.has(canonicalSongKey(s)) || usedForYou.has(canonicalSongKey(s))));
+    const reorderedNew = cleanFeedNew.filter((s: Song) => !usedDaily.has(canonicalSongKey(s)) && !usedForYou.has(canonicalSongKey(s)))
+      .concat(cleanFeedNew.filter((s: Song) => usedDaily.has(canonicalSongKey(s)) || usedForYou.has(canonicalSongKey(s))));
     const dailyCover = dailySongs.find((s: Song) => s.coverUrl.length > 0)?.coverUrl ?? feed.daily?.cover ?? '';
     const daily: FeedPlaylist = { id: 'daily-30', name: '每日三十首', cover: dailyCover, count: dailySongs.length, playCount: 0 };
-    return {
+    return filterHomeFeed({
       source: feed.source, sections: feed.sections, playlists: feed.playlists, newSongs: reorderedNew,
-      charts: feed.charts, bannerCharts, similar: feed.similar, forYou, personalized: false, topArtists: [], daily, dailySongs,
-    };
+      charts: feed.charts, bannerCharts, similar: cleanFeedSimilar, forYou, personalized: false, topArtists: [], daily, dailySongs,
+    }, dislikedKeys, blockedArtists);
   }
 
-  // 1. 协同过滤召回：基于我喜欢的与最近播放种子歌曲通过相似曲目图谱扩展（解决单纯按歌手搜索导致推荐单一/呆傻）
+  // 1. 协同过滤召回（优先最近真实播放 + 时段动态轮换收藏种子）
+  const liveSlot = Math.floor(now / 7200000) + algoSeed;
   const seedCandidates: Song[] = [];
+  const seedSeen = new Set<string>();
+  const pushSeed = (s: Song): void => {
+    if (!s || s.source === 'local' || isHidden(s)) return;
+    const ck = canonicalSongKey(s);
+    if (!ck || seedSeen.has(ck)) return;
+    seedSeen.add(ck);
+    seedCandidates.push(s);
+  };
+  for (const s of recentSongs.slice(0, 4)) pushSeed(s);
   const favList = playlists.find((pl: MusicPlaylist) => Boolean(pl.isFavorite));
-  for (const s of (favList?.songs ?? []).slice(0, 24)) {
-    if (s && s.source !== 'local') seedCandidates.push(s);
+  const cleanFavs = (favList?.songs ?? []).filter((s: Song) => Boolean(s) && s.source !== 'local' && !isHidden(s));
+  if (cleanFavs.length > 0) {
+    const shift = Math.abs(liveSlot * 3) % cleanFavs.length;
+    for (let i = 0; i < Math.min(8, cleanFavs.length); i += 1) {
+      pushSeed(cleanFavs[(shift + i * 2) % cleanFavs.length]);
+    }
   }
-  for (const s of recentSongs.slice(0, 16)) {
-    if (s && s.source !== 'local') seedCandidates.push(s);
-  }
+  for (const s of recentSongs.slice(4, 10)) pushSeed(s);
   let collabItems: Song[] = [];
   if (host && seedCandidates.length > 0) {
-    const rotatedSeeds: Song[] = [];
-    const offset = (algoSeed * 3 + Math.floor(now / 86400000)) % seedCandidates.length;
-    for (let i = 0; i < Math.min(6, seedCandidates.length); i += 1) {
-      rotatedSeeds.push(seedCandidates[(offset + i * 2) % seedCandidates.length]);
-    }
     try {
       const rawMix = await host.catalogue('personalized-mix', JSON.stringify({
-        seeds: rotatedSeeds,
-        excludeKeys: Array.from(recentBlocked).slice(0, 80)
+        seeds: seedCandidates.slice(0, 12),
+        excludeKeys: Array.from(recentBlocked),
+        dislikedKeys,
+        blockedArtists,
+        artistScores: getHabitArtistScores(),
+        seedOffset: liveSlot,
+        limit: 32,
       }));
       const parsedMix = JSON.parse(rawMix) as FeedSongsResult;
       if (parsedMix && Array.isArray(parsedMix.items)) {
-        collabItems = parsedMix.items.filter((s: Song) => !recentBlocked.has(canonicalSongKey(s)) && !isDisliked(s));
+        collabItems = parsedMix.items.filter((s: Song) => !recentBlocked.has(canonicalSongKey(s)) && !isHidden(s));
       }
     } catch (_) {}
   }
 
-  // 2. 选取轮换核心兴趣词 + 时段氛围词，跨用户偏好平台多路召回，与协同过滤交错融合。
+  // 2. 选取轮换核心常听歌手精准召回（按时段 + 刷新种子持续演进），与协同过滤交错融合。
   const ranked: string[] = [];
-  const startIdx = allRanked.length > 4 ? ((algoSeed * 2 + Math.floor(now / 86400000)) % allRanked.length) : 0;
-  for (let k = 0; k < Math.min(5, allRanked.length); k += 1) {
+  const startIdx = allRanked.length > 4 ? (Math.abs(liveSlot * 2) % allRanked.length) : 0;
+  for (let k = 0; k < Math.min(4, allRanked.length); k += 1) {
     ranked.push(allRanked[(startIdx + k) % allRanked.length]);
   }
-  const moodQuery = timeOfDayMoodQuery(new Date().getHours(), algoSeed);
-  const queries: string[] = ranked.concat([moodQuery]);
-  const searchPage = algoSeed > 0 ? ((algoSeed % 3) + 1) : 1;
-  const fetchedLists = await Promise.all(queries.map((q: string, idx: number): Promise<Song[]> => {
+  const searchPage = (Math.abs(liveSlot) % 3) + 1;
+  const filterVerifiedArtist = (items: Song[], artist: string): Song[] => {
+    const targetNorm = normArtistToken(artist);
+    return items.filter((s: Song) => {
+      if (isHidden(s) || JUNK_TITLE_RE.test(s.name)) return false;
+      if (s.durationMs > 0 && (s.durationMs < 45000 || s.durationMs > 720000)) return false;
+      return splitArtists(s.singer).some((a: string) => normArtistToken(a) === targetNorm);
+    });
+  };
+  const fetchedLists = await Promise.all(ranked.map((artist: string, idx: number): Promise<Song[]> => {
     const src = preferredPlatforms[idx % Math.min(3, preferredPlatforms.length)];
-    return searchLx(src, q, searchPage, 14)
-      .then((res): Song[] => res.items.length ? res.items : [])
+    return searchLx(src, artist, searchPage, 14)
+      .then((res): Song[] => filterVerifiedArtist(res.items, artist))
       .catch((): Song[] => []);
   }));
   const allSources: Song[][] = collabItems.length ? [collabItems, ...fetchedLists] : fetchedLists;
   let rawHabitPool = mergeRoundRobin(allSources, canonicalSongKey)
-    .filter((song: Song) => !recentBlocked.has(canonicalSongKey(song)) && !isDisliked(song));
+    .filter((song: Song) => !recentBlocked.has(canonicalSongKey(song)) && !isHidden(song));
   if (!rawHabitPool.length && searchPage > 1) {
     const retryLists = await Promise.all(ranked.slice(0, 3).map((artist: string): Promise<Song[]> =>
-      searchLx('wy', artist, 1, 12).then((res): Song[] => res.items).catch((): Song[] => [])
+      searchLx('wy', artist, 1, 12)
+        .then((res): Song[] => filterVerifiedArtist(res.items, artist))
+        .catch((): Song[] => [])
     ));
-    rawHabitPool = mergeRoundRobin(retryLists, canonicalSongKey);
+    rawHabitPool = mergeRoundRobin(retryLists, canonicalSongKey)
+      .filter((song: Song) => !recentBlocked.has(canonicalSongKey(song)) && !isHidden(song));
   }
-  if (!rawHabitPool.length) return feed;
-  if (algoSeed > 0) {
-    rawHabitPool = dailyShuffle(rawHabitPool, algoSeed * 4099 + 13);
-  }
+  if (!rawHabitPool.length) return filterHomeFeed(feed, dislikedKeys, blockedArtists);
+  rawHabitPool = dailyShuffle(rawHabitPool, liveSlot * 4099 + 13);
   // 歌手多样性约束（MMR）：同一主歌手在单个板块最多出现 2 首。
   const diversify = (list: Song[], limit: number, exclude: Set<string>): Song[] => {
     const out: Song[] = [];
     const artistCount = new Map<string, number>();
     for (const s of list) {
+      if (isHidden(s)) continue;
       const ck = canonicalSongKey(s);
       if (exclude.has(ck)) continue;
-      const primaryArtist = (s.singer ?? '').split(/[\/、,&;，]+/)[0].trim().toLowerCase();
+      const artists = splitArtists(s.singer);
+      const primaryArtist = artists.length > 0 ? normArtistToken(artists[0]) : '';
       const cnt = artistCount.get(primaryArtist) ?? 0;
       if (primaryArtist && cnt >= 2) continue;
       exclude.add(ck);
@@ -544,8 +753,8 @@ export async function enrichPersonalizedHome(
   let forYou = diversify(rawHabitPool, 16, usedGlobal);
   const dailyPersonal = diversify(rawHabitPool, 18, usedGlobal);
   // 每日三十首的平台探索配额优先从新歌尾段取，避开新歌速递前排 20 首。
-  const newTailFirst = (feed.newSongs.length > 22 ? feed.newSongs.slice(20).concat(feed.newSongs.slice(0, 20)) : feed.newSongs)
-    .filter((s: Song) => !isDisliked(s));
+  const newTailFirst = (cleanFeedNew.length > 22 ? cleanFeedNew.slice(20).concat(cleanFeedNew.slice(0, 20)) : cleanFeedNew)
+    .filter((s: Song) => !isHidden(s));
   const dailyFresh = diversify(newTailFirst, 30 - dailyPersonal.length, usedGlobal);
   let dailySongs = dailyShuffle(dailyPersonal.concat(dailyFresh), daySeed);
 
@@ -554,9 +763,9 @@ export async function enrichPersonalizedHome(
     forYou = applyCoversToSongs(forYou, covers);
     dailySongs = applyCoversToSongs(dailySongs, covers);
   }
-  // 新歌速递把未在猜你喜欢/每日三十首出现的新歌排在最前，确保三个板块几乎零重叠。
-  const nonOverlappingNew = feed.newSongs.filter((s: Song) => !usedGlobal.has(canonicalSongKey(s)));
-  const overlappingNew = feed.newSongs.filter((s: Song) => usedGlobal.has(canonicalSongKey(s)));
+  // 新歌速递把未在猜你喜欢/每日三十首出现的新歌排在最前，确保三个板块几乎零重叠且绝不含屏蔽内容。
+  const nonOverlappingNew = cleanFeedNew.filter((s: Song) => !usedGlobal.has(canonicalSongKey(s)));
+  const overlappingNew = cleanFeedNew.filter((s: Song) => usedGlobal.has(canonicalSongKey(s)));
   const reorderedNewSongs = nonOverlappingNew.concat(overlappingNew);
 
   const dailyCover = dailySongs.find((s: Song) => s.coverUrl.length > 0)?.coverUrl ?? feed.daily?.cover ?? '';
@@ -567,20 +776,20 @@ export async function enrichPersonalizedHome(
     count: dailySongs.length,
     playCount: 0,
   };
-  return {
+  return filterHomeFeed({
     source: feed.source,
     sections: feed.sections,
     playlists: feed.playlists,
     newSongs: reorderedNewSongs,
     charts: feed.charts,
     bannerCharts,
-    similar: feed.similar,
+    similar: cleanFeedSimilar,
     forYou,
     personalized: true,
     topArtists: ranked.slice(0, 4),
     daily,
     dailySongs,
-  };
+  }, dislikedKeys, blockedArtists);
 }
 
 interface WyArtist { name?: string; }
@@ -720,4 +929,57 @@ export async function loadHomeFeed(seed: Song | null): Promise<HomeFeed> {
     } catch (_) {}
   }
   return { playlists, newSongs, charts, similar };
+}
+
+interface RoamRawSong extends Song {
+  recommendReason?: string;
+  recommendationReason?: string;
+}
+
+interface RoamBatchPayload {
+  items?: RoamRawSong[];
+}
+
+export interface RoamBatchResult {
+  items: Song[];
+  reasons: Map<string, string>;
+}
+
+export async function fetchRoamBatch(
+  host: LxHost,
+  seedSongs: Song[],
+  excludeKeys: string[],
+  dislikedKeys: string[],
+  blockedArtists: string[],
+  artistScores: Record<string, number>,
+  batchSeed: number,
+  limit: number = 18
+): Promise<RoamBatchResult> {
+  const dislikedSet = new Set<string>(dislikedKeys);
+  const blockedNorms = new Set<string>(blockedArtists.map((a: string) => normArtistToken(a)).filter((n: string) => n.length > 0));
+  const reasons = new Map<string, string>();
+  const out: Song[] = [];
+  try {
+    const raw = await host.catalogue('roam-batch', JSON.stringify({
+      seeds: seedSongs.slice(0, 12),
+      excludeKeys: excludeKeys.slice(0, 400),
+      dislikedKeys: dislikedKeys.slice(0, 600),
+      blockedArtists: blockedArtists.slice(0, 200),
+      artistScores,
+      batchSeed,
+      seedOffset: batchSeed,
+      limit,
+    }));
+    const parsed = JSON.parse(raw) as RoamBatchPayload;
+    for (const item of (parsed?.items ?? [])) {
+      if (!item || !item.id || !item.name) continue;
+      if (isSongHidden(item, dislikedSet, blockedNorms)) continue;
+      out.push(item);
+      const rsn = item.recommendReason || item.recommendationReason || '';
+      if (rsn) {
+        reasons.set(`${item.source}:${item.id}`, rsn);
+      }
+    }
+  } catch (_) {}
+  return { items: out, reasons };
 }

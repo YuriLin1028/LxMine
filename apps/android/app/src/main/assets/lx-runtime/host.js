@@ -437,20 +437,24 @@ window.__lxCatalogue = function (id, operation, params) {
       }
     }
     const tryCrossPlatform = function () {
-      const io = __lxMakeIo(6000);
+      const io = __lxMakeIo(6500);
       const orig = String(song.source || '');
       const origDur = Number(song.durationMs || 0) || 0;
-      const altSources = ['wy', 'tx', 'kg', 'kw'].filter(function (p) { return p !== orig; });
+      const isVirtualPlatform = !orig || orig === 'qishui' || orig === 'mg';
+      const altSources = ['wy', 'tx', 'kg', 'kw'].filter(function (p) { return isVirtualPlatform || p !== orig; });
       return window.LxPlaylists.searchPlatformCandidates(song, io, altSources, 6).then(function (cands) {
-        const valid = (cands || []).filter(function (c) {
+        const list = Array.isArray(cands) ? cands : [];
+        if (!list.length) throw new Error('暂未找到可用完整音源');
+        const validStrict = list.filter(function (c) {
           if (origDur > 0) {
             return c.durationMs > 0 && Math.abs(c.durationMs - origDur) <= 5500;
           }
           return true;
         });
-        if (!valid.length) throw new Error('暂未找到可用完整音源');
-        const tierA = (origDur > 0 ? valid.filter(function (c) { return Math.abs(c.durationMs - origDur) <= 3000; }) : valid).slice(0, 3);
-        const tierB = (origDur > 0 ? valid.filter(function (c) { return Math.abs(c.durationMs - origDur) > 3000; }) : []).slice(0, 2);
+        const tierA = (origDur > 0 ? validStrict.filter(function (c) { return Math.abs(c.durationMs - origDur) <= 3000; }) : validStrict).slice(0, 4);
+        const tierB = (origDur > 0 ? validStrict.filter(function (c) { return Math.abs(c.durationMs - origDur) > 3000; }) : []).slice(0, 3);
+        const usedKeys = new Set(tierA.concat(tierB).map(function (c) { return c.source + ':' + c.id; }));
+        const tierC = list.filter(function (c) { return !usedKeys.has(c.source + ':' + c.id); }).slice(0, 4);
         const raceGroup = function (group) {
           if (!group.length) return Promise.reject(new Error('empty_tier'));
           return new Promise(function (resolve, reject) {
@@ -461,6 +465,7 @@ window.__lxCatalogue = function (id, operation, params) {
                 if (!done && hit && hit.url) {
                   done = true;
                   hit.switchedPlatform = cand.source;
+                  hit.matchedSong = cand;
                   hit.switched = true;
                   resolve(hit);
                 } else {
@@ -475,13 +480,17 @@ window.__lxCatalogue = function (id, operation, params) {
           });
         };
         return raceGroup(tierA).catch(function () {
-          if (tierB.length) return raceGroup(tierB);
+          return tierB.length ? raceGroup(tierB) : Promise.reject(new Error('empty_tier'));
+        }).catch(function () {
+          if (tierC.length) return raceGroup(tierC);
           throw new Error('暂未找到可用完整音源');
         });
       });
     };
-    const flow = preferCross
+    const skipDirect = preferCross || !song.source || song.source === 'qishui' || song.source === 'mg';
+    const flow = skipDirect
       ? tryCrossPlatform().catch(function () {
+          if (!song.source || song.source === 'qishui') throw new Error('暂未找到可用完整音源');
           return __lxRaceOnce(sources, activeId, song, quality, excludeSet, true, excludeUrlSet);
         })
       : __lxRaceOnce(sources, activeId, song, quality, excludeSet, raceAll, excludeUrlSet)
@@ -552,7 +561,7 @@ window.__lxCatalogue = function (id, operation, params) {
       .catch(function (error) { window.__lxNative.onResult(id, JSON.stringify({ ok: false, error: error.message })); });
     return;
   }
-  if (['home', 'home-lite', 'home-section', 'feed-tracks', 'similar-songs', 'personalized-mix'].includes(operation)) return window.__lxDiscover(id, operation, params);
+  if (['home', 'home-lite', 'home-section', 'feed-tracks', 'similar-songs', 'personalized-mix', 'roam-batch'].includes(operation)) return window.__lxDiscover(id, operation, params);
   const catalogue = window.LxCatalogue.createCatalogue(__lxMakeIo(8000));
   Promise.resolve().then(function () { return operation === 'tracks' ? catalogue.entityTracks(params) : catalogue.searchEntities(params); })
     .then(function (data) { window.__lxNative.onResult(id, JSON.stringify({ ok: true, data: data })); })
@@ -575,8 +584,18 @@ window.__lxDiscover = function (id, operation, params) {
     return operation === 'home' ? discovery.home(params.source)
       : operation === 'home-lite' ? discovery.homeLite(params.source)
       : operation === 'home-section' ? discovery.section(params)
-      : operation === 'similar-songs' ? discovery.similarSongs(params)
-      : operation === 'personalized-mix' ? discovery.personalizedMix(params && params.seeds, params && params.excludeKeys)
+      : operation === 'similar-songs' ? discovery.similarSongs(params, params && params.excludeKeys, params && params.blockedArtists)
+      : operation === 'personalized-mix' ? discovery.personalizedMix(
+          params && params.seeds,
+          [].concat(Array.isArray(params && params.excludeKeys) ? params.excludeKeys : []).concat(Array.isArray(params && params.dislikedKeys) ? params.dislikedKeys : []),
+          {
+            blockedArtists: params && params.blockedArtists,
+            artistScores: params && params.artistScores,
+            limit: params && params.limit,
+            exploreRatio: params && params.exploreRatio,
+            seedOffset: params && (params.seedOffset != null ? params.seedOffset : (params.batchSeed != null ? params.batchSeed : params.seed)),
+          })
+      : operation === 'roam-batch' ? discovery.roamBatch(params)
       : discovery.tracks(params);
   })
     .then(function (data) { window.__lxNative.onResult(id, JSON.stringify({ ok: true, data: data })); })

@@ -2,31 +2,42 @@
 
 package com.lxlia.player.audio
 
+import android.app.PendingIntent
 import android.content.Intent
-import androidx.media3.common.AudioAttributes
+import android.os.Handler
+import android.os.Looper
 import androidx.media3.common.C
-import androidx.media3.common.Player
 import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.CacheBitmapLoader
+import androidx.media3.session.LibraryResult
+import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import com.google.common.collect.ImmutableList
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
 import com.lxlia.player.MainActivity
 
 /**
- * 后台播控：ExoPlayer + MediaSession。对应鸿蒙的 AVPlayer + AVSession + AUDIO_PLAYBACK 长任务。
- * 队列/顺序/切歌由 PlaybackController 统一调度，服务只负责把播放器与系统播控桥接起来。
+ * 后台播控：ExoPlayer + 标准 Media3 MediaLibraryService。
+ * - 升级为 MediaLibraryService 以完整响应 android.media.browse.MediaBrowserService 协议（系统媒体续播、车机与厂商灵动岛/实况窗识别音乐应用的关键依据）；
+ * - 使用 LxMineMediaNotificationProvider（静音 IMPORTANCE_DEFAULT、CATEGORY_TRANSPORT、VISIBILITY_PUBLIC、播放中常驻 FLAG_ONGOING_EVENT）；
+ * - 刷新状态时严格根据 isPlaybackOngoing() 决定前台状态，杜绝封面/歌词刷新时误传 false 触发 stopForeground 导致系统播控与灵动岛掉线。
  */
-class PlaybackService : MediaSessionService() {
+class PlaybackService : MediaLibraryService() {
     private var player: ExoPlayer? = null
-    private var session: MediaSession? = null
-    private var sessionActivityIntent: android.app.PendingIntent? = null
-    private val notifications: MediaNotification by lazy { MediaNotification(this) }
+    private var session: MediaLibrarySession? = null
+    private var sessionActivityIntent: PendingIntent? = null
 
     override fun onCreate() {
         super.onCreate()
         val audioAttributes = PlaybackController.musicAudioAttributes()
         val httpFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 LxMine/1.0")
+            .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
             .setAllowCrossProtocolRedirects(true)
         val dataSourceFactory = androidx.media3.datasource.DefaultDataSource.Factory(this, httpFactory)
         val renderers = object : androidx.media3.exoplayer.DefaultRenderersFactory(this) {
@@ -69,15 +80,17 @@ class PlaybackService : MediaSessionService() {
                 .setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(dataSourceFactory))
                 .build().apply { repeatMode = Player.REPEAT_MODE_OFF }
         }
-        sessionActivityIntent = android.app.PendingIntent.getActivity(
+        sessionActivityIntent = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java).apply { flags = Intent.FLAG_ACTIVITY_SINGLE_TOP },
-            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        val mainHandler = Handler(Looper.getMainLooper())
         fun runOnMain(block: () -> Unit) {
-            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) block()
+            if (Looper.myLooper() == Looper.getMainLooper()) block()
             else mainHandler.post(block)
         }
         val sessionPlayer = object : ForwardingPlayer(exoPlayer) {
@@ -85,22 +98,30 @@ class PlaybackService : MediaSessionService() {
 
             private fun augmentCommands(commands: Player.Commands): Player.Commands =
                 commands.buildUpon()
+                    .add(Player.COMMAND_PLAY_PAUSE)
+                    .add(Player.COMMAND_PREPARE)
+                    .add(Player.COMMAND_STOP)
+                    .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
                     .add(Player.COMMAND_SEEK_TO_NEXT)
                     .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
                     .add(Player.COMMAND_SEEK_TO_PREVIOUS)
                     .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
-                    .add(Player.COMMAND_PLAY_PAUSE)
-                    .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+                    .add(Player.COMMAND_GET_CURRENT_MEDIA_ITEM)
+                    .add(Player.COMMAND_GET_TIMELINE)
+                    .add(Player.COMMAND_GET_METADATA)
+                    .add(Player.COMMAND_GET_MEDIA_ITEMS_METADATA)
                     .build()
 
             override fun addListener(listener: Player.Listener) {
                 // Media3 ForwardingPlayer forwards raw ExoPlayer onAvailableCommandsChanged without
                 // re-querying getAvailableCommands(), which strips Next/Prev whenever ExoPlayer has
-                // only 1 MediaItem. Intercept it so Android 13-15 SystemUI & Bluetooth always keep
-                // Previous/Next enabled.
+                // only 1 MediaItem. Intercept it while keeping onEvents/state callbacks intact.
                 val wrapped = object : Player.Listener by listener {
                     override fun onAvailableCommandsChanged(availableCommands: Player.Commands) {
                         listener.onAvailableCommandsChanged(augmentCommands(availableCommands))
+                    }
+                    override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+                        listener.onMediaMetadataChanged(PlaybackController.currentSessionMetadata() ?: mediaMetadata)
                     }
                 }
                 listenerWrappers[listener] = wrapped
@@ -112,11 +133,37 @@ class PlaybackService : MediaSessionService() {
                 super.removeListener(wrapped)
             }
 
-            fun notifyCommandsUpdated() {
+            fun notifySessionStateUpdated() {
                 runOnMain {
                     val cmds = availableCommands
+                    val meta = mediaMetadata
+                    val state = playbackState
+                    val pwr = playWhenReady
+                    val nowPlaying = isPlaying
+                    val tl = currentTimeline
+                    val events = Player.Events(
+                        androidx.media3.common.FlagSet.Builder()
+                            .add(Player.EVENT_AVAILABLE_COMMANDS_CHANGED)
+                            .add(Player.EVENT_MEDIA_METADATA_CHANGED)
+                            .add(Player.EVENT_TIMELINE_CHANGED)
+                            .add(Player.EVENT_PLAYBACK_STATE_CHANGED)
+                            .add(Player.EVENT_PLAY_WHEN_READY_CHANGED)
+                            .add(Player.EVENT_IS_PLAYING_CHANGED)
+                            .build()
+                    )
                     listenerWrappers.keys.forEach { l ->
-                        runCatching { l.onAvailableCommandsChanged(cmds) }
+                        runCatching {
+                            l.onAvailableCommandsChanged(cmds)
+                            l.onTimelineChanged(tl, Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED)
+                            l.onMediaMetadataChanged(meta)
+                            l.onPlaybackStateChanged(state)
+                            l.onPlayWhenReadyChanged(pwr, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+                            l.onIsPlayingChanged(nowPlaying)
+                            l.onEvents(this, events)
+                        }
+                    }
+                    session?.let { activeSession ->
+                        onUpdateNotification(activeSession, isPlaybackOngoing())
                     }
                 }
             }
@@ -125,86 +172,200 @@ class PlaybackService : MediaSessionService() {
 
             override fun isCommandAvailable(command: Int): Boolean {
                 return when (command) {
+                    Player.COMMAND_PLAY_PAUSE,
+                    Player.COMMAND_PREPARE,
+                    Player.COMMAND_STOP,
+                    Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
                     Player.COMMAND_SEEK_TO_NEXT,
                     Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
                     Player.COMMAND_SEEK_TO_PREVIOUS,
                     Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
-                    Player.COMMAND_PLAY_PAUSE,
-                    Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM -> true
+                    Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
+                    Player.COMMAND_GET_TIMELINE,
+                    Player.COMMAND_GET_METADATA,
+                    Player.COMMAND_GET_MEDIA_ITEMS_METADATA -> true
                     else -> super.isCommandAvailable(command)
                 }
             }
+
+            override fun getMediaMetadata(): MediaMetadata =
+                PlaybackController.currentSessionMetadata() ?: super.getMediaMetadata()
+
+            override fun getDuration(): Long {
+                val raw = super.getDuration()
+                if (raw > 0L && raw != C.TIME_UNSET) return raw
+                return PlaybackController.durationMs.takeIf { it > 0L }
+                    ?: PlaybackController.current?.durationMs?.takeIf { it > 0L }
+                    ?: C.TIME_UNSET
+            }
+
+            override fun getPlaybackState(): Int =
+                if (PlaybackController.isResolving || PlaybackController.isDurationGatePending) Player.STATE_BUFFERING
+                else super.getPlaybackState()
+
+            override fun getPlayWhenReady(): Boolean =
+                if (PlaybackController.isResolving || PlaybackController.isDurationGatePending) PlaybackController.autoPlayDesired
+                else super.getPlayWhenReady()
+
+            override fun isPlaying(): Boolean =
+                if (PlaybackController.isResolving || PlaybackController.isDurationGatePending || PlaybackController.isFadingOut) false
+                else super.isPlaying()
+
             override fun hasNextMediaItem(): Boolean = PlaybackController.queue.isNotEmpty() || PlaybackController.current != null
             override fun hasPreviousMediaItem(): Boolean = PlaybackController.queue.isNotEmpty() || PlaybackController.current != null
             override fun getNextMediaItemIndex(): Int = if (PlaybackController.queue.isNotEmpty()) 0 else C.INDEX_UNSET
             override fun getPreviousMediaItemIndex(): Int = if (PlaybackController.queue.isNotEmpty()) 0 else C.INDEX_UNSET
+
+            override fun prepare() {
+                runOnMain {
+                    if (exoPlayer.mediaItemCount == 0 && PlaybackController.current != null) {
+                        PlaybackController.resume(fromSession = true)
+                    } else {
+                        super.prepare()
+                    }
+                }
+            }
+
             override fun play() { runOnMain { PlaybackController.resume(fromSession = true) } }
             override fun pause() { runOnMain { PlaybackController.pause(fromSession = true) } }
+            override fun stop() { runOnMain { PlaybackController.pause(fromSession = true) } }
             override fun setPlayWhenReady(playWhenReady: Boolean) {
                 runOnMain {
                     if (playWhenReady) PlaybackController.resume(fromSession = true) else PlaybackController.pause(fromSession = true)
                 }
             }
+            override fun seekTo(positionMs: Long) { runOnMain { PlaybackController.seek(positionMs) } }
+            override fun seekTo(mediaItemIndex: Int, positionMs: Long) { runOnMain { PlaybackController.seek(positionMs) } }
             override fun seekToNext() { runOnMain { PlaybackController.advance(1) } }
             override fun seekToNextMediaItem() { runOnMain { PlaybackController.advance(1) } }
             override fun seekToPrevious() { runOnMain { PlaybackController.advance(-1) } }
             override fun seekToPreviousMediaItem() { runOnMain { PlaybackController.advance(-1) } }
         }
-        PlaybackController.onSessionStateRefresh = {
-            sessionPlayer.notifyCommandsUpdated()
-            runOnMain { refreshNotification() }
-        }
-        session = MediaSession.Builder(this, sessionPlayer)
-            .setCallback(PlaybackController.sessionCallback)
-            .setSessionActivity(sessionActivityIntent!!)
-            .build()
-        // 默认媒体通知：显式安装 provider 并在播放/元数据变化时主动刷新（部分 ROM 不会自动提升前台）。
-        val provider = androidx.media3.session.DefaultMediaNotificationProvider(this)
-        setMediaNotificationProvider(provider)
-        exoPlayer.addListener(object : Player.Listener {
-            override fun onIsPlayingChanged(isPlaying: Boolean) = refreshNotification()
-            override fun onMediaMetadataChanged(mediaMetadata: androidx.media3.common.MediaMetadata) = refreshNotification()
-            override fun onPlaybackStateChanged(playbackState: Int) = refreshNotification()
+
+        setListener(object : MediaSessionService.Listener {
+            override fun onForegroundServiceStartNotAllowedException() {
+                // Android 12+ 后台限制拉起前台服务时安全吞并，避免崩溃。
+            }
         })
+        setMediaNotificationProvider(LxMineMediaNotificationProvider(this))
+
+        val libraryCallback = object : MediaLibrarySession.Callback {
+            override fun onConnect(
+                session: MediaSession,
+                controller: MediaSession.ControllerInfo,
+            ): MediaSession.ConnectionResult {
+                val base = super.onConnect(session, controller)
+                return PlaybackController.buildSessionConnectionResult(session, base)
+            }
+
+            override fun onMediaButtonEvent(
+                session: MediaSession,
+                controllerInfo: MediaSession.ControllerInfo,
+                intent: Intent,
+            ): Boolean = PlaybackController.sessionCallback.onMediaButtonEvent(session, controllerInfo, intent)
+
+            override fun onGetLibraryRoot(
+                session: MediaLibrarySession,
+                browser: MediaSession.ControllerInfo,
+                params: LibraryParams?,
+            ): ListenableFuture<LibraryResult<MediaItem>> {
+                val root = MediaItem.Builder()
+                    .setMediaId(LIBRARY_ROOT_ID)
+                    .setMediaMetadata(
+                        MediaMetadata.Builder()
+                            .setTitle("LxMine")
+                            .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
+                            .setIsBrowsable(true)
+                            .setIsPlayable(false)
+                            .build()
+                    )
+                    .build()
+                return Futures.immediateFuture(LibraryResult.ofItem(root, params))
+            }
+
+            override fun onGetChildren(
+                session: MediaLibrarySession,
+                browser: MediaSession.ControllerInfo,
+                parentId: String,
+                page: Int,
+                pageSize: Int,
+                params: LibraryParams?,
+            ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+                if (parentId != LIBRARY_ROOT_ID) {
+                    return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.of(), params))
+                }
+                val songs = PlaybackController.queue.ifEmpty {
+                    PlaybackController.current?.let { listOf(it) } ?: emptyList()
+                }
+                val safeSize = pageSize.coerceIn(1, 50)
+                val from = (page.coerceAtLeast(0) * safeSize).coerceAtMost(songs.size)
+                val to = (from + safeSize).coerceAtMost(songs.size)
+                val items = songs.subList(from, to).map { PlaybackController.buildLibraryMediaItem(it) }
+                return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(items), params))
+            }
+
+            override fun onGetItem(
+                session: MediaLibrarySession,
+                browser: MediaSession.ControllerInfo,
+                mediaId: String,
+            ): ListenableFuture<LibraryResult<MediaItem>> {
+                val found = PlaybackController.current?.takeIf { it.key == mediaId }
+                    ?: PlaybackController.queue.firstOrNull { it.key == mediaId }
+                return if (found != null) {
+                    Futures.immediateFuture(LibraryResult.ofItem(PlaybackController.buildLibraryMediaItem(found), null))
+                } else {
+                    Futures.immediateFuture(LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE))
+                }
+            }
+        }
+
+        val mediaSession = MediaLibrarySession.Builder(this, sessionPlayer, libraryCallback)
+            .setSessionActivity(sessionActivityIntent!!)
+            .setBitmapLoader(CacheBitmapLoader(OkHttpArtworkBitmapLoader(this)))
+            .setShowPlayButtonIfPlaybackIsSuppressed(true)
+            .build()
+        session = mediaSession
+        addSession(mediaSession)
+
+        PlaybackController.onSessionStateRefresh = {
+            sessionPlayer.notifySessionStateUpdated()
+        }
         PlaybackController.onPlayerReady(exoPlayer)
         PlaybackController.startCallAudioMonitor(this)
         PlaybackController.startBluetoothMonitor(this)
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = session
 
-    /**
-     * 播放中把服务提升为前台并刷新媒体通知；暂停后保留通知以便继续播。
-     * 通知由本服务自己构建（MediaStyle 仍绑定 MediaSession），不依赖 Media3 内部
-     * 只有被 bind 时才会启用的通知管理器。
-     */
-    private fun refreshNotification() {
-        val activeSession = session ?: return
-        val exoPlayer = player ?: return
-        if (exoPlayer.mediaItemCount == 0) return
-        val playing = PlaybackController.playing && exoPlayer.isPlaying
-        val metadata = exoPlayer.mediaMetadata
-        val song = PlaybackController.current
-        val displayTitle = song?.name?.takeIf { it.isNotBlank() } ?: metadata.title?.toString() ?: "LxMine"
-        val carLyric = if (PlaybackController.carLyricActiveOverride) PlaybackController.currentCarLyricText else ""
-        val displayArtist = if (carLyric.isNotBlank()) {
-            carLyric
-        } else {
-            song?.singer?.takeIf { it.isNotBlank() } ?: metadata.artist?.toString() ?: ""
+    override fun isPlaybackOngoing(): Boolean {
+        if (PlaybackController.playing || PlaybackController.isResolving || PlaybackController.isDurationGatePending) {
+            return true
         }
-        val notification = notifications.build(
-            session = activeSession,
-            sessionActivity = sessionActivityIntent,
-            playing = playing,
-            title = displayTitle,
-            artist = displayArtist,
-        )
-        runCatching { startForeground(MediaNotification.NOTIFICATION_ID, notification) }
+        val exo = player
+        if (exo != null && exo.playWhenReady &&
+            (exo.playbackState == Player.STATE_READY || exo.playbackState == Player.STATE_BUFFERING)
+        ) {
+            return true
+        }
+        return super.isPlaybackOngoing()
+    }
+
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        val keepForeground = startInForegroundRequired || isPlaybackOngoing()
+        try {
+            super.onUpdateNotification(session, keepForeground)
+        } catch (_: IllegalStateException) {
+            // Android 12-15 后台拉起前台服务受限时降级刷新，避免 ForegroundServiceStartNotAllowedException 闪退。
+            if (keepForeground) {
+                runCatching { super.onUpdateNotification(session, false) }
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val exoPlayer = player ?: return
-        if (!exoPlayer.playWhenReady || exoPlayer.mediaItemCount == 0) {
+        if (!exoPlayer.playWhenReady || (!PlaybackController.playing && !PlaybackController.isResolving && !PlaybackController.isDurationGatePending)) {
             stopSelf()
         }
     }
@@ -215,9 +376,17 @@ class PlaybackService : MediaSessionService() {
         PlaybackController.stopCallAudioMonitor()
         PlaybackController.stopBluetoothMonitor()
         PlaybackController.onPlayerReleased()
-        session?.run { player.release(); release() }
+        session?.let { active ->
+            runCatching { removeSession(active) }
+            runCatching { active.release() }
+        }
+        runCatching { player?.release() }
         session = null
         player = null
         super.onDestroy()
+    }
+
+    companion object {
+        private const val LIBRARY_ROOT_ID = "lxmine_root"
     }
 }

@@ -205,17 +205,56 @@ function writeInstalledAssetReceipt(receipt, targetDir) {
   }
 }
 
-async function checkForUpdate(currentVersion) {
+function evaluateUpdateAvailability({ currentVersion, release, installedMtimeMs = 0, knownDigests = new Set() }) {
   const current = String(currentVersion || '1.3.0').replace(/^v/i, '');
-  const release = await fetchLatestRelease();
-  const rawLatest = String(release.tag_name || '').replace(/^v/i, '');
+  const rawLatest = String((release && release.tag_name) || '').replace(/^v/i, '');
   const latestVersion = rawLatest.split('.').slice(0, 3).join('.');
   const baseCurrent = current.split('.').slice(0, 3).join('.');
-  const asset = selectWindowsAsset(release.assets, 'v' + latestVersion);
+  const asset = selectWindowsAsset(release && release.assets, 'v' + latestVersion);
   const cmp = compareVersions(latestVersion, baseCurrent);
   const digest = asset && typeof asset.digest === 'string' && /^sha256:[a-f\d]{64}$/i.test(asset.digest)
     ? asset.digest.slice(7).toLowerCase()
     : '';
+  const alreadyInstalledDigest = !!(digest && knownDigests && knownDigests.has(digest));
+  const assetUpdatedMs = Date.parse((asset && asset.updated_at) || '') || 0;
+  const releasePublishedMs = Date.parse((release && release.published_at) || '') || 0;
+  // 只有当同一版本的 Windows 安装包在初始发版之后被单独重新上传热修（updated_at 明显晚于 published_at >= 15 分钟），
+  // 且本地尚未记录该资产 SHA-256、且安装时间早于热修包上传时间时，才触发同版本热修提示；
+  // 彻底杜绝「先本地构包自测/等 AGC 审核、数小时后再发 GitHub Release」导致同版本反复弹窗死循环。
+  const isHotfixAsset = Boolean(
+    asset
+    && assetUpdatedMs > 0
+    && releasePublishedMs > 0
+    && assetUpdatedMs > releasePublishedMs + 15 * 60 * 1000
+  );
+  const sameVersionNewer = cmp === 0
+    && !!asset
+    && isHotfixAsset
+    && !alreadyInstalledDigest
+    && installedMtimeMs > 0
+    && assetUpdatedMs > installedMtimeMs + 5 * 60 * 1000;
+  const hasUpdate = !!asset && (cmp > 0 || sameVersionNewer);
+  return {
+    ok: true,
+    currentVersion: baseCurrent,
+    latestVersion,
+    tagName: 'v' + latestVersion,
+    hasUpdate,
+    isHotfix: sameVersionNewer,
+    publishedAt: (release && release.published_at) || '',
+    notes: String((release && release.body) || '').trim(),
+    releaseUrl: (release && release.html_url) || `https://github.com/${REPO}/releases/tag/v${latestVersion}`,
+    asset: asset ? {
+      name: asset.name,
+      size: Number(asset.size) || 0,
+      downloadUrl: asset.browser_download_url,
+      digest,
+    } : null,
+  };
+}
+
+async function checkForUpdate(currentVersion) {
+  const release = await fetchLatestRelease();
   const execDir = process.execPath ? path.dirname(process.execPath) : '';
   let installedMtimeMs = 0;
   if (!process.defaultApp) {
@@ -234,31 +273,12 @@ async function checkForUpdate(currentVersion) {
     }
   }
   const knownDigests = !process.defaultApp ? readInstalledAssetReceipt(execDir) : new Set();
-  const alreadyInstalledDigest = !!(digest && knownDigests.has(digest));
-  const remoteTimeMs = Date.parse((asset && asset.updated_at) || release.published_at || '') || 0;
-  const sameVersionNewer = cmp === 0
-    && !!asset
-    && !alreadyInstalledDigest
-    && remoteTimeMs > 0
-    && installedMtimeMs > 0
-    && remoteTimeMs > installedMtimeMs + 2700000;
-  const hasUpdate = !!asset && (cmp > 0 || sameVersionNewer);
-  return {
-    ok: true,
-    currentVersion: baseCurrent,
-    latestVersion,
-    tagName: 'v' + latestVersion,
-    hasUpdate,
-    publishedAt: release.published_at || '',
-    notes: String(release.body || '').trim(),
-    releaseUrl: release.html_url || `https://github.com/${REPO}/releases/tag/v${latestVersion}`,
-    asset: asset ? {
-      name: asset.name,
-      size: Number(asset.size) || 0,
-      downloadUrl: asset.browser_download_url,
-      digest,
-    } : null,
-  };
+  return evaluateUpdateAvailability({
+    currentVersion,
+    release,
+    installedMtimeMs,
+    knownDigests,
+  });
 }
 
 function downloadFromUrl(url, destPath, onProgress, signal, redirects = 0) {
@@ -378,6 +398,7 @@ function buildUpdateScript({
   assetName = '',
   installedSha = '',
   logPath = '',
+  startedFlagPath = '',
 }) {
   const APP_GUID_REG = 'HKCU:\\Software\\c7f26fab-4afd-5130-b2a9-63f950112de4';
   const UNINST_GUID_REG = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\c7f26fab-4afd-5130-b2a9-63f950112de4';
@@ -387,11 +408,14 @@ function buildUpdateScript({
   const escapedAssetName = escapePsSingle(assetName);
   const escapedSha = escapePsSingle(installedSha);
   const escapedLogPath = escapePsSingle(logPath || path.join(path.dirname(installerPath || '.'), 'update.log'));
+  const escapedStartedFlag = escapePsSingle(startedFlagPath || path.join(path.dirname(installerPath || '.'), 'update-started.flag'));
 
   return [
     '$ErrorActionPreference = "Continue"',
     '$utf8NoBom = [Text.UTF8Encoding]::new($false)',
     `$logPath = '${escapedLogPath}'`,
+    `$startedFlag = '${escapedStartedFlag}'`,
+    'try { [IO.File]::WriteAllText($startedFlag, "$PID", $utf8NoBom) } catch {}',
     'function Write-UpdateLog([string]$msg) {',
     '  try {',
     '    $ts = [DateTime]::Now.ToString("yyyy-MM-dd HH:mm:ss.fff")',
@@ -404,8 +428,11 @@ function buildUpdateScript({
     '  if (-not (Test-Path $pkg)) { return "" }',
     '  try {',
     '    $raw = [IO.File]::ReadAllText($pkg, $utf8NoBom)',
-    '    $obj = $raw | ConvertFrom-Json',
-    '    if ($obj -and $obj.version) { return ([string]$obj.version).Trim() }',
+    '    try {',
+    '      $obj = $raw | ConvertFrom-Json',
+    '      if ($obj -and $obj.version) { return ([string]$obj.version).Trim() }',
+    '    } catch {}',
+    '    if ($raw -match \'"version"\\s*:\\s*"([^"]+)"\') { return $Matches[1].Trim() }',
     '  } catch {}',
     '  return ""',
     '}',
@@ -581,6 +608,87 @@ function buildUpdateScript({
   ].join('\r\n');
 }
 
+function buildVbsLauncher(psExe, psScript) {
+  const esc = (s) => String(s || '').replace(/"/g, '""');
+  const cmd = `""${esc(psExe)}"" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""${esc(psScript)}""`;
+  return `CreateObject("WScript.Shell").Run "${cmd}", 0, False\r\n`;
+}
+
+function waitForFile(filePath, timeoutMs = 2500) {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const check = () => {
+      try {
+        if (fs.existsSync(filePath)) return resolve(true);
+      } catch (_) {}
+      if (Date.now() - start >= timeoutMs) return resolve(false);
+      setTimeout(check, 80);
+    };
+    check();
+  });
+}
+
+async function launchUpdateRunner(psScript, startedFlagPath, installerPath) {
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+  const psExe = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const wscriptExe = path.join(systemRoot, 'System32', 'wscript.exe');
+  const comspec = process.env.ComSpec || path.join(systemRoot, 'System32', 'cmd.exe');
+
+  try { if (fs.existsSync(startedFlagPath)) fs.unlinkSync(startedFlagPath); } catch (_) {}
+
+  // Windows 11 24H2 (26100+) 下 Node.js 直接 spawn(powershell.exe, { detached: true }) 会因无控制台句柄
+  // 导致 PowerShell 5.1 立即返回 exit 0 而不执行任何脚本行！
+  // 方案一（首选，零黑窗闪烁）：通过 GUI 子系统 wscript.exe 以 UTF-16LE BOM 启动隐藏 PowerShell 宿主，
+  // 并在退出旧版主程序前轮询确认 update-started.flag 已落盘。
+  try {
+    const vbsPath = path.join(path.dirname(psScript), 'launch-update.vbs');
+    const vbsBody = buildVbsLauncher(psExe, psScript);
+    const utf16Bom = Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(vbsBody, 'utf16le')]);
+    fs.writeFileSync(vbsPath, utf16Bom);
+    const child = spawn(wscriptExe, ['//nologo', vbsPath], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.on('error', () => {});
+    child.unref();
+    if (await waitForFile(startedFlagPath, 2600)) {
+      return { mode: 'wscript', started: true };
+    }
+  } catch (_) {}
+
+  // 方案二（兜底：针对禁用 WSH 的企业环境）：通过 cmd.exe start "" /min 创建独立控制台会话拉起 PowerShell。
+  try {
+    const child = spawn(comspec, [
+      '/d', '/c', 'start', '""', '/min',
+      psExe, '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', psScript,
+    ], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.on('error', () => {});
+    child.unref();
+    if (await waitForFile(startedFlagPath, 3000)) {
+      return { mode: 'cmd-start', started: true };
+    }
+  } catch (_) {}
+
+  // 方案三（最后保底：若系统策略完全禁用了脚本宿主，直接拉起可视化 NSIS 安装包，绝不关闭软件后啥也没有）。
+  if (installerPath && fs.existsSync(installerPath)) {
+    try {
+      const direct = spawn(installerPath, [], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      direct.on('error', () => {});
+      direct.unref();
+      return { mode: 'direct-installer', started: true };
+    } catch (_) {}
+  }
+  return { mode: 'failed', started: false };
+}
+
 async function downloadAndLaunchInstaller(asset, onProgress, appInstance) {
   if (!asset || !validateAssetUrl(asset.downloadUrl)) {
     throw new Error('无效的更新包地址');
@@ -629,6 +737,7 @@ async function downloadAndLaunchInstaller(asset, onProgress, appInstance) {
   const receiptVersion = (receiptVersionMatch ? receiptVersionMatch[1] : String(asset.version || '')).replace(/^v/i, '');
   const psScript = path.join(updateDir, 'apply-update.ps1');
   const logPath = path.join(updateDir, 'update.log');
+  const startedFlagPath = path.join(updateDir, 'update-started.flag');
   const execDir = process.execPath ? path.dirname(process.execPath) : '';
   const adoptableExecDir = isAdoptableExecDir(execDir) ? execDir : '';
   const scriptContent = buildUpdateScript({
@@ -639,29 +748,26 @@ async function downloadAndLaunchInstaller(asset, onProgress, appInstance) {
     assetName: String(asset.name || safeName),
     installedSha,
     logPath,
+    startedFlagPath,
   });
   // Prepend UTF-8 BOM so Windows PowerShell 5.1 parses non-ASCII (e.g. Chinese usernames/install dirs) cleanly.
   fs.writeFileSync(psScript, '\uFEFF' + scriptContent, 'utf8');
 
-  const child = spawn('powershell.exe', [
-    '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', psScript,
-  ], {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true,
-  });
-  child.unref();
+  const launchResult = await launchUpdateRunner(psScript, startedFlagPath, destPath);
+  if (!launchResult.started) {
+    throw new Error(`更新安装程序未能启动，请手动运行已下载的安装包：${destPath}`);
+  }
 
   setTimeout(() => {
     try {
       if (appInstance) {
         appInstance.quit();
-        setTimeout(() => { try { appInstance.exit(0); } catch (_) {} }, 1200);
+        setTimeout(() => { try { appInstance.exit(0); } catch (_) {} }, 1500);
       }
     } catch (_) {}
-  }, 250);
+  }, 200);
 
-  return { ok: true, filePath: destPath };
+  return { ok: true, filePath: destPath, launchMode: launchResult.mode };
 }
 
 module.exports = {
@@ -673,8 +779,11 @@ module.exports = {
   selectWindowsAsset,
   isAdoptableExecDir,
   buildUpdateScript,
+  buildVbsLauncher,
+  launchUpdateRunner,
   readInstalledAssetReceipt,
   writeInstalledAssetReceipt,
+  evaluateUpdateAvailability,
   checkForUpdate,
   downloadAndLaunchInstaller,
   cancelActiveDownload,

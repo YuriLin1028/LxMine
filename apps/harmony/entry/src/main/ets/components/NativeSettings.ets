@@ -211,7 +211,7 @@ export struct NativeSettings {
         Text(`LxMine · ${VERSION_NAME}\n融合 LX Music 与 MineRadio`).fontSize(12).fontColor(MUTED).lineHeight(22).width('100%').padding({ top: 32, bottom: 28, left: 4 })
         }
       }.width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop, bottom: 180 })
-    }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).fadingEdge(false)
+    }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
       .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.scroller.currentOffset().yOffset); })
   }
 }

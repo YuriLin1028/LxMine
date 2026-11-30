@@ -756,29 +756,128 @@
         window.desktopOverlay.setLyricsPointerCapture(active).catch(function(){});
       }
     }
-    function sendHotBounds() {
-      if (!window.desktopOverlay || !window.desktopOverlay.setLyricsHotBounds) return;
-      var rect = lyricViewport.getBoundingClientRect();
-      var hintRect = lockHint ? lockHint.getBoundingClientRect() : rect;
-      var padX = Math.max(26, Math.min(72, innerWidth * .038));
-      var padY = Math.max(24, Math.min(56, innerHeight * .052));
-      // Union lyric area + top control pill so moving cursor upward to unlock/close never drops out.
-      var left = Math.min(rect.left - padX, hintRect.left - 14);
-      var top = Math.min(rect.top - padY, hintRect.top - 10);
-      var right = Math.max(rect.right + padX, hintRect.right + 14);
-      var bottom = Math.max(rect.bottom + padY, hintRect.bottom + 14);
-      var pill = {
-        left: Math.max(0, hintRect.left - 12),
-        top: Math.max(0, hintRect.top - 10),
-        right: Math.min(innerWidth, hintRect.right + 12),
-        bottom: Math.min(innerHeight, hintRect.bottom + 12)
+    var lastSentHotKey = '';
+    var settleHotTimer1 = 0;
+    var settleHotTimer2 = 0;
+    var lastPeriodicHotAt = 0;
+    function measureVisibleLyricBounds() {
+      var vpRect = lyricViewport.getBoundingClientRect();
+      var scaleNow = Math.max(0.7, live.scale || 1);
+      var left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+      try {
+        var mainRange = document.createRange();
+        if (line.firstChild) mainRange.selectNode(line.firstChild);
+        else mainRange.selectNodeContents(line);
+        var mr = mainRange.getBoundingClientRect();
+        if (mr && mr.width > 1 && mr.height > 1) {
+          var mLeft = Math.max(vpRect.left, mr.left);
+          var mRight = Math.min(vpRect.right, mr.right);
+          var mCy = (mr.top + mr.bottom) * 0.5;
+          // Exact visible character stroke height without invisible DirectWrite font leading.
+          var mHalfH = Math.max(10, Math.min(mr.height * 0.44, renderedFontSize * scaleNow * 0.38));
+          if (mRight > mLeft) {
+            left = mLeft;
+            right = mRight;
+            top = mCy - mHalfH;
+            bottom = mCy + mHalfH;
+          }
+        }
+      } catch (_) {}
+      if (!(right > left) || !(bottom > top)) {
+        var cx = innerWidth * 0.5;
+        var cy = innerHeight * 0.5;
+        left = cx - 56; right = cx + 56; top = cy - 16; bottom = cy + 16;
+      }
+      // Include exact character glyph strokes of any visible auxiliary lines (when lineCount > 1).
+      var auxSpecs = [
+        [auxPrev2, 0.44],
+        [auxPrev1, 0.52],
+        [auxNext1, 0.52],
+        [auxNext2, 0.44]
+      ];
+      for (var i = 0; i < auxSpecs.length; i++) {
+        var node = auxSpecs[i][0];
+        var ratio = auxSpecs[i][1];
+        if (!node || node.style.display === 'none' || !node.textContent || !node.textContent.trim()) continue;
+        try {
+          var range = document.createRange();
+          if (node.firstChild) range.selectNode(node.firstChild);
+          else range.selectNodeContents(node);
+          var r = range.getBoundingClientRect();
+          if (r && r.width > 2 && r.height > 2) {
+            var aLeft = Math.max(vpRect.left, r.left);
+            var aRight = Math.min(vpRect.right, r.right);
+            if (aRight > aLeft) {
+              var aCy = (r.top + r.bottom) * 0.5;
+              var aHalfH = Math.max(7, Math.min(r.height * 0.44, renderedFontSize * ratio * scaleNow * 0.38));
+              left = Math.min(left, aLeft);
+              right = Math.max(right, aRight);
+              top = Math.min(top, aCy - aHalfH);
+              bottom = Math.max(bottom, aCy + aHalfH);
+            }
+          }
+        } catch (_) {}
+      }
+      return {
+        left: Math.max(0, Math.round(left)),
+        top: Math.max(0, Math.round(top)),
+        right: Math.min(innerWidth, Math.round(right)),
+        bottom: Math.min(innerHeight, Math.round(bottom))
       };
+    }
+    function sendHotBounds(force) {
+      if (!window.desktopOverlay || !window.desktopOverlay.setLyricsHotBounds) return;
+      var locked = isLocked();
+      var stageRect = stage.getBoundingClientRect();
+      if (!locked) {
+        if (lockHint && lockHint.style.top) lockHint.style.top = '';
+      }
+      var textRect = measureVisibleLyricBounds();
+      if (locked && lockHint && stageRect.height > 0 && (!hintVisible || !lockHint.style.top)) {
+        var desiredTop = Math.max(4, Math.min(Math.max(4, stageRect.height - 34), Math.round(textRect.top - stageRect.top - 34)));
+        lockHint.style.top = desiredTop + 'px';
+      }
+      var pill;
+      if (locked && lockHint && stageRect.width > 0) {
+        var pillW = Math.max(92, lockHint.offsetWidth || 116);
+        var pillH = Math.max(30, lockHint.offsetHeight || 30);
+        var pillTopOffset = parseFloat(lockHint.style.top);
+        if (!isFinite(pillTopOffset)) pillTopOffset = 5;
+        var pillCx = stageRect.left + stageRect.width * 0.5;
+        var pillTop = stageRect.top + pillTopOffset;
+        pill = {
+          left: Math.max(0, Math.round(pillCx - pillW * 0.5)),
+          top: Math.max(0, Math.round(pillTop)),
+          right: Math.min(innerWidth, Math.round(pillCx + pillW * 0.5)),
+          bottom: Math.min(innerHeight, Math.round(pillTop + pillH))
+        };
+      } else {
+        var hintRect = lockHint ? lockHint.getBoundingClientRect() : textRect;
+        pill = {
+          left: Math.max(0, Math.round(hintRect.left)),
+          top: Math.max(0, Math.round(hintRect.top)),
+          right: Math.min(innerWidth, Math.round(hintRect.right)),
+          bottom: Math.min(innerHeight, Math.round(hintRect.bottom))
+        };
+      }
+      var bridgeTop = Math.min(pill.bottom, textRect.top);
+      var bridgeBottom = Math.max(pill.bottom, textRect.top) + 4;
+      var bridge = bridgeBottom > bridgeTop ? {
+        left: pill.left,
+        top: Math.max(0, bridgeTop),
+        right: pill.right,
+        bottom: Math.min(innerHeight, bridgeBottom)
+      } : null;
+      var key = [textRect.left, textRect.top, textRect.right, textRect.bottom, pill.left, pill.top, pill.right, pill.bottom, locked ? 1 : 0].join(',');
+      if (!force && key === lastSentHotKey) return;
+      lastSentHotKey = key;
       window.desktopOverlay.setLyricsHotBounds({
-        left: left,
-        top: top,
-        right: right,
-        bottom: bottom,
-        pill: pill
+        left: textRect.left,
+        top: textRect.top,
+        right: textRect.right,
+        bottom: textRect.bottom,
+        pill: pill,
+        bridge: bridge
       }).catch(function(){});
     }
     var customFontState = { id:'', family:'' };
@@ -902,8 +1001,13 @@
         line.setAttribute('data-text', text);
         layoutKey = '';
         replayLineAnimation();
+        clearTimeout(settleHotTimer1);
+        clearTimeout(settleHotTimer2);
+        settleHotTimer1 = setTimeout(function(){ sendHotBounds(true); }, 320);
+        settleHotTimer2 = setTimeout(function(){ sendHotBounds(true); }, 860);
       }
       fitLyricText(false);
+      requestAnimationFrame(function(){ sendHotBounds(true); });
     }
     function currentDisplayProgress() {
       var target = clamp(state.progress, 0, 1, 0);
@@ -1128,6 +1232,10 @@
         var motion = updateMotion(now, offlineMotion);
         applyStageMotion(now);
         updateLyricScroll(nowMs, progress);
+        if (isLocked() && nowMs - lastPeriodicHotAt >= 200) {
+          lastPeriodicHotAt = nowMs;
+          sendHotBounds(false);
+        }
       }
       scheduleNextDraw();
     }
@@ -1155,17 +1263,18 @@
     }
     function pointInStage(evt) {
       if (!state.enabled || !evt) return false;
-      if (dragging) return true;
+      if (dragging || resizing) return true;
       if (!isLocked()) {
         var stageRect = stage.getBoundingClientRect();
         return pointInRect(evt, stageRect, 8, 8);
       }
-      var padX = Math.max(24, Math.min(68, innerWidth * .034));
-      var padY = Math.max(22, Math.min(46, innerHeight * .045));
-      var lyricRect = lyricViewport.getBoundingClientRect();
-      if (pointInRect(evt, lyricRect, padX, padY)) return true;
-      var hintRect = lockHint.getBoundingClientRect();
-      return pointInRect(evt, hintRect, 10, 10);
+      var textRect = measureVisibleLyricBounds();
+      if (evt.clientX >= textRect.left && evt.clientX <= textRect.right && evt.clientY >= textRect.top && evt.clientY <= textRect.bottom) return true;
+      if (hintVisible && lockHint) {
+        var hintRect = lockHint.getBoundingClientRect();
+        if (pointInRect(evt, hintRect, 0, 0)) return true;
+      }
+      return false;
     }
     function setHintVisible(visible) {
       hintVisible = !!visible;

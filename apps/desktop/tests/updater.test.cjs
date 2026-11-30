@@ -109,3 +109,87 @@ test('readInstalledAssetReceipt and writeInstalledAssetReceipt round-trip SHA-25
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('evaluateUpdateAvailability suppresses false same-version popup on initial release, allows genuine hotfix once', () => {
+  const shaOld = '1'.repeat(64);
+  const shaHotfix = '2'.repeat(64);
+  const initialRelease = {
+    tag_name: 'v1.3.1',
+    published_at: '2026-11-25T04:09:21Z',
+    assets: [{
+      name: 'LxMine-1.3.1-Setup.exe',
+      size: 124691743,
+      browser_download_url: 'https://github.com/YuriLin1028/LxMine/releases/download/v1.3.1/LxMine-1.3.1-Setup.exe',
+      digest: 'sha256:' + shaOld,
+      updated_at: '2026-11-25T04:09:19Z',
+    }],
+  };
+  // Built locally 3 hours BEFORE GitHub release (e.g. waiting for AGC approval): MUST NOT prompt v1.3.1 -> v1.3.1!
+  const resInitial = updater.evaluateUpdateAvailability({
+    currentVersion: '1.3.1',
+    release: initialRelease,
+    installedMtimeMs: Date.parse('2026-11-25T01:15:33Z'),
+    knownDigests: new Set(),
+  });
+  assert.equal(resInitial.hasUpdate, false);
+
+  // Older version v1.3.0 MUST prompt v1.3.1
+  const resUpgrade = updater.evaluateUpdateAvailability({
+    currentVersion: '1.3.0',
+    release: initialRelease,
+    installedMtimeMs: Date.parse('2026-11-24T05:50:00Z'),
+    knownDigests: new Set(),
+  });
+  assert.equal(resUpgrade.hasUpdate, true);
+  assert.equal(resUpgrade.isHotfix, false);
+
+  // Genuine same-version hotfix uploaded 2 hours AFTER release.published_at
+  const hotfixRelease = {
+    ...initialRelease,
+    assets: [{
+      ...initialRelease.assets[0],
+      digest: 'sha256:' + shaHotfix,
+      updated_at: '2026-11-25T06:30:00Z',
+    }],
+  };
+  const resHotfix = updater.evaluateUpdateAvailability({
+    currentVersion: '1.3.1',
+    release: hotfixRelease,
+    installedMtimeMs: Date.parse('2026-11-25T04:15:00Z'),
+    knownDigests: new Set([shaOld]),
+  });
+  assert.equal(resHotfix.hasUpdate, true);
+  assert.equal(resHotfix.isHotfix, true);
+
+  // After installing hotfix (digest recorded), MUST NOT loop
+  const resAfterHotfix = updater.evaluateUpdateAvailability({
+    currentVersion: '1.3.1',
+    release: hotfixRelease,
+    installedMtimeMs: Date.parse('2026-11-25T04:15:00Z'),
+    knownDigests: new Set([shaHotfix]),
+  });
+  assert.equal(resAfterHotfix.hasUpdate, false);
+});
+
+test('launchUpdateRunner executes PowerShell script with Chinese path and confirms startup handshake flag', async () => {
+  if (process.platform !== 'win32') return;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lxmine-launch-中文-'));
+  try {
+    const psScript = path.join(root, 'apply-update.ps1');
+    const flagPath = path.join(root, 'update-started.flag');
+    const outPath = path.join(root, 'ran.txt');
+    const body = [
+      '$utf8NoBom = [Text.UTF8Encoding]::new($false)',
+      `[IO.File]::WriteAllText('${flagPath.replace(/'/g, "''")}', "$PID", $utf8NoBom)`,
+      `[IO.File]::WriteAllText('${outPath.replace(/'/g, "''")}', "HANDSHAKE_OK", $utf8NoBom)`,
+    ].join('\r\n');
+    fs.writeFileSync(psScript, '\uFEFF' + body, 'utf8');
+    const result = await updater.launchUpdateRunner(psScript, flagPath, '');
+    assert.equal(result.started, true);
+    assert.ok(result.mode === 'wscript' || result.mode === 'cmd-start', `Unexpected launchMode: ${result.mode}`);
+    assert.equal(fs.existsSync(flagPath), true);
+    assert.equal(fs.readFileSync(outPath, 'utf8').trim(), 'HANDSHAKE_OK');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

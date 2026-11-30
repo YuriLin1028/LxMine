@@ -153,52 +153,147 @@ object HomeFeedApi {
         return pool.take(limit)
     }
 
-    private val artistSplitRegex = Regex("[、/,，;&]+")
-    private val ignoredArtists = setOf("未知", "未知歌手", "未知艺术家", "群星", "unknown", "various artists")
+    private val artistSplitRegex = Regex("[、/,，;&|]+")
+    private val featRegex = Regex("\\b(?:feat\\.?|ft\\.?|featuring)\\b", RegexOption.IGNORE_CASE)
+    private val parenRegex = Regex("""[(\（\[\【][^)\）\]\】]*[)\）\]\】]""")
+    private val punctRegex = Regex("""[\s\-_·.,，。!?！？'"`~～:：;；]+""")
+    private val junkTitleRegex = Regex("""\b(?:dj|remix|sped\s*up|slowed|8d|ringtone|karaoke|instrumental|acapella)\b|(?:伴奏|铃声|片段|翻唱|变速|降调|升调|慢摇|串烧|喊麦|广场舞|抖音热播|热播版|吉他版|钢琴版|唢呐版|古筝版|女声版|男声版|童声版|烟嗓版|人声版|卡拉OK)""", RegexOption.IGNORE_CASE)
+    private val ignoredArtists = setOf("未知", "未知歌手", "未知艺术家", "本地文件", "群星", "unknown", "various artists")
 
-    /** 从歌单（尤其「我喜欢的」）与最近播放提取常听歌手池，支持按种子偏移采样。 */
+    fun splitArtists(singer: String?): List<String> {
+        if (singer.isNullOrBlank()) return emptyList()
+        return singer.replace(featRegex, "、")
+            .split(artistSplitRegex)
+            .map { it.trim() }
+            .filter { name ->
+                name.isNotEmpty() && name.length <= 42 &&
+                    !(name.length < 2 && name.all { it.code < 128 }) &&
+                    name.lowercase() !in ignoredArtists
+            }
+    }
+
+    fun normArtistToken(name: String?): String =
+        name.orEmpty().lowercase().replace(Regex("""[\s\-_·.,，。!?！？'"`()（）\[\]【】]+"""), "").trim()
+
+    /** 与 Windows / 鸿蒙 / lx-discovery 完全一致的规范化歌曲键：去括号副标与标点 + 主歌手。 */
+    fun canonicalSongKey(song: Song): String {
+        val cleanTitle = song.name.lowercase()
+            .replace(parenRegex, "")
+            .replace(punctRegex, "")
+            .trim()
+        val primary = splitArtists(song.singer).firstOrNull()
+            ?: song.singer.split(artistSplitRegex).firstOrNull().orEmpty()
+        val cleanSinger = normArtistToken(primary)
+        return "${cleanTitle.ifEmpty { song.id.lowercase() }}|$cleanSinger"
+    }
+
+    fun isArtistBlocked(singer: String?, blockedArtistNorms: Set<String>): Boolean {
+        if (blockedArtistNorms.isEmpty() || singer.isNullOrBlank()) return false
+        for (tok in splitArtists(singer)) {
+            val n = normArtistToken(tok)
+            if (n.isNotEmpty() && n in blockedArtistNorms) return true
+        }
+        val raw = normArtistToken(singer)
+        return raw.isNotEmpty() && raw in blockedArtistNorms
+    }
+
+    fun isSongHidden(song: Song, dislikedKeys: Set<String>, blockedArtistNorms: Set<String>): Boolean {
+        if (song.key in dislikedKeys) return true
+        if (dislikedKeys.isNotEmpty() && canonicalSongKey(song) in dislikedKeys) return true
+        return isArtistBlocked(song.singer, blockedArtistNorms)
+    }
+
+    fun filterFeed(feed: HomeFeed, dislikedKeys: Set<String>, blockedArtists: Collection<String>): HomeFeed {
+        if (dislikedKeys.isEmpty() && blockedArtists.isEmpty()) return feed
+        val blockedNorms = blockedArtists.map { normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
+        val keep: (Song) -> Boolean = { !isSongHidden(it, dislikedKeys, blockedNorms) }
+        val nextDailySongs = feed.dailySongs.filter(keep)
+        val nextDaily = feed.daily?.copy(
+            count = nextDailySongs.size,
+            cover = nextDailySongs.firstOrNull { it.coverUrl.isNotEmpty() }?.coverUrl ?: feed.daily.cover,
+        )
+        return feed.copy(
+            forYou = feed.forYou.filter(keep),
+            similar = feed.similar.filter(keep),
+            newSongs = feed.newSongs.filter(keep),
+            dailySongs = nextDailySongs,
+            daily = nextDaily,
+        )
+    }
+
+    /** 从歌单（尤其「我喜欢的」）、最近播放与隐式听歌习惯提取常听歌手池，排除已屏蔽歌手与不感兴趣曲目。 */
     fun extractTopTasteArtists(
         playlists: List<MusicPlaylist>,
         recentSongs: List<Song>,
         currentSong: Song? = null,
-        maxArtists: Int = 3,
+        maxArtists: Int = 4,
         seedOffset: Int = 0,
+        dislikedKeys: Set<String> = emptySet(),
+        blockedArtists: Collection<String> = emptyList(),
+        artistHabitScores: Map<String, Double> = emptyMap(),
     ): List<String> {
-        val scores = linkedMapOf<String, Int>()
+        val blockedNorms = blockedArtists.map { normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
+        val scores = linkedMapOf<String, Double>()
         val displayNames = linkedMapOf<String, String>()
-        fun addSong(song: Song, weight: Int) {
-            if (song.singer.isBlank()) return
-            for (raw in song.singer.split(artistSplitRegex)) {
-                val name = raw.trim()
-                if (name.length < 2 && name.all { it.code < 128 }) continue
-                val norm = name.lowercase()
-                if (norm.isEmpty() || norm in ignoredArtists) continue
+        fun addSong(song: Song, weight: Double) {
+            if (song.singer.isBlank() || isSongHidden(song, dislikedKeys, blockedNorms)) return
+            for (name in splitArtists(song.singer)) {
+                val norm = normArtistToken(name)
+                if (norm.isEmpty() || norm in blockedNorms) continue
                 displayNames.putIfAbsent(norm, name)
-                scores[norm] = (scores[norm] ?: 0) + weight
+                scores[norm] = (scores[norm] ?: 0.0) + weight
             }
         }
-        currentSong?.let { addSong(it, 2) }
-        recentSongs.forEachIndexed { index, song ->
-            addSong(song, if (index < 12) 3 else 2)
+        artistHabitScores.forEach { (artist, delta) ->
+            val norm = normArtistToken(artist)
+            if (norm.isNotEmpty() && norm !in blockedNorms) {
+                displayNames.putIfAbsent(norm, artist)
+                scores[norm] = (scores[norm] ?: 0.0) + delta
+            }
         }
+        currentSong?.let { addSong(it, 2.2) }
+        recentSongs.forEachIndexed { index, song ->
+            addSong(song, (3.2 * Math.pow(0.91, index.coerceAtMost(30).toDouble())).coerceAtLeast(0.6))
+        }
+        val favCounts = linkedMapOf<String, Int>()
         for (playlist in playlists) {
             if (playlist.isFavorite) {
-                playlist.songs.forEach { addSong(it, 4) }
+                playlist.songs.forEach { song ->
+                    if (song.singer.isBlank() || isSongHidden(song, dislikedKeys, blockedNorms)) return@forEach
+                    for (name in splitArtists(song.singer)) {
+                        val norm = normArtistToken(name)
+                        if (norm.isEmpty() || norm in blockedNorms) continue
+                        displayNames.putIfAbsent(norm, name)
+                        favCounts[norm] = (favCounts[norm] ?: 0) + 1
+                    }
+                }
             } else if (playlist.kind == "lx") {
-                playlist.songs.take(40).forEach { addSong(it, 1) }
+                playlist.songs.take(40).forEach { addSong(it, 0.9) }
             }
         }
+        // 对静态收藏歌手做对数饱和封顶，避免历史老歌永久压制最近实时听歌画像
+        favCounts.forEach { (norm, cnt) ->
+            scores[norm] = (scores[norm] ?: 0.0) + kotlin.math.ln(1.0 + cnt.toDouble()) * 4.8
+        }
         val ranked = scores.entries
+            .filter { it.value > 0.3 && it.key !in blockedNorms }
             .sortedByDescending { it.value }
             .mapNotNull { displayNames[it.key] }
         if (ranked.isEmpty()) return emptyList()
         val count = maxArtists.coerceAtLeast(1)
-        if (seedOffset <= 0 || ranked.size <= count) {
+        val liveSlot = ((System.currentTimeMillis() / 7_200_000L).toInt() + seedOffset)
+        if (ranked.size <= count) {
             return ranked.take(count)
         }
-        val pool = ranked.take(minOf(ranked.size, 9))
-        val shift = (seedOffset % pool.size + pool.size) % pool.size
-        return (0 until count).map { idx -> pool[(shift + idx) % pool.size] }
+        val pool = ranked.take(minOf(ranked.size, 10))
+        // 保留第 1 位核心偏好歌手，其余按时段 + 刷新种子动态轮换，兼顾贴合与新鲜感
+        val anchor = pool[Math.floorMod(liveSlot, minOf(2, pool.size))]
+        val rest = pool.filterNot { it == anchor }
+        val shift = if (rest.isNotEmpty()) Math.floorMod(liveSlot, rest.size) else 0
+        return buildList {
+            add(anchor)
+            for (i in 0 until minOf(count - 1, rest.size)) add(rest[(shift + i) % rest.size])
+        }
     }
 
     /** 将常听歌手新鲜曲目与平台新歌按天确定性交错融合为每日三十首。 */
@@ -245,21 +340,31 @@ object HomeFeedApi {
         dislikedKeys: Set<String> = emptySet(),
         host: LxHost? = null,
         seedSongs: List<Song> = emptyList(),
+        blockedArtists: List<String> = emptyList(),
+        artistHabitScores: Map<String, Double> = emptyMap(),
     ): List<Song> = withContext(Dispatchers.IO) {
-        val targets = artists.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(4)
-        if (targets.isEmpty() && seedSongs.isEmpty()) return@withContext emptyList()
-        val page = if (algoSeed <= 0) 1 else (algoSeed % 3) + 1
+        val blockedNorms = blockedArtists.map { normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
+        val targets = artists.map { it.trim() }.filter { it.isNotEmpty() && normArtistToken(it) !in blockedNorms }.distinct().take(4)
+        val cleanSeeds = seedSongs.filterNot { isSongHidden(it, dislikedKeys, blockedNorms) }
+        if (targets.isEmpty() && cleanSeeds.isEmpty()) return@withContext emptyList()
+        val liveSlot = ((System.currentTimeMillis() / 7_200_000L).toInt() + algoSeed)
+        val page = Math.floorMod(liveSlot, 3) + 1
+        val allExclude = (dislikedKeys + excludeKeys).toList()
 
         val (cfSongs, perArtist) = supervisorScope {
             val cfJob = async {
-                if (host == null || seedSongs.isEmpty()) emptyList()
+                if (host == null || cleanSeeds.isEmpty()) emptyList()
                 else runCatching {
+                    val scoresObj = JSONObject()
+                    artistHabitScores.forEach { (k, v) -> scoresObj.put(k, v) }
                     val params = JSONObject()
-                        .put("seeds", JSONArray().apply { seedSongs.take(12).forEach { put(it.toJson()) } })
-                        .put("artists", JSONArray(targets))
-                        .put("dislikedKeys", JSONArray(dislikedKeys.toList()))
-                        .put("seed", algoSeed)
-                        .put("limit", 24)
+                        .put("seeds", JSONArray().apply { cleanSeeds.take(12).forEach { put(it.toJson()) } })
+                        .put("excludeKeys", JSONArray(allExclude))
+                        .put("dislikedKeys", JSONArray(dislikedKeys.take(600)))
+                        .put("blockedArtists", JSONArray(blockedArtists))
+                        .put("artistScores", scoresObj)
+                        .put("seedOffset", liveSlot)
+                        .put("limit", 32)
                     val raw = host.catalogue("personalized-mix", params.toString())
                     val obj = JSONObject(raw)
                     val out = mutableListOf<Song>()
@@ -271,11 +376,20 @@ object HomeFeedApi {
             }
             val artistJobs = targets.take(3).map { artist ->
                 async {
-                    val primary = runCatching { SearchApi.search(SearchSource.ALL, artist, page = page, limit = 10).items }
+                    val targetNorm = normArtistToken(artist)
+                    val raw = runCatching { SearchApi.search(SearchSource.ALL, artist, page = page, limit = 12).items }
                         .getOrDefault(emptyList())
-                    if (primary.isNotEmpty() || page == 1) primary
-                    else runCatching { SearchApi.search(SearchSource.ALL, artist, page = 1, limit = 10).items }
-                        .getOrDefault(emptyList())
+                        .ifEmpty {
+                            if (page > 1) runCatching { SearchApi.search(SearchSource.ALL, artist, page = 1, limit = 12).items }.getOrDefault(emptyList())
+                            else emptyList()
+                        }
+                    // 严格校验歌手归属并剔除 DJ/翻唱/伴奏/铃声杂音，避免关键词污染推荐流。
+                    raw.filter { s ->
+                        !isSongHidden(s, dislikedKeys, blockedNorms) &&
+                            !junkTitleRegex.containsMatchIn(s.name) &&
+                            (s.durationMs <= 0L || s.durationMs in 45_000L..720_000L) &&
+                            splitArtists(s.singer).any { normArtistToken(it) == targetNorm }
+                    }
                 }
             }
             cfJob.await() to artistJobs.awaitAll()
@@ -285,7 +399,7 @@ object HomeFeedApi {
             if (cfSongs.isNotEmpty()) add(cfSongs)
             perArtist.forEach { if (it.isNotEmpty()) add(it) }
         }
-        val merged = roundRobinSongs(combinedLists).filterNot { it.key in dislikedKeys }
+        val merged = roundRobinSongs(combinedLists).filterNot { isSongHidden(it, dislikedKeys, blockedNorms) }
         if (merged.isEmpty()) return@withContext emptyList()
 
         // 限制单个主歌手最多出现 2 首，避免推荐流被同一位歌手刷屏（#13）
@@ -294,9 +408,9 @@ object HomeFeedApi {
         val artistCount = mutableMapOf<String, Int>()
         val overflow = mutableListOf<Song>()
         for (song in merged) {
-            val sig = "${song.name.trim().lowercase()}|${song.singer.trim().lowercase()}"
+            val sig = canonicalSongKey(song)
             if (!seenNames.add(sig)) continue
-            val mainArtist = song.singer.split(artistSplitRegex).firstOrNull()?.trim()?.lowercase().orEmpty()
+            val mainArtist = splitArtists(song.singer).firstOrNull()?.let { normArtistToken(it) }.orEmpty()
             val curCnt = if (mainArtist.isNotEmpty()) artistCount.getOrDefault(mainArtist, 0) else 0
             if (curCnt < 2) {
                 if (mainArtist.isNotEmpty()) artistCount[mainArtist] = curCnt + 1
@@ -306,14 +420,11 @@ object HomeFeedApi {
             }
         }
         val balanced = if (deduped.size >= 16) deduped else deduped + overflow
-        val orderedPool = if (algoSeed > 0) {
-            dailyShuffle(balanced, algoSeed.toLong() * 2654435761L, balanced.size.coerceAtLeast(1))
-        } else {
-            balanced
-        }
-        val freshWithCover = orderedPool.filter { it.key !in excludeKeys && it.coverUrl.isNotEmpty() }
-        val freshRest = orderedPool.filter { it.key !in excludeKeys && it.coverUrl.isEmpty() }
-        val knownFallback = orderedPool.filter { it.key in excludeKeys }
+        val shuffleSeed = (System.currentTimeMillis() / 3_600_000L) * 1315423911L + algoSeed.toLong() * 2654435761L
+        val orderedPool = dailyShuffle(balanced, shuffleSeed, balanced.size.coerceAtLeast(1))
+        val freshWithCover = orderedPool.filter { it.key !in excludeKeys && canonicalSongKey(it) !in excludeKeys && it.coverUrl.isNotEmpty() }
+        val freshRest = orderedPool.filter { it.key !in excludeKeys && canonicalSongKey(it) !in excludeKeys && it.coverUrl.isEmpty() }
+        val knownFallback = orderedPool.filter { it.key in excludeKeys || canonicalSongKey(it) in excludeKeys }
         (freshWithCover + freshRest + knownFallback).take(24)
     }
 
@@ -324,7 +435,10 @@ object HomeFeedApi {
         algoSeed: Int = 0,
         dislikedKeys: Set<String> = emptySet(),
         seedSongs: List<Song> = emptyList(),
+        blockedArtists: List<String> = emptyList(),
+        artistHabitScores: Map<String, Double> = emptyMap(),
     ): HomeFeed = withContext(Dispatchers.IO) {
+        val blockedNorms = blockedArtists.map { normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
         val platforms = listOf("wy", "tx", "kw", "kg")
         val reasons = java.util.Collections.synchronizedList(mutableListOf<String>())
         val (parts, personalizedSongs) = supervisorScope {
@@ -336,7 +450,9 @@ object HomeFeedApi {
                 }
             }
             val personalJob = async {
-                runCatching { fetchPersonalizedSongs(tasteArtists, knownKeys, algoSeed, dislikedKeys, host, seedSongs) }.getOrDefault(emptyList())
+                runCatching {
+                    fetchPersonalizedSongs(tasteArtists, knownKeys, algoSeed, dislikedKeys, host, seedSongs, blockedArtists, artistHabitScores)
+                }.getOrDefault(emptyList())
             }
             platformJobs.awaitAll() to personalJob.await()
         }
@@ -380,21 +496,13 @@ object HomeFeedApi {
             val current = charts[index]
             concepts[current.name]?.let { charts[index] = it }
         }
+        // 跨平台新歌先按规范化歌名+主歌手去重，再统一用 canonicalKey + blockedArtists 过滤，避免换平台重复冒出。
         val rawNewSongs = roundRobin(ok.map { it.newSongs }) { "${it.source}:${it.id}" }
-            .filterNot { it.key in dislikedKeys }
-        // 跨平台新歌按规范化歌名+主歌手去重，避免四平台同一热歌重复出现。
         val seenCanonicalNew = mutableSetOf<String>()
         val dedupedNewSongs = mutableListOf<Song>()
         for (song in rawNewSongs) {
-            val cleanTitle = song.name.lowercase()
-                .replace(Regex("""[(\（\[\【][^)\）\]\】]*[)\）\]\】]"""), "")
-                .replace(Regex("""[\s\-_·.,，。!?！？'"]+"""), "")
-                .trim()
-            val cleanSinger = song.singer.lowercase()
-                .split(artistSplitRegex).firstOrNull().orEmpty()
-                .replace(Regex("""[\s\-_·.,，。'"]+"""), "")
-                .trim()
-            val ck = "${cleanTitle.ifEmpty { song.id }}|$cleanSinger"
+            if (isSongHidden(song, dislikedKeys, blockedNorms)) continue
+            val ck = canonicalSongKey(song)
             if (seenCanonicalNew.add(ck)) dedupedNewSongs.add(song)
         }
         // 兜底补齐所有榜单封面：优先融合子榜封面，其次取歌单/新歌不重复真实封面，杜绝榜单无封面。
@@ -596,5 +704,55 @@ object HomeFeedApi {
             qualitys = listOf("128k", "320k", "flac"),
             coverUrl = album?.optString("picUrl").orEmpty(),
         )
+    }
+
+    data class RoamBatchResult(
+        val songs: List<Song>,
+        val reasons: Map<String, String>,
+    )
+
+    suspend fun fetchRoamBatch(
+        host: LxHost,
+        seedSongs: List<Song>,
+        excludeKeys: List<String>,
+        dislikedKeys: Set<String>,
+        blockedArtists: List<String>,
+        artistHabitScores: Map<String, Double>,
+        batchSeed: Int,
+        limit: Int = 18,
+    ): RoamBatchResult = withContext(Dispatchers.IO) {
+        val blockedNorms = blockedArtists.map { normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
+        val scoresObj = JSONObject()
+        artistHabitScores.forEach { (artist, score) ->
+            if (artist.isNotEmpty() && score.isFinite()) scoresObj.put(artist, score)
+        }
+        val params = JSONObject()
+            .put("seeds", JSONArray().apply { seedSongs.take(12).forEach { put(it.toJson()) } })
+            .put("excludeKeys", JSONArray(excludeKeys.take(400)))
+            .put("dislikedKeys", JSONArray(dislikedKeys.take(600)))
+            .put("blockedArtists", JSONArray(blockedArtists.take(200)))
+            .put("artistScores", scoresObj)
+            .put("batchSeed", batchSeed)
+            .put("seedOffset", batchSeed)
+            .put("limit", limit)
+        val raw = runCatching { host.catalogue("roam-batch", params.toString()) }.getOrNull().orEmpty()
+        val out = mutableListOf<Song>()
+        val reasons = linkedMapOf<String, String>()
+        if (raw.isNotEmpty()) {
+            runCatching {
+                val arr = JSONObject(raw).optJSONArray("items")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val song = Song.fromJson(obj) ?: continue
+                        if (isSongHidden(song, dislikedKeys, blockedNorms)) continue
+                        out.add(song)
+                        val reason = obj.optString("recommendReason").ifEmpty { obj.optString("recommendationReason") }.trim()
+                        if (reason.isNotEmpty()) reasons[song.key] = reason
+                    }
+                }
+            }
+        }
+        RoamBatchResult(out, reasons)
     }
 }

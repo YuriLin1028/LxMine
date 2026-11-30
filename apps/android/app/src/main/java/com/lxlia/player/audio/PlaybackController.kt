@@ -14,6 +14,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import com.lxlia.player.model.LyricLine
 import com.lxlia.player.model.Song
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,7 +30,133 @@ import kotlinx.coroutines.withContext
  */
 object PlaybackController {
     private val main = Handler(Looper.getMainLooper())
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val coroutineErrorHandler = CoroutineExceptionHandler { _, _ -> }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + coroutineErrorHandler)
+
+    @Volatile private var appContext: android.content.Context? = null
+    @Volatile private var cachedArtworkKey: String = ""
+    @Volatile private var cachedArtworkUrl: String = ""
+    @Volatile private var cachedArtworkBytes: ByteArray? = null
+    private var artworkJob: Job? = null
+
+    fun attachContext(context: android.content.Context) {
+        appContext = context.applicationContext
+    }
+
+    val isResolving: Boolean get() = isResolvingTrack
+    val isDurationGatePending: Boolean get() = pendingDurationGatePlay
+    val autoPlayDesired: Boolean get() = autoPlay
+    val isFadingOut: Boolean get() = ppFadeDirection == "out"
+
+    /** 确保 PlaybackService 处于启动态（避免进程回收或解绑后后台播控/灵动岛丢失）。 */
+    fun ensureServiceStarted() {
+        if (player != null) return
+        val ctx = appContext ?: return
+        runCatching {
+            ctx.startService(android.content.Intent(ctx, PlaybackService::class.java))
+        }
+    }
+
+    internal fun buildLibraryMediaItem(song: Song): MediaItem =
+        MediaItem.Builder()
+            .setMediaId(song.key)
+            .setMediaMetadata(buildMediaMetadata(song))
+            .build()
+
+    var onRemotePlayRequest: (() -> Unit)? = null
+    var onRoamAdvance: ((step: Int, completed: Boolean) -> Boolean)? = null
+
+    /** 启动冷恢复快照时同步给控制器，使锁屏/耳机/灵动岛首次点击播放即可直接起播。 */
+    fun restoreSnapshot(song: Song, list: List<Song>, startMs: Long) {
+        if (current != null || playing || isResolvingTrack) return
+        current = song
+        queue = list.ifEmpty { listOf(song) }
+        currentIndex = queue.indexOfFirst { it.key == song.key }.coerceAtLeast(0)
+        positionMs = startMs.coerceAtLeast(0L)
+        startPosition = positionMs
+        durationMs = song.durationMs.coerceAtLeast(0L)
+        prefetchArtworkFor(song)
+        onSessionStateRefresh?.invoke()
+    }
+
+    internal fun buildMediaMetadata(
+        song: Song,
+        titleOverride: String? = null,
+        artistOverride: String? = null,
+        albumOverride: String? = null,
+    ): MediaMetadata {
+        val activeSong = current?.takeIf { it.key == song.key } ?: song
+        val title = (titleOverride ?: activeSong.name).ifBlank { "LxMine" }
+        val artist = artistOverride ?: activeSong.singer
+        val album = albumOverride ?: activeSong.albumName
+        val cover = activeSong.coverUrl.trim()
+        val builder = MediaMetadata.Builder()
+            .setTitle(title)
+            .setDisplayTitle(title)
+            .setArtist(artist)
+            .setSubtitle(artist)
+            .setAlbumTitle(album)
+            .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
+            .setIsBrowsable(false)
+            .setIsPlayable(true)
+        if (cover.isNotEmpty()) {
+            runCatching { Uri.parse(cover) }.getOrNull()?.let { builder.setArtworkUri(it) }
+        }
+        val bytes = cachedArtworkBytes
+        if (bytes != null && bytes.isNotEmpty() && cachedArtworkKey == activeSong.key && cachedArtworkUrl == cover) {
+            builder.setArtworkData(bytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+        }
+        return builder.build()
+    }
+
+    internal fun currentSessionMetadata(): MediaMetadata? {
+        val song = current ?: return null
+        if (carLyricActiveOverride && currentCarLyricText.isNotBlank()) {
+            val fields = BluetoothCarLyrics.formatMetadata(song, currentCarLyricText, bluetoothCarLyricsMode)
+            return buildMediaMetadata(song, fields.title, fields.artist, fields.album)
+        }
+        return buildMediaMetadata(song)
+    }
+
+    private fun prefetchArtworkFor(song: Song) {
+        val ctx = appContext ?: return
+        val cover = song.coverUrl.trim()
+        if (cover.isEmpty()) {
+            if (cachedArtworkKey != song.key) {
+                cachedArtworkKey = song.key
+                cachedArtworkUrl = ""
+                cachedArtworkBytes = null
+            }
+            return
+        }
+        if (cachedArtworkKey == song.key && cachedArtworkUrl == cover && cachedArtworkBytes != null) return
+        val targetKey = song.key
+        artworkJob?.cancel()
+        artworkJob = scope.launch {
+            val jpeg = withContext(Dispatchers.IO) {
+                OkHttpArtworkBitmapLoader.fetchArtworkJpegBytes(ctx, cover)
+            }
+            if (current?.key != targetKey) return@launch
+            if (jpeg != null && jpeg.isNotEmpty()) {
+                cachedArtworkKey = targetKey
+                cachedArtworkUrl = cover
+                cachedArtworkBytes = jpeg
+                val activeSong = current ?: return@launch
+                val active = player
+                val item = active?.currentMediaItem
+                if (active != null && item != null && item.mediaId == targetKey) {
+                    val refreshed = currentSessionMetadata() ?: buildMediaMetadata(activeSong)
+                    runCatching {
+                        active.replaceMediaItem(
+                            active.currentMediaItemIndex,
+                            item.buildUpon().setMediaMetadata(refreshed).build(),
+                        )
+                    }
+                }
+                onSessionStateRefresh?.invoke()
+            }
+        }
+    }
 
     private var player: ExoPlayer? = null
     internal val spectrum = PcmSpectrum()
@@ -246,14 +373,14 @@ object PlaybackController {
                 val eased = Math.pow(t.toDouble(), 1.65).toFloat()
                 val nextVol = (startVol + (1f - startVol) * eased).coerceIn(0f, 1f)
                 ppFadeVolume = nextVol
-                exoPlayer.volume = nextVol
+                runCatching { exoPlayer.volume = nextVol }
                 if (t >= 1f) break
                 delay(16)
             }
             if (ppFadeDirection == "in") {
                 ppFadeDirection = ""
                 ppFadeVolume = 1f
-                if (!autoMixActive) exoPlayer.volume = 1f
+                if (player === exoPlayer && !autoMixActive) runCatching { exoPlayer.volume = 1f }
             }
         }
     }
@@ -440,11 +567,16 @@ object PlaybackController {
         if (current?.key != song.key) return
         current = song
         queue = queue.map { if (it.key == song.key) song else it }
-        val active = player ?: return
-        val item = active.currentMediaItem ?: return
-        if (item.mediaId != song.key) return
-        val metadata = item.mediaMetadata.buildUpon().setArtworkUri(song.coverUrl.takeIf { it.isNotEmpty() }?.let(Uri::parse)).build()
-        active.replaceMediaItem(active.currentMediaItemIndex, item.buildUpon().setMediaMetadata(metadata).build())
+        prefetchArtworkFor(song)
+        val active = player
+        val item = active?.currentMediaItem
+        if (active != null && item != null && item.mediaId == song.key) {
+            val metadata = currentSessionMetadata() ?: buildMediaMetadata(song)
+            runCatching {
+                active.replaceMediaItem(active.currentMediaItemIndex, item.buildUpon().setMediaMetadata(metadata).build())
+            }
+        }
+        onSessionStateRefresh?.invoke()
     }
 
     /** 原位替换队列中的歌曲（如切换平台或批量补全封面）。 */
@@ -567,6 +699,7 @@ object PlaybackController {
                             pendingDurationGatePlay = false
                             if (autoPlay && playPauseFadeEnabled) startFadeIn(exoPlayer, 680L, 0.01f) else exoPlayer.volume = 1f
                             exoPlayer.playWhenReady = autoPlay
+                            onSessionStateRefresh?.invoke()
                         }
                         if (startPosition > 200L) {
                             val safeDur = maxOf(
@@ -613,6 +746,7 @@ object PlaybackController {
                 emitState(if (isPlaying) "playing" else "paused")
                 if (isPlaying) startTicker() else stopTicker()
                 syncBluetoothCarLyric(force = true)
+                onSessionStateRefresh?.invoke()
             }
 
             override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
@@ -873,6 +1007,7 @@ object PlaybackController {
                 val nextDur = deck.duration.takeIf { it > 0L } ?: nextSong.durationMs
                 val idx = queue.indexOfFirst { it.key == nextSong.key }
                 if (idx >= 0) currentIndex = idx
+                upNextKeys.removeAll { it == nextSong.key }
                 current = nextSong
                 currentUrl = nextUrl
                 nextShuffleSongKey = ""
@@ -883,12 +1018,8 @@ object PlaybackController {
                 previewRecovering = false
                 pendingDurationGatePlay = false
                 localPath = if (nextUrl.startsWith("file://")) nextUrl.removePrefix("file://") else null
-                val metadata = MediaMetadata.Builder()
-                    .setTitle(nextSong.name)
-                    .setArtist(nextSong.singer)
-                    .setAlbumTitle(nextSong.albumName)
-                    .setArtworkUri(nextSong.coverUrl.takeIf { it.isNotEmpty() }?.let(Uri::parse))
-                    .setIsBrowsable(false).setIsPlayable(true).build()
+                prefetchArtworkFor(nextSong)
+                val metadata = buildMediaMetadata(nextSong)
                 val uri = if (nextUrl.startsWith("file://")) Uri.fromFile(java.io.File(nextUrl.removePrefix("file://"))) else Uri.parse(nextUrl)
                 val targetItem = MediaItem.Builder().setUri(uri).setMediaId(nextSong.key).setMediaMetadata(metadata).build()
                 mainPlayer.setMediaItem(targetItem, resumePos)
@@ -911,9 +1042,12 @@ object PlaybackController {
                 autoMixActive = false
                 emitTime(committedPos)
                 onAutoMixCommit?.invoke(nextSong, nextUrl)
+                onSessionStateRefresh?.invoke()
             } catch (_: Throwable) {
-                mainPlayer.volume = 1f
-                runCatching { mainPlayer.setPlaybackParameters(androidx.media3.common.PlaybackParameters(1f, 1f)) }
+                if (player === mainPlayer) {
+                    runCatching { mainPlayer.volume = 1f }
+                    runCatching { mainPlayer.setPlaybackParameters(androidx.media3.common.PlaybackParameters(1f, 1f)) }
+                }
                 disposeSecondary()
                 autoMixActive = false
             }
@@ -971,13 +1105,16 @@ object PlaybackController {
             val dur = durationMs.coerceAtLeast(300L)
             val startAt = System.currentTimeMillis()
             while (true) {
+                if (player !== active) return@launch
                 val t = ((System.currentTimeMillis() - startAt).toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                active.volume = (1f - t).coerceIn(0f, 1f)
+                runCatching { active.volume = (1f - t).coerceIn(0f, 1f) }
                 if (t >= 1f) break
                 delay(55)
             }
-            pause()
-            active.volume = 1f
+            if (player === active) {
+                pause()
+                runCatching { active.volume = 1f }
+            }
         }
     }
 
@@ -1007,6 +1144,7 @@ object PlaybackController {
     }
 
     private fun internalPlay(song: Song, startMs: Long, autoPlay: Boolean, fromAutoAdvance: Boolean = false) {
+        ensureServiceStarted()
         if (!fromAutoAdvance) consecutiveAutoSkipCount = 0
         interruptedByCall = false
         lastInterruptResumeAt = 0L
@@ -1018,6 +1156,7 @@ object PlaybackController {
         seekGuardTarget = -1L
         seekGuardUntil = 0L
         nextShuffleSongKey = ""
+        upNextKeys.removeAll { it == song.key }
         previewRetryKey = ""
         previewRetryCount = 0
         previewBadUrls.clear()
@@ -1041,15 +1180,19 @@ object PlaybackController {
             seekGuardUntil = System.currentTimeMillis() + 9500L
         }
         current = song
-        // 切歌先停旧音频并清掉旧地址与旧时间轴：避免下一首已切换但进度条/歌词仍滞留上一首。
+        // 切歌先暂停旧音频但保留 MediaItem，避免清空媒体队列导致系统控制中心与厂商灵动岛闪退断连。
         currentUrl = ""
         playing = false
         positionMs = startPosition
         durationMs = song.durationMs
-        player?.stop()
-        player?.clearMediaItems()
+        runCatching {
+            player?.playWhenReady = false
+            player?.pause()
+        }
+        prefetchArtworkFor(song)
         onSongChanged?.invoke(song)
         emitTime(positionMs)
+        onSessionStateRefresh?.invoke()
         val local = localResolver?.invoke(song)
         if (!local.isNullOrEmpty()) {
             localPath = local
@@ -1060,6 +1203,8 @@ object PlaybackController {
         val resolver = urlResolver
         if (resolver == null) {
             isResolvingTrack = false
+            onError?.invoke("当前音源服务未就绪")
+            onSessionStateRefresh?.invoke()
             return
         }
         resolveJob = scope.launch {
@@ -1082,9 +1227,14 @@ object PlaybackController {
                 if (token != playToken) return@launch
                 isResolvingTrack = false
                 currentUrl = ""
-                player?.pause()
+                runCatching {
+                    player?.playWhenReady = false
+                    player?.pause()
+                }
                 playing = false
                 emitState("paused")
+                onError?.invoke(friendlyError(error.message))
+                onSessionStateRefresh?.invoke()
                 // 仅在播完自动切下一首遇到失效曲目时允许有界静默跳过（最多 2 首）；
                 // 用户手动点播或重启后点击播放绝不擅自连跳多首歌曲。
                 if (fromAutoAdvance && autoPlay && queue.size > 1 && consecutiveAutoSkipCount < 2) {
@@ -1104,20 +1254,16 @@ object PlaybackController {
                 main.postDelayed({ prepareUrl(url, song, token, attempt + 1) }, 100)
             } else {
                 isResolvingTrack = false
+                onError?.invoke("播放器服务未就绪，请重试")
+                onSessionStateRefresh?.invoke()
             }
             return
         }
         isResolvingTrack = false
         currentUrl = url
         onSourceReady?.invoke(song, currentUrl)
-        val metadata = MediaMetadata.Builder()
-            .setTitle(song.name)
-            .setArtist(song.singer)
-            .setAlbumTitle(song.albumName)
-            .setArtworkUri((current?.takeIf { it.key == song.key } ?: song).coverUrl.takeIf { it.isNotEmpty() }?.let(Uri::parse))
-            .setIsBrowsable(false)
-            .setIsPlayable(true)
-            .build()
+        prefetchArtworkFor(song)
+        val metadata = buildMediaMetadata(song)
         val item = MediaItem.Builder()
             .setUri(url)
             .setMediaId(song.key)
@@ -1138,20 +1284,16 @@ object PlaybackController {
                 main.postDelayed({ prepareLocal(path, song, token, attempt + 1) }, 100)
             } else {
                 isResolvingTrack = false
+                onError?.invoke("播放器服务未就绪，请重试")
+                onSessionStateRefresh?.invoke()
             }
             return
         }
         isResolvingTrack = false
         currentUrl = "file://$path"
         onSourceReady?.invoke(song, currentUrl)
-        val metadata = MediaMetadata.Builder()
-            .setTitle(song.name)
-            .setArtist(song.singer)
-            .setAlbumTitle(song.albumName)
-            .setArtworkUri(song.coverUrl.takeIf { it.isNotEmpty() }?.let(Uri::parse))
-            .setIsBrowsable(false)
-            .setIsPlayable(true)
-            .build()
+        prefetchArtworkFor(song)
+        val metadata = buildMediaMetadata(song)
         val item = MediaItem.Builder()
             .setUri(Uri.fromFile(java.io.File(path)))
             .setMediaId(song.key)
@@ -1181,17 +1323,26 @@ object PlaybackController {
         }
         val active = player
         if (fromSession) {
-            // 车机/蓝牙/系统播控暂停必须立即暂停 ExoPlayer，让 MediaSession/AVRCP 零延迟切入 STATE_PAUSED，
-            // 避免 620ms 淡出期间仍上报 STATE_PLAYING 导致车机重发播控命令把音乐重新拉起。
+            // 车机/蓝牙/系统播控/灵动岛暂停必须立即生效并中止加载中状态，
+            // 让 MediaSession/AVRCP 零延迟切入 STATE_PAUSED，按钮立刻切换回「播放」。
             lastRemotePauseAt = android.os.SystemClock.elapsedRealtime()
+            if (isResolvingTrack) {
+                playToken++
+                resolveJob?.cancel()
+                resolveJob = null
+                isResolvingTrack = false
+            }
             stopTicker()
             cancelPlayPauseFade(false)
-            active?.volume = 1f
-            active?.playWhenReady = false
-            active?.pause()
+            runCatching {
+                active?.volume = 1f
+                active?.playWhenReady = false
+                active?.pause()
+            }
             playing = false
             emitState("paused")
             syncBluetoothCarLyric(force = true)
+            onSessionStateRefresh?.invoke()
             return
         }
         if (playPauseFadeEnabled && active != null && active.isPlaying) {
@@ -1203,6 +1354,7 @@ object PlaybackController {
             playing = false
             emitState("paused")
             onFadeOutChanged?.invoke(true)
+            onSessionStateRefresh?.invoke()
             ppFadeJob = scope.launch {
                 val dur = 620L
                 val startAt = System.currentTimeMillis()
@@ -1211,31 +1363,37 @@ object PlaybackController {
                     val t = ((System.currentTimeMillis() - startAt).toFloat() / dur.toFloat()).coerceIn(0f, 1f)
                     val nextVol = (startVol * Math.pow(kotlin.math.cos(t * Math.PI * 0.5), 1.8).toFloat()).coerceIn(0f, 1f)
                     ppFadeVolume = nextVol
-                    active.volume = nextVol
+                    runCatching { active.volume = nextVol }
                     if (t >= 1f) break
                     delay(16)
                 }
-                if (ppFadeDirection == "out") {
+                if (player === active && ppFadeDirection == "out") {
                     ppFadeDirection = ""
-                    active.playWhenReady = false
-                    active.pause()
-                    active.volume = 1f
+                    runCatching {
+                        active.playWhenReady = false
+                        active.pause()
+                        active.volume = 1f
+                    }
                     ppFadeVolume = 1f
-                    emitTime(active.currentPosition.coerceAtLeast(0L))
+                    emitTime(runCatching { active.currentPosition }.getOrDefault(positionMs).coerceAtLeast(0L))
                     syncBluetoothCarLyric(force = true)
                     onFadeOutChanged?.invoke(false)
+                    onSessionStateRefresh?.invoke()
                 }
             }
             return
         }
         stopTicker()
         cancelPlayPauseFade(true)
-        active?.volume = 1f
-        active?.playWhenReady = false
-        active?.pause()
+        runCatching {
+            active?.volume = 1f
+            active?.playWhenReady = false
+            active?.pause()
+        }
         playing = false
         emitState("paused")
         syncBluetoothCarLyric(force = true)
+        onSessionStateRefresh?.invoke()
     }
 
     fun resume(fromSession: Boolean = false): Boolean {
@@ -1244,25 +1402,60 @@ object PlaybackController {
             if (sincePause in 0L..320L) return false
         }
         cancelFade()
-        val exoPlayer = player ?: return false
-        if (current == null || currentUrl.isEmpty()) return false
+        val exoPlayer = player
+        if (current == null && queue.isNotEmpty()) {
+            current = queue[currentIndex.coerceIn(0, queue.lastIndex)]
+        }
+        val activeSong = current
+        if (activeSong == null) {
+            if (fromSession) onRemotePlayRequest?.invoke()
+            return false
+        }
+        if (isResolvingTrack) {
+            autoPlay = true
+            pendingDurationGatePlay = true
+            onSessionStateRefresh?.invoke()
+            return true
+        }
+        if (exoPlayer == null) {
+            ensureServiceStarted()
+            internalPlay(activeSong, positionMs.coerceAtLeast(0L), autoPlay = true)
+            return true
+        }
+        val needsPrepare = currentUrl.isEmpty() ||
+            exoPlayer.mediaItemCount == 0 ||
+            exoPlayer.playbackState == Player.STATE_IDLE ||
+            exoPlayer.playerError != null
+        if (needsPrepare) {
+            val dur = maxOf(durationMs, activeSong.durationMs)
+            val resumePos = if (dur > 5000L && positionMs >= dur - 2500L) 0L else positionMs.coerceAtLeast(0L)
+            internalPlay(activeSong, resumePos, autoPlay = true)
+            return true
+        }
         autoPlay = true
         if (ppFadeDirection == "out" && exoPlayer.isPlaying) {
             val from = ppFadeVolume.coerceIn(0.02f, 1f)
             playing = true
             emitState("playing")
             startTicker()
-            if (playPauseFadeEnabled) startFadeIn(exoPlayer, 540L, from) else cancelPlayPauseFade(true)
+            if (playPauseFadeEnabled && !fromSession) startFadeIn(exoPlayer, 540L, from) else cancelPlayPauseFade(true)
+            onSessionStateRefresh?.invoke()
             return true
+        }
+        if (exoPlayer.playbackState == Player.STATE_ENDED) {
+            runCatching { exoPlayer.seekTo(0L) }
         }
         if (playPauseFadeEnabled && !fromSession) {
             startFadeIn(exoPlayer, 680L, 0.01f)
         } else {
             cancelPlayPauseFade(false)
-            exoPlayer.volume = 1f
+            runCatching { exoPlayer.volume = 1f }
         }
-        exoPlayer.playWhenReady = true
-        exoPlayer.play()
+        runCatching {
+            exoPlayer.playWhenReady = true
+            exoPlayer.play()
+        }
+        onSessionStateRefresh?.invoke()
         return true
     }
 
@@ -1279,6 +1472,7 @@ object PlaybackController {
 
     /** 与鸿蒙 advance 同规则：顺序播放到末尾停止，单曲循环原地重播，随机复用已预选的下一首以与过渡对齐。 */
     fun advance(step: Int, completed: Boolean = false, fromAutoAdvance: Boolean = false) {
+        if (onRoamAdvance?.invoke(step, completed) == true) return
         if (queue.isEmpty() || current == null) return
         val index = queue.indexOfFirst { it.key == current?.key }.coerceAtLeast(0)
         if (completed && mode == "顺序播放" && index >= queue.lastIndex) {
@@ -1371,16 +1565,7 @@ object PlaybackController {
                     val item = MediaItem.Builder()
                         .setMediaId(song.key)
                         .setUri(altUrl)
-                        .setMediaMetadata(
-                            MediaMetadata.Builder()
-                                .setTitle(song.name)
-                                .setArtist(song.singer)
-                                .setAlbumTitle(song.albumName)
-                                .setArtworkUri(song.coverUrl.takeIf { it.isNotEmpty() }?.let(Uri::parse))
-                                .setIsBrowsable(false)
-                                .setIsPlayable(true)
-                                .build()
-                        )
+                        .setMediaMetadata(buildMediaMetadata(song))
                         .build()
                     if (safeResume > 1000L) {
                         exoPlayer.setMediaItem(item, safeResume)
@@ -1495,25 +1680,36 @@ object PlaybackController {
         DesktopLyricsOverlay.updatePlayback(current, state == "playing", livePositionMs())
     }
 
+    internal fun buildSessionConnectionResult(
+        session: MediaSession,
+        base: MediaSession.ConnectionResult,
+    ): MediaSession.ConnectionResult {
+        // 单曲 MediaItem 没有“下一首”，但应用自己维护队列：显式放开上一首/下一首/播放暂停/准备/拖动与时间线命令，同时保留 MediaLibrarySession 的浏览命令。
+        val commands = base.availablePlayerCommands.buildUpon()
+            .add(Player.COMMAND_PLAY_PAUSE)
+            .add(Player.COMMAND_PREPARE)
+            .add(Player.COMMAND_STOP)
+            .add(Player.COMMAND_SEEK_TO_NEXT)
+            .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+            .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+            .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+            .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+            .add(Player.COMMAND_GET_CURRENT_MEDIA_ITEM)
+            .add(Player.COMMAND_GET_TIMELINE)
+            .add(Player.COMMAND_GET_METADATA)
+            .add(Player.COMMAND_GET_MEDIA_ITEMS_METADATA)
+            .build()
+        return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+            .setAvailableSessionCommands(base.availableSessionCommands)
+            .setAvailablePlayerCommands(commands)
+            .build()
+    }
+
     val sessionCallback = object : MediaSession.Callback {
         override fun onConnect(
             session: MediaSession,
             controller: MediaSession.ControllerInfo,
-        ): MediaSession.ConnectionResult {
-            val result = super.onConnect(session, controller)
-            // 单曲 MediaItem 没有“下一首”，但应用自己维护队列：显式放开上一首/下一首/播放暂停/拖动命令。
-            val commands = result.availablePlayerCommands.buildUpon()
-                .add(Player.COMMAND_SEEK_TO_NEXT)
-                .add(Player.COMMAND_SEEK_TO_PREVIOUS)
-                .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
-                .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
-                .add(Player.COMMAND_PLAY_PAUSE)
-                .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
-                .build()
-            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-                .setAvailablePlayerCommands(commands)
-                .build()
-        }
+        ): MediaSession.ConnectionResult = buildSessionConnectionResult(session, super.onConnect(session, controller))
 
         override fun onMediaButtonEvent(
             session: MediaSession,
@@ -1605,28 +1801,24 @@ object PlaybackController {
     }
 
     private fun applySessionMetadata(song: Song, title: String, artist: String, album: String) {
-        val active = player ?: return
-        val item = active.currentMediaItem ?: return
-        if (item.mediaId != song.key) return
-        val curMeta = item.mediaMetadata
-        if (curMeta.title?.toString() == title &&
-            curMeta.artist?.toString() == artist &&
-            curMeta.albumTitle?.toString() == album
-        ) return
-        val updatedMeta = curMeta.buildUpon()
-            .setTitle(title)
-            .setArtist(artist)
-            .setAlbumTitle(album)
-            .setArtworkUri(song.coverUrl.takeIf { it.isNotEmpty() }?.let(Uri::parse))
-            .setIsBrowsable(false)
-            .setIsPlayable(true)
-            .build()
-        runCatching {
-            active.replaceMediaItem(
-                active.currentMediaItemIndex,
-                item.buildUpon().setMediaMetadata(updatedMeta).build(),
-            )
+        val active = player
+        val item = active?.currentMediaItem
+        val updatedMeta = buildMediaMetadata(song, title, artist, album)
+        if (active != null && item != null && item.mediaId == song.key) {
+            val curMeta = item.mediaMetadata
+            if (curMeta.title?.toString() != title ||
+                curMeta.artist?.toString() != artist ||
+                curMeta.albumTitle?.toString() != album
+            ) {
+                runCatching {
+                    active.replaceMediaItem(
+                        active.currentMediaItemIndex,
+                        item.buildUpon().setMediaMetadata(updatedMeta).build(),
+                    )
+                }
+            }
         }
+        onSessionStateRefresh?.invoke()
     }
 
     private fun syncBluetoothCarLyric(force: Boolean) {

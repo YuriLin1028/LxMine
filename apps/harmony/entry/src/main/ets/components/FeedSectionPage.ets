@@ -116,12 +116,12 @@ export struct FeedSectionPage {
             onBatchCollect: () => { const list = this.orderedSongs(); if (list.length) this.onBatchCollectSongs(list); },
             onBatchDownload: () => { const list = this.orderedSongs(); if (list.length) this.onBatchDownloadSongs(list); } })
           Column({ space: 8 }) {
-            ForEach(this.orderedSongs(), (song: Song) => { this.songRow(song) }, (song: Song) => `${song.source}:${song.id}|${song.coverUrl ?? ''}`)
+            ForEach(this.orderedSongs(), (song: Song) => { this.songRow(song) }, (song: Song, idx: number) => `${song.source}:${song.id}|${song.coverUrl ?? ''}#${idx}`)
           }.width('100%')
         }
         if (this.playlists.length) {
           Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, space: { main: LengthMetrics.vp(10), cross: LengthMetrics.vp(18) } }) {
-            ForEach(this.playlists, (item: FeedPlaylist) => { this.feedCard(item) }, (item: FeedPlaylist) => `${item.id}|${item.cover ?? ''}|${item.count}`)
+            ForEach(this.playlists, (item: FeedPlaylist) => { this.feedCard(item) }, (item: FeedPlaylist, idx: number) => `${item.id}|${item.cover ?? ''}|${item.count}#${idx}`)
           }.width('100%')
         }
         if (this.localPlaylists.length) {
@@ -141,7 +141,7 @@ export struct FeedSectionPage {
         }
       }.width('100%').constraintSize({ maxWidth: 1000 }).padding({ left: this.wide ? 32 : 20, right: this.wide ? 32 : 20, top: this.contentTop + 16, bottom: 180 }).alignItems(HorizontalAlign.Start)
       }.width('100%').justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Top)
-    }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).fadingEdge(false)
+    }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
       .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.scroller.currentOffset().yOffset); })
       if (this.orderOpen) {
         SongOrderDialog({ songs: this.orderSongs, wide: this.wide, statusInset: this.statusInset, bottomInset: this.bottomInset,

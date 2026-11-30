@@ -82,7 +82,7 @@ fun OverlayScaffold(
     }
 }
 
-/** 手动排列 / 播放队列排序：长按并拖动条目排序，确认后把顺序写回当前列表。 */
+/** 手动排列 / 播放队列排序：原生容器级长按拖动 + 边缘连续自动滚屏，确认后把顺序写回当前列表。 */
 @Composable
 fun SongOrderDialog(
     songs: List<Song>,
@@ -93,13 +93,28 @@ fun SongOrderDialog(
     onCancel: () -> Unit,
     onDone: (List<String>) -> Unit,
 ) {
-    val order = remember(songs) { mutableStateListOf<Song>().apply { addAll(songs) } }
-    var draggingIndex by remember { mutableIntStateOf(-1) }
-    var dragOffset by remember { mutableFloatStateOf(0f) }
+    val order = remember(songs) {
+        mutableStateListOf<EditableSongItem>().apply {
+            songs.forEachIndexed { idx, song -> add(EditableSongItem("${song.key}#$idx", song)) }
+        }
+    }
     val density = LocalDensity.current
-    val itemHeight = 48.dp
-    val itemHeightPx = with(density) { itemHeight.toPx() }
+    val itemHeight = 50.dp
+    val topPaddingPx = with(density) { 84.dp.toPx() }
     val listState = rememberLazyListState()
+    val reorderState = rememberReorderableLazyListState(
+        listState = listState,
+        itemCount = order.size,
+        headerCount = 0,
+        topBlurPadding = 84.dp,
+        edgeZone = 68.dp,
+        onMove = { from, to ->
+            if (from in order.indices && to in order.indices && from != to) {
+                val moved = order.removeAt(from)
+                order.add(to, moved)
+            }
+        },
+    )
     val navBottom = if (wide) 0.dp else WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     GlassSheet(onDismiss = onCancel, wide = wide, large = true) {
@@ -115,7 +130,7 @@ fun SongOrderDialog(
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Text(title, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = TEXT)
-                        Text("长按歌曲并拖动，松手即可调整顺序", fontSize = 12.sp, color = MUTED)
+                        Text("长按歌曲上下拖动，拖至边缘自动滚屏，松手即可落位", fontSize = 12.sp, color = MUTED)
                     }
                     SheetHeaderTextAction("关闭", color = MUTED, onClick = onCancel)
                 }
@@ -129,60 +144,33 @@ fun SongOrderDialog(
                 ) {
                     Spacer(Modifier.weight(1f))
                     PillButton("取消", filled = false, onClick = onCancel)
-                    PillButton("完成", filled = true, onClick = { onDone(order.map { it.key }) })
+                    PillButton("完成", filled = true, onClick = { onDone(order.map { it.song.key }) })
                 }
             },
         ) {
             LazyColumn(
                 state = listState,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .reorderableLazyList(reorderState, topPaddingPx),
                 contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 84.dp, bottom = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                // key 必须用歌曲本身：用 index 会让每次换位都重建条目，长按拖动只能挪一格。
-                itemsIndexed(order, key = { _, song -> song.key }) { index, song ->
-                    val isDragging = index == draggingIndex
+                itemsIndexed(order, key = { _, entry -> entry.uid }) { index, entry ->
+                    val isDragging = reorderState.draggingKey == entry.uid
                     Row(
                         modifier = Modifier
+                            .then(if (isDragging) Modifier else Modifier.animateItem())
                             .fillMaxWidth()
                             .height(itemHeight)
-                            .zIndex(if (isDragging) 1f else 0f)
-                            .graphicsLayer { translationY = if (isDragging) dragOffset else 0f }
+                            .zIndex(if (isDragging) 2f else 0f)
+                            .graphicsLayer {
+                                translationY = if (isDragging) reorderState.dragDeltaY else 0f
+                                scaleX = if (isDragging) 1.02f else 1f
+                                scaleY = if (isDragging) 1.02f else 1f
+                            }
                             .clip(RoundedCornerShape(10.dp))
                             .background(if (isDragging) ROW_ACTIVE_BG else Color.Transparent)
-                            .pointerInput(song.key, order.size) {
-                                detectDragGesturesAfterLongPress(
-                                    onDragStart = {
-                                        draggingIndex = order.indexOfFirst { it.key == song.key }
-                                        dragOffset = 0f
-                                    },
-                                    onDrag = { change, amount ->
-                                        change.consume()
-                                        dragOffset += amount.y
-                                        val step = (dragOffset / itemHeightPx).roundToInt()
-                                        if (step != 0) {
-                                            val from = draggingIndex
-                                            if (from in order.indices) {
-                                                val to = (from + step).coerceIn(0, order.lastIndex)
-                                                if (to != from) {
-                                                    val moved = order.removeAt(from)
-                                                    order.add(to, moved)
-                                                    draggingIndex = to
-                                                    dragOffset -= (to - from) * itemHeightPx
-                                                }
-                                            }
-                                        }
-                                    },
-                                    onDragEnd = {
-                                        draggingIndex = -1
-                                        dragOffset = 0f
-                                    },
-                                    onDragCancel = {
-                                        draggingIndex = -1
-                                        dragOffset = 0f
-                                    },
-                                )
-                            }
                             .padding(horizontal = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -191,14 +179,14 @@ fun SongOrderDialog(
                             (index + 1).toString().padStart(2, '0'),
                             fontSize = 11.sp,
                             color = MUTED,
-                            modifier = Modifier.width(22.dp),
+                            modifier = Modifier.width(26.dp),
                         )
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(song.name, fontSize = 13.sp, color = TEXT, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(song.singer, fontSize = 10.sp, color = MUTED, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(entry.song.name, fontSize = 13.sp, color = TEXT, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(entry.song.singer, fontSize = 10.sp, color = MUTED, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         Box(Modifier.width(28.dp), contentAlignment = Alignment.Center) {
-                            AssetIcon("ic_queue.svg", size = 18.dp, tint = MUTED, systemSymbol = false)
+                            AssetIcon("ic_queue.svg", size = 18.dp, tint = if (isDragging) ACCENT else MUTED, systemSymbol = false)
                         }
                     }
                 }
@@ -381,12 +369,23 @@ fun PlaylistEditDialog(
         }
     }
     val checkedMap = remember(playlist.id, playlist.updatedAt) { mutableStateMapOf<String, Boolean>() }
-    var draggingIndex by remember { mutableIntStateOf(-1) }
-    var dragOffset by remember { mutableFloatStateOf(0f) }
     val density = LocalDensity.current
     val itemHeight = 50.dp
-    val itemHeightPx = with(density) { itemHeight.toPx() }
+    val topPaddingPx = with(density) { 84.dp.toPx() }
     val listState = rememberLazyListState()
+    val reorderState = rememberReorderableLazyListState(
+        listState = listState,
+        itemCount = items.size,
+        headerCount = 2,
+        topBlurPadding = 84.dp,
+        edgeZone = 68.dp,
+        onMove = { from, to ->
+            if (from in items.indices && to in items.indices && from != to) {
+                val moved = items.removeAt(from)
+                items.add(to, moved)
+            }
+        },
+    )
     val selectedItems = items.filter { checkedMap[it.uid] == true }
     val selectedCount = selectedItems.size
     val allChecked = items.isNotEmpty() && selectedCount == items.size
@@ -431,7 +430,9 @@ fun PlaylistEditDialog(
         ) {
             LazyColumn(
                 state = listState,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .reorderableLazyList(reorderState, topPaddingPx),
                 contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 84.dp, bottom = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
@@ -537,49 +538,21 @@ fun PlaylistEditDialog(
                     }
                 } else {
                     itemsIndexed(items, key = { _, entry -> entry.uid }) { index, entry ->
-                        val isDragging = index == draggingIndex
+                        val isDragging = reorderState.draggingKey == entry.uid
                         val isChecked = checkedMap[entry.uid] == true
                         Row(
                             modifier = Modifier
+                                .then(if (isDragging) Modifier else Modifier.animateItem())
                                 .fillMaxWidth()
                                 .height(itemHeight)
-                                .zIndex(if (isDragging) 1f else 0f)
-                                .graphicsLayer { translationY = if (isDragging) dragOffset else 0f }
+                                .zIndex(if (isDragging) 2f else 0f)
+                                .graphicsLayer {
+                                    translationY = if (isDragging) reorderState.dragDeltaY else 0f
+                                    scaleX = if (isDragging) 1.02f else 1f
+                                    scaleY = if (isDragging) 1.02f else 1f
+                                }
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(if (isDragging) ROW_ACTIVE_BG else Color.Transparent)
-                                .pointerInput(entry.uid, items.size) {
-                                    detectDragGesturesAfterLongPress(
-                                        onDragStart = {
-                                            draggingIndex = items.indexOfFirst { it.uid == entry.uid }
-                                            dragOffset = 0f
-                                        },
-                                        onDrag = { change, amount ->
-                                            change.consume()
-                                            dragOffset += amount.y
-                                            val step = (dragOffset / itemHeightPx).roundToInt()
-                                            if (step != 0) {
-                                                val from = draggingIndex
-                                                if (from in items.indices) {
-                                                    val to = (from + step).coerceIn(0, items.lastIndex)
-                                                    if (to != from) {
-                                                        val moved = items.removeAt(from)
-                                                        items.add(to, moved)
-                                                        draggingIndex = to
-                                                        dragOffset -= (to - from) * itemHeightPx
-                                                    }
-                                                }
-                                            }
-                                        },
-                                        onDragEnd = {
-                                            draggingIndex = -1
-                                            dragOffset = 0f
-                                        },
-                                        onDragCancel = {
-                                            draggingIndex = -1
-                                            dragOffset = 0f
-                                        },
-                                    )
-                                }
                                 .clickable { checkedMap[entry.uid] = !isChecked }
                                 .padding(horizontal = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,

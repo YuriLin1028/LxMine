@@ -46,6 +46,15 @@ export class ArrayDataSource<T> implements IDataSource {
       listener.onDataChange(index);
     }
   }
+  /** 专供 ArkUI LazyForEach.onMove 回调使用：仅同步底层数组顺序，避免重复触发 onDataMove 导致双移位。 */
+  moveSilent(from: number, to: number): void {
+    if (from < 0 || from >= this.items.length || to < 0 || to >= this.items.length || from === to) return;
+    const moved = this.items.splice(from, 1)[0];
+    this.items.splice(to, 0, moved);
+  }
+  snapshot(): T[] {
+    return this.items.slice();
+  }
   reload(): void {
     for (const listener of this.listeners) {
       listener.onDataReloaded();

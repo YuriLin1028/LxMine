@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -190,12 +191,12 @@ fun AppSheets(vm: AppViewModel) {
         AddToPlaylistDialog(vm)
         return
     }
-    val largeSheet = vm.sheet == "播放队列" || vm.sheet == "更多" || vm.sheet == "耳返监听"
+    val largeSheet = vm.sheet == "播放队列" || vm.sheet == "更多" || vm.sheet == "耳返监听" || vm.sheet == "自组声场"
     key("main:${vm.sheet}") {
         GlassSheet(onDismiss = { vm.closeSheet() }, wide = vm.wide, large = largeSheet) {
             if (largeSheet) {
                 FixedSheetScrollScaffold(
-                    headerBlurHeight = 76f,
+                    headerBlurHeight = if (vm.sheet == "自组声场") 86f else 76f,
                     header = {
                         Row(
                             modifier = Modifier
@@ -204,38 +205,76 @@ fun AppSheets(vm: AppViewModel) {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Row(
-                                modifier = Modifier.weight(1f),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    vm.sheet,
-                                    fontSize = 24.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = TEXT,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (vm.sheet == "耳返监听") {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(ACCENT.copy(alpha = 0.2f))
-                                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                            if (vm.sheet == "自组声场") {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
-                                        Text("Beta", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = ACCENT)
+                                        Text("自组声场", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = TEXT, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(ACCENT.copy(alpha = 0.2f))
+                                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                        ) {
+                                            Text("Beta", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = ACCENT)
+                                        }
+                                    }
+                                    Text(vm.soundfieldSummary(), fontSize = 12.sp, color = ACCENT, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                val sfActive = vm.soundfieldActive()
+                                val canCal = sfActive && !vm.soundfieldCalibrating
+                                if (sfActive) {
+                                    SheetHeaderTextAction(
+                                        label = "自检对齐",
+                                        color = TEXT,
+                                        enabled = !vm.soundfieldCalibrating,
+                                    ) { vm.recheckSoundfieldSync() }
+                                }
+                                SheetHeaderTextAction(
+                                    label = if (vm.soundfieldCalibrating) "校准中…" else "一键校准",
+                                    color = TEXT,
+                                    enabled = canCal,
+                                ) { vm.requestSoundfieldCalibration() }
+                            } else {
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        vm.sheet,
+                                        fontSize = 24.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TEXT,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (vm.sheet == "耳返监听") {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(ACCENT.copy(alpha = 0.2f))
+                                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                                        ) {
+                                            Text("Beta", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = ACCENT)
+                                        }
+                                    }
+                                }
+                                if (vm.sheet == "播放队列" && !vm.roamMode && vm.queue.size > 1) {
+                                    SheetHeaderTextAction("排序", color = TEXT) {
+                                        vm.openSubSheetFromSheet("播放队列") {
+                                            vm.queueOrderOpen = true
+                                        }
                                     }
                                 }
                             }
-                            if (vm.sheet == "播放队列" && vm.queue.size > 1) {
-                                SheetHeaderTextAction("排序", color = TEXT) {
-                                    vm.openSubSheetFromSheet("播放队列") {
-                                        vm.queueOrderOpen = true
-                                    }
-                                }
+                            SheetHeaderTextAction("完成", color = ACCENT, enabled = !vm.busy) {
+                                val wasSf = vm.sheet == "自组声场"
+                                vm.closeSheet()
+                                if (wasSf) vm.maybeReturnToParentSheet()
                             }
-                            SheetHeaderTextAction("完成", color = ACCENT, enabled = !vm.busy) { vm.closeSheet() }
                         }
                     },
                 ) {
@@ -243,6 +282,7 @@ fun AppSheets(vm: AppViewModel) {
                         "播放队列" -> SongListInputQueue(vm, topPadding = 74.dp, bottomPadding = navBottom + 28.dp)
                         "更多" -> PlayerMoreSheet(vm, topPadding = 74.dp, bottomPadding = navBottom + 28.dp)
                         "耳返监听" -> EarMonitorSheetContent(vm, topPadding = 74.dp, bottomPadding = navBottom + 28.dp)
+                        "自组声场" -> SoundfieldSheetContent(vm, topPadding = 86.dp, bottomPadding = navBottom + 28.dp)
                     }
                 }
             } else {
@@ -389,11 +429,13 @@ private fun SongListInputQueue(
     topPadding: Dp = 74.dp,
     bottomPadding: Dp = 28.dp,
 ) {
-    val songs = vm.queue
+    val roamSingle = vm.roamMode && vm.selected != null
+    val songs = if (roamSingle) listOfNotNull(vm.selected) else vm.queue
     val likedKeys = vm.likedKeys
     val listState = rememberLazyListState()
     var initialPositioned by remember { mutableStateOf(false) }
-    LaunchedEffect(songs.size, vm.selected?.key) {
+    LaunchedEffect(songs.size, vm.selected?.key, roamSingle) {
+        if (roamSingle) return@LaunchedEffect
         val activeKey = vm.selected?.key ?: return@LaunchedEffect
         val index = songs.indexOfFirst { it.key == activeKey }
         if (index >= 0) {
@@ -414,19 +456,47 @@ private fun SongListInputQueue(
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = topPadding, bottom = bottomPadding),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
+        if (roamSingle) {
+            item(key = "roam-queue-banner") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(ACCENT.copy(alpha = if (AppAppearance.light) 0.14f else 0.12f))
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(Modifier.size(7.dp).clip(RoundedCornerShape(4.dp)).background(ACCENT))
+                    Text(
+                        "随心听模式 · 无限推荐，点击下一首即可持续发现",
+                        fontSize = 12.sp,
+                        color = ACCENT,
+                    )
+                }
+            }
+        }
         itemsIndexed(songs, key = { index, song -> "${song.key}:$index" }) { index, song ->
             SongRow(
                 song = song,
                 active = vm.selected?.key == song.key,
                 liked = song.key in likedKeys,
                 wide = vm.wide,
-                onClick = { vm.playSong(song, songs) },
+                onClick = {
+                    if (roamSingle) {
+                        vm.closeSheet()
+                        vm.showPlayer = true
+                    } else {
+                        vm.playSong(song, songs)
+                    }
+                },
                 onLike = { vm.like(song) },
                 onMore = { vm.addToPlaylist(song) },
                 onDownload = { vm.downloadSong(song) },
-                onPlayNext = if (vm.selected?.key != song.key) ({ vm.playNext(song) }) else null,
-                onSwitchPlatform = if (song.source != "local") ({ vm.openSwitchPlatformFromQueue(index, song) }) else null,
-                onRemove = { vm.removeFromQueue(song) },
+                onPlayNext = if (!roamSingle && vm.selected?.key != song.key) ({ vm.playNext(song) }) else null,
+                onSwitchPlatform = if (!roamSingle && song.source != "local") ({ vm.openSwitchPlatformFromQueue(index, song) }) else null,
+                onRemove = if (roamSingle) null else ({ vm.removeFromQueue(song) }),
                 removeLabel = "从队列移除",
             )
         }

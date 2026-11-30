@@ -64,6 +64,7 @@ export class StageAudioProxy {
       const line = head.split('\r\n')[0];
       if (line !== `GET /audio/${this.token} HTTP/1.1` || !this.remote) {
         connection.send({ data: 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' })
+          .catch(() => {})
           .finally(() => connection.close().catch(() => {})); return;
       }
       const range = head.match(/\r\nrange:\s*(bytes=\d*-\d*)\s*\r\n/i)?.[1];
@@ -110,8 +111,8 @@ export class StageAudioProxy {
       pending += typeof data === 'string' ? data.length : data.byteLength;
       if (pending > 8 * 1024 * 1024) { client.destroy(); connection.close().catch(() => {}); return; }
       const size = typeof data === 'string' ? data.length : data.byteLength;
-      chain = chain.then(async () => { await connection.send({ data }); pending -= size; this.stats.sent += size; });
-      chain.catch(() => { client.destroy(); connection.close().catch(() => {}); });
+      chain = chain.then(async () => { await connection.send({ data }); pending -= size; this.stats.sent += size; })
+        .catch(() => { client.destroy(); connection.close().catch(() => {}); });
     };
     client.on('headersReceive', (raw: Object) => {
       const incoming = raw as Record<string, string>;

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -176,13 +177,15 @@ fun HomePage(
     vm: AppViewModel,
     contentTop: Float,
     wide: Boolean,
+    scroll: androidx.compose.foundation.ScrollState = rememberScrollState(),
+    rubberTarget: androidx.compose.runtime.MutableFloatState? = null,
+    rubberOffset: androidx.compose.runtime.State<Float>? = null,
     onAnchorOffset: (String, Float) -> Unit,
     onScrollOffset: (Float, Boolean) -> Unit,
     onEdgeBottom: (Boolean) -> Unit,
 ) {
     val feed = vm.homeFeed
     val likedKeys = vm.likedKeys
-    val scroll = rememberScrollState()
     val density = LocalDensity.current.density.coerceAtLeast(1f)
     var newSongsSort by rememberSaveable { mutableStateOf("added") }
     var newSongsManual by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
@@ -197,6 +200,7 @@ fun HomePage(
         }.collect { state ->
             val (value, max, moving) = state ?: return@collect
             val offsetDp = value / density
+            vm.homeScrollOffsetDp = offsetDp
             onScrollOffset(offsetDp, moving)
             onEdgeBottom(max > 0 && value >= max - 2)
             vm.updateChipAnchorFromScroll(offsetDp)
@@ -207,23 +211,25 @@ fun HomePage(
         orderSongList(feed?.newSongs.orEmpty(), newSongsSort, newSongsManual)
     }
 
-    // 快捷胶囊点击 → 滚到对应板块（target 与 contentTop 均为 dp，乘回 density 得 px）。
+    // 快捷胶囊点击 → 滚到对应板块（target 与停靠底边均为 dp，乘回 density 得 px）。
     LaunchedEffect(vm.scrollRequest, density) {
         val anchor = vm.scrollRequest ?: return@LaunchedEffect
         val targetDp = vm.anchorOffsets[anchor]
         if (targetDp != null) {
-            val offsetPx = ((targetDp - (contentTop + 64f)) * density).toInt().coerceAtLeast(0)
+            val offsetPx = ((targetDp - (vm.statusInset + 128f)) * density).toInt().coerceAtLeast(0)
             scroll.animateScrollTo(offsetPx)
         }
         vm.scrollRequest = null
     }
 
+    val topPad = contentTop + 12f
     Box(Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .freeVerticalRubberBand(scroll, externalTarget = rubberTarget, externalOffset = rubberOffset)
                 .verticalScroll(scroll)
-                .padding(top = (contentTop + 64).dp, bottom = 180.dp),
+                .padding(top = topPad.dp, bottom = 180.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp),
         ) {
             if (feed == null) {
@@ -242,13 +248,13 @@ fun HomePage(
             }
             val banners = remember(feed) { bannerItems(feed) }
             if (banners.isNotEmpty()) {
-                Box(Modifier.fillMaxWidth().onGloballyPositioned { onAnchorOffset("banner", it.positionInParent().y / density) }) {
+                Box(Modifier.fillMaxWidth().onGloballyPositioned { onAnchorOffset("banner", topPad + it.positionInParent().y / density) }) {
                     LazyRow(
                         modifier = Modifier.fillMaxWidth().height(238.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         contentPadding = PaddingValues(horizontal = 20.dp),
                     ) {
-                        items(banners, key = { "${it.source}:${it.id}" }) { item ->
+                        itemsIndexed(banners, key = { idx, it -> "banner:${it.source}:${it.id}:$idx" }) { _, item ->
                             HomeBannerCard(
                                 item = item,
                                 playing = vm.playing,
@@ -261,8 +267,17 @@ fun HomePage(
                     }
                 }
             }
+            val hasVisibleChips = HOME_CHIP_ITEMS.any { it.anchor !in vm.hiddenHomeSections }
+            if (feed != null && hasVisibleChips) {
+                Spacer(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(40.dp)
+                        .onGloballyPositioned { onAnchorOffset("chipsSlot", topPad + it.positionInParent().y / density) },
+                )
+            }
             val forYouSongs = feed?.forYou?.takeIf { it.isNotEmpty() } ?: feed?.similar.orEmpty()
-            if (feed != null && forYouSongs.isNotEmpty()) {
+            if (feed != null && "forYou" !in vm.hiddenHomeSections && forYouSongs.isNotEmpty()) {
                 val forYouNote = if (feed.topArtists.isNotEmpty()) {
                     "基于常听：${feed.topArtists.take(3).joinToString(" · ")}"
                 } else {
@@ -271,7 +286,7 @@ fun HomePage(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .onGloballyPositioned { onAnchorOffset("forYou", it.positionInParent().y / density) },
+                        .onGloballyPositioned { onAnchorOffset("forYou", topPad + it.positionInParent().y / density) },
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     SectionTitle(
@@ -288,14 +303,16 @@ fun HomePage(
                         onLike = { vm.like(it) },
                         onAddToPlaylist = { vm.addToPlaylist(it) },
                         onDownload = { vm.downloadSong(it) },
+                        onDislike = { vm.dislikeSong(it) },
+                        onBlockArtist = { vm.requestBlockArtistForSong(it) },
                     )
                 }
             }
-            if (feed != null && feed.newSongs.isNotEmpty()) {
+            if (feed != null && "newSongs" !in vm.hiddenHomeSections && feed.newSongs.isNotEmpty()) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .onGloballyPositioned { onAnchorOffset("newSongs", it.positionInParent().y / density) },
+                        .onGloballyPositioned { onAnchorOffset("newSongs", topPad + it.positionInParent().y / density) },
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     SectionTitle(
@@ -330,6 +347,8 @@ fun HomePage(
                                 onMore = { vm.addToPlaylist(song) },
                                 onDownload = { vm.downloadSong(song) },
                                 onPlayNext = { vm.playNext(song) },
+                                onDislike = { vm.dislikeSong(song) },
+                                onBlockArtist = { vm.requestBlockArtistForSong(song) },
                             )
                         }
                     }
@@ -337,10 +356,11 @@ fun HomePage(
             }
             if (!feed?.sections.isNullOrEmpty()) {
                 feed!!.sections.forEach { section ->
+                    if (section.id in vm.hiddenHomeSections) return@forEach
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .onGloballyPositioned { onAnchorOffset(section.id, it.positionInParent().y / density) },
+                            .onGloballyPositioned { onAnchorOffset(section.id, topPad + it.positionInParent().y / density) },
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         if (section.kind == "playlist") {
@@ -367,7 +387,7 @@ fun HomePage(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .onGloballyPositioned { onAnchorOffset("similar", it.positionInParent().y / density) },
+                        .onGloballyPositioned { onAnchorOffset("similar", topPad + it.positionInParent().y / density) },
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     SectionTitle(
@@ -384,6 +404,8 @@ fun HomePage(
                         onLike = { vm.like(it) },
                         onAddToPlaylist = { vm.addToPlaylist(it) },
                         onDownload = { vm.downloadSong(it) },
+                        onDislike = { vm.dislikeSong(it) },
+                        onBlockArtist = { vm.requestBlockArtistForSong(it) },
                     )
                 }
             }
@@ -519,7 +541,7 @@ private fun FeedPlaylistRow(items: List<FeedPlaylist>, onOpen: (FeedPlaylist) ->
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(horizontal = 20.dp),
     ) {
-        items(items, key = { "${it.source.orEmpty()}:${it.id}" }) { item ->
+        itemsIndexed(items, key = { idx, it -> "fpl:${it.source.orEmpty()}:${it.id}:$idx" }) { _, item ->
             Column(
                 modifier = Modifier.width(148.dp).height(202.dp).tapNoRipple { onOpen(item) },
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -556,13 +578,15 @@ private fun FeedSongCardRow(
     onLike: (Song) -> Unit,
     onAddToPlaylist: (Song) -> Unit,
     onDownload: (Song) -> Unit,
+    onDislike: ((Song) -> Unit)? = null,
+    onBlockArtist: ((Song) -> Unit)? = null,
 ) {
     LazyRow(
         modifier = Modifier.fillMaxWidth().height(194.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(horizontal = 20.dp),
     ) {
-        items(items, key = { "${it.source}:${it.id}" }) { song ->
+        itemsIndexed(items, key = { idx, it -> "fsong:${it.source}:${it.id}:$idx" }) { _, song ->
             val liked = song.key in likedKeys
             val cardMenu = rememberGlassMenuTrigger {
                 buildList {
@@ -572,6 +596,12 @@ private fun FeedSongCardRow(
                     add(GlassMenuItem("添加到歌单") { onAddToPlaylist(song) })
                     if (song.source != "local") {
                         add(GlassMenuItem("下载歌曲") { onDownload(song) })
+                    }
+                    if (onDislike != null) {
+                        add(GlassMenuItem("不感兴趣") { onDislike(song) })
+                    }
+                    if (onBlockArtist != null && song.singer.isNotBlank() && song.singer != "未知歌手") {
+                        add(GlassMenuItem("屏蔽歌手") { onBlockArtist(song) })
                     }
                 }
             }

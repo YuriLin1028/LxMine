@@ -103,14 +103,14 @@ export struct CommentsPanel {
               ForEach(this.data.hot, (comment: SongComment) => {
                 this.commentRow(comment)
                 Divider().color('#12FFFFFF').strokeWidth(1)
-              }, (comment: SongComment) => 'hot-' + comment.id)
+              }, (comment: SongComment, idx: number) => `hot-${comment.id}-${idx}`)
             }
             if (this.data.latest.length) {
               Text('最新评论').fontSize(18).fontWeight(FontWeight.Medium).fontColor(TEXT).width('100%').margin({ top: 4 })
               ForEach(this.data.latest, (comment: SongComment, index: number) => {
                 this.commentRow(comment)
                 if (index < (this.data?.latest.length ?? 0) - 1) Divider().color('#12FFFFFF').strokeWidth(1)
-              }, (comment: SongComment) => 'new-' + comment.id)
+              }, (comment: SongComment, idx: number) => `new-${comment.id}-${idx}`)
             }
             Text(`共 ${this.data.total} 条评论，仅显示近期公开内容`).fontSize(11).fontColor(MUTED).width('100%').textAlign(TextAlign.Center).margin({ top: 6 })
           } else {

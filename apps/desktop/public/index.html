@@ -85,14 +85,20 @@
       <button id="detail-back" class="icon-btn glass light" aria-label="返回">
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M14.78 4.97a1.05 1.05 0 0 1 0 1.48L9.23 12l5.55 5.55a1.05 1.05 0 1 1-1.48 1.48l-6.3-6.29a1.05 1.05 0 0 1 0-1.48l6.3-6.29a1.05 1.05 0 0 1 1.48 0Z"/></g></svg>
       </button>
+      <div id="detail-roam-badge" class="detail-roam-badge glass light hidden" aria-live="polite">
+        <span class="roam-dot"></span><span>随心听模式</span>
+      </div>
       <div class="detail-head-spacer"></div>
+      <button id="soundfield-btn" class="icon-btn glass light" aria-label="自组声场 Beta" title="自组声场 Beta">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Zm4.95-2.45a.9.9 0 0 1 1.27 0 8.8 8.8 0 0 1 0 9.9.9.9 0 1 1-1.27-1.27 7 7 0 0 0 0-7.36.9.9 0 0 1 0-1.27Zm-9.9 0a.9.9 0 0 1 0 1.27 7 7 0 0 0 0 7.36.9.9 0 0 1-1.27 1.27 8.8 8.8 0 0 1 0-9.9.9.9 0 0 1 1.27 0Zm12.48-2.53a.9.9 0 0 1 1.27 0 12.4 12.4 0 0 1 0 14.96.9.9 0 1 1-1.27-1.27 10.6 10.6 0 0 0 0-12.42.9.9 0 0 1 0-1.27Zm-15.06 0a.9.9 0 0 1 0 1.27 10.6 10.6 0 0 0 0 12.42.9.9 0 0 1-1.27 1.27 12.4 12.4 0 0 1 0-14.96.9.9 0 0 1 1.27 0Z"/></g></svg>
+      </button>
       <button id="ear-monitor-btn" class="icon-btn glass light" aria-label="耳返">
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M12 2.8a3.6 3.6 0 0 0-3.6 3.6v5.2a3.6 3.6 0 0 0 7.2 0V6.4A3.6 3.6 0 0 0 12 2.8Zm-1.9 3.6a1.9 1.9 0 1 1 3.8 0v5.2a1.9 1.9 0 1 1-3.8 0V6.4Z"/><path d="M6.2 10.7a.85.85 0 0 1 .85.85 4.95 4.95 0 1 0 9.9 0 .85.85 0 1 1 1.7 0 6.66 6.66 0 0 1-5.8 6.6v2.15h2.4a.85.85 0 1 1 0 1.7h-6.5a.85.85 0 1 1 0-1.7h2.4v-2.15a6.66 6.66 0 0 1-5.8-6.6.85.85 0 0 1 .85-.85Z"/></g></svg>
       </button>
       <button id="style-btn" class="icon-btn glass light" aria-label="动效">
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M9.6 3.4c.28-.65 1.18-.65 1.46 0l1.46 3.45 3.45 1.46c.65.28.65 1.18 0 1.46l-3.45 1.46-1.46 3.45c-.28.65-1.18.65-1.46 0l-1.46-3.45-3.45-1.46c-.65-.28-.65-1.18 0-1.46l3.45-1.46L9.6 3.4Z" fill="#FFFFFF"/><path d="M16.95 13.1c.2-.46.86-.46 1.06 0l.82 1.94 1.94.82c.46.2.46.86 0 1.06l-1.94.82-.82 1.94c-.2.46-.86.46-1.06 0l-.82-1.94-1.94-.82c-.46-.2-.46-.86 0-1.06l1.94-.82.82-1.94Z" fill="#64D2FF"/></svg>
       </button>
-      <button id="immersive-btn" class="icon-btn glass light" aria-label="沉浸模式">
+      <button id="immersive-btn" class="icon-btn glass light" aria-label="沉浸模式" title="沉浸模式">
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M14.2 4.1a.85.85 0 0 1 .85-.85h4.85a.85.85 0 0 1 .85.85v4.85a.85.85 0 1 1-1.7 0V6.15l-4.25 4.25a.85.85 0 1 1-1.2-1.2l4.25-4.25h-2.8a.85.85 0 0 1-.85-.85ZM9.8 19.9a.85.85 0 0 1-.85.85H4.1a.85.85 0 0 1-.85-.85v-4.85a.85.85 0 1 1 1.7 0v2.8l4.25-4.25a.85.85 0 1 1 1.2 1.2l-4.25 4.25h2.8a.85.85 0 0 1 .85.85Z"/></g></svg>
       </button>
     </header>
@@ -121,6 +127,9 @@
   <nav id="nav" class="glass light" aria-label="主导航">
     <button data-tab="home" class="nav-item active">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M10.72 3.28a1.9 1.9 0 0 1 2.56 0l7.15 6.55c.36.33.57.8.57 1.29v7.38A2.5 2.5 0 0 1 18.5 21h-13A2.5 2.5 0 0 1 3 18.5v-7.38c0-.49.21-.96.57-1.29l7.15-6.55ZM12 5.22 5 11.63v6.87c0 .28.22.5.5.5h3.75v-4.25a2.75 2.75 0 1 1 5.5 0V19h3.75a.5.5 0 0 0 .5-.5v-6.87L12 5.22Zm-1.25 9.53a1.25 1.25 0 1 1 2.5 0V19h-2.5v-4.25Z"/></g></svg><span>首页</span>
+    </button>
+    <button data-tab="roam" class="nav-item">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M12 9.75a2.25 2.25 0 1 0 0 4.5 2.25 2.25 0 0 0 0-4.5Zm4.38-2.13a6.2 6.2 0 0 1 0 8.76.9.9 0 0 1-1.27-1.27 4.4 4.4 0 0 0 0-6.22.9.9 0 0 1 1.27-1.27Zm-8.76 8.76a6.2 6.2 0 0 1 0-8.76.9.9 0 0 1 1.27 1.27 4.4 4.4 0 0 0 0 6.22.9.9 0 0 1-1.27 1.27Zm10.94-11.66a9.8 9.8 0 0 1 0 14.56.9.9 0 0 1-1.21-1.34 8 8 0 0 0 0-11.88.9.9 0 0 1 1.21-1.34ZM5.44 19.28a9.8 9.8 0 0 1 0-14.56.9.9 0 0 1 1.21 1.34 8 8 0 0 0 0 11.88.9.9 0 0 1-1.21 1.34Z"/></g></svg><span>随心听</span>
     </button>
     <button data-tab="library" class="nav-item">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M6.5 3A1.5 1.5 0 0 1 8 1.5h8A1.5 1.5 0 0 1 17.5 3a.75.75 0 0 1-.75.75h-9.5A.75.75 0 0 1 6.5 3ZM4.75 5.75A1.25 1.25 0 0 1 6 4.5h12a1.25 1.25 0 0 1 1.25 1.25.75.75 0 0 1-.75.75H5.5a.75.75 0 0 1-.75-.75ZM5.75 8h12.5A2.75 2.75 0 0 1 21 10.75v7.5A2.75 2.75 0 0 1 18.25 21H5.75A2.75 2.75 0 0 1 3 18.25v-7.5A2.75 2.75 0 0 1 5.75 8Zm4.65 3.42a.95.95 0 0 0-1.45.81v4.54a.95.95 0 0 0 1.45.81l3.78-2.27a.95.95 0 0 0 0-1.62l-3.78-2.27Z"/></g></svg><span>曲库</span>
@@ -188,6 +197,8 @@
 <script src="/lxmine/automix.js"></script>
 <script src="/lxmine/audiofx.js"></script>
 <script src="/lxmine/smart-stage.js"></script>
+<script src="/lxmine/soundfield-audio.js"></script>
+<script src="/lxmine/soundfield-ui.js"></script>
   <script src="/lxmine/app.js"></script>
 </body>
 </html>

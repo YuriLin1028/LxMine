@@ -22,9 +22,15 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
   const sourcesPath = defaultLxSourcesPath(userDataPath);
   const manager = createLxManager({ filePath: sourcesPath });
   const searches = { kw: searchKuwo, kg: searchKugou, wy: searchNetease, tx: searchQQ };
-  const downloads = new MusicDownloads({ userDataPath, onChange: jobs => {
-    for (const window of require('electron').BrowserWindow.getAllWindows()) window.webContents.send('lxmine-downloads-changed', jobs);
-  } });
+  const downloads = new MusicDownloads({
+    userDataPath,
+    resolveUrl: (song, quality) => resolveDownloadTrack(song, quality),
+    onChange: jobs => {
+      for (const window of require('electron').BrowserWindow.getAllWindows()) {
+        if (!window.isDestroyed()) window.webContents.send('lxmine-downloads-changed', jobs);
+      }
+    },
+  });
   async function pruneDeletedLocalTracks(deletedPaths) {
     if (!localMusicLibrary || !Array.isArray(deletedPaths) || !deletedPaths.length) return;
     try {
@@ -39,6 +45,12 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
   const trashFallback = targetPath => shell.trashItem(targetPath);
   handle('downloads', () => downloads.snapshot());
   handle('cancel-download', id => downloads.cancel(String(id)));
+  handle('pause-download', id => downloads.pause(String(id)));
+  handle('resume-download', id => downloads.resume(String(id)));
+  handle('prioritize-download', id => downloads.prioritize(String(id)));
+  handle('pause-all-downloads', () => downloads.pauseAll());
+  handle('resume-all-downloads', () => downloads.resumeAll());
+  handle('retry-failed-downloads', () => downloads.retryFailed());
   handle('remove-download', async (id, opts) => {
     const res = await downloads.remove(String(id), { ...(opts || {}), trashFallback });
     if (res && res.deletedPaths && res.deletedPaths.length) await pruneDeletedLocalTracks(res.deletedPaths);
@@ -199,32 +211,28 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
     const picked = win ? await dialog.showOpenDialog(win, openOpts) : await dialog.showOpenDialog(openOpts);
     if (picked.canceled || !picked.filePaths?.[0]) return { canceled: true, started: 0, skipped: 0, failed: 0 };
     const folder = picked.filePaths[0];
-    let started = 0, skipped = 0, failed = 0;
+    const extension = /flac/i.test(String(quality || '')) ? 'flac' : 'mp3';
+    let skipped = 0;
     const usedNames = new Set();
+    const entries = [];
     for (const song of list) {
-      try {
-        const resolved = await resolveDownloadTrack(song, quality);
-        const extension = /flac/i.test(resolved.type) ? 'flac' : 'mp3';
-        const baseName = `${song.artist || song.singer || ''} - ${song.name}`.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^\s*-\s*/, '').slice(0, 160) || 'song';
-        let fileName = `${baseName}.${extension}`;
-        let suffix = 1;
-        while (usedNames.has(fileName.toLowerCase()) || fs.existsSync(path.join(folder, fileName))) {
-          if (fs.existsSync(path.join(folder, `${baseName}.${extension}`)) && suffix === 1) {
-            skipped += 1;
-            fileName = '';
-            break;
-          }
-          fileName = `${baseName} (${++suffix}).${extension}`;
+      const baseName = `${song.artist || song.singer || ''} - ${song.name}`.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^\s*-\s*/, '').slice(0, 160) || 'song';
+      let fileName = `${baseName}.${extension}`;
+      let suffix = 1;
+      while (usedNames.has(fileName.toLowerCase()) || fs.existsSync(path.join(folder, fileName))) {
+        if (fs.existsSync(path.join(folder, `${baseName}.${extension}`)) && suffix === 1) {
+          skipped += 1;
+          fileName = '';
+          break;
         }
-        if (!fileName) continue;
-        usedNames.add(fileName.toLowerCase());
-        downloads.start({ url: resolved.url, song, quality: resolved.type || quality, filePath: path.join(folder, fileName) });
-        started += 1;
-      } catch (_) {
-        failed += 1;
+        fileName = `${baseName} (${++suffix}).${extension}`;
       }
+      if (!fileName) continue;
+      usedNames.add(fileName.toLowerCase());
+      entries.push({ song, quality, url: '', filePath: path.join(folder, fileName) });
     }
-    return { canceled: false, started, skipped, failed, folder };
+    const started = downloads.enqueueBatch(entries);
+    return { canceled: false, started, skipped, failed: 0, folder };
   });
   function handle(name, fn) {
     ipcMain.handle('lxmine-' + name, (event, ...args) => {
@@ -250,19 +258,55 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
       ...safeSong,
       source: sourceOf(safeSong) || String(safeSong.lxSource || safeSong.source || 'wy'),
       singer: safeSong.singer || safeSong.artist || '',
-    });
+    }, safeSong.excludeKeys, safeSong.blockedArtists);
     return { ...r, items: (r.items || []).map(item => toMineTrack(item, item.source || 'wy')) };
   });
-  handle('personalized-mix', async ({ seeds, excludeKeys } = {}) => {
+  handle('personalized-mix', async ({ seeds, excludeKeys, dislikedKeys, blockedArtists, artistScores, limit, exploreRatio, seedOffset, batchSeed } = {}) => {
     const safeSeeds = (Array.isArray(seeds) ? seeds : []).map(s => ({
       ...s,
       source: sourceOf(s) || String(s?.lxSource || s?.source || 'wy'),
       singer: s?.singer || s?.artist || '',
     }));
-    const r = await discovery.personalizedMix(safeSeeds, Array.isArray(excludeKeys) ? excludeKeys : []);
+    const mergedExclude = [].concat(Array.isArray(excludeKeys) ? excludeKeys : []).concat(Array.isArray(dislikedKeys) ? dislikedKeys : []);
+    const effSeed = seedOffset != null ? seedOffset : (batchSeed != null ? batchSeed : 0);
+    const r = await discovery.personalizedMix(safeSeeds, mergedExclude, {
+      blockedArtists: Array.isArray(blockedArtists) ? blockedArtists : [],
+      artistScores: artistScores && typeof artistScores === 'object' ? artistScores : undefined,
+      limit,
+      exploreRatio,
+      seedOffset: effSeed,
+    });
     return {
       ...r,
-      items: (r.items || []).map(item => Object.assign(toMineTrack(item, item.source || 'wy'), item.recommendationReason ? { recommendationReason: item.recommendationReason } : {})),
+      items: (r.items || []).map(item => {
+        const reason = item.recommendationReason || item.recommendReason || '';
+        return Object.assign(toMineTrack(item, item.source || 'wy'), reason ? { recommendationReason: reason, recommendReason: reason } : {});
+      }),
+    };
+  });
+  handle('roam-batch', async ({ seeds, excludeKeys, dislikedKeys, blockedArtists, artistScores, limit, exploreRatio, seedOffset, batchSeed } = {}) => {
+    const safeSeeds = (Array.isArray(seeds) ? seeds : []).map(s => ({
+      ...s,
+      source: sourceOf(s) || String(s?.lxSource || s?.source || 'wy'),
+      singer: s?.singer || s?.artist || '',
+    }));
+    const effSeed = seedOffset != null ? seedOffset : (batchSeed != null ? batchSeed : 0);
+    const r = await discovery.roamBatch({
+      seeds: safeSeeds,
+      excludeKeys: Array.isArray(excludeKeys) ? excludeKeys : [],
+      dislikedKeys: Array.isArray(dislikedKeys) ? dislikedKeys : [],
+      blockedArtists: Array.isArray(blockedArtists) ? blockedArtists : [],
+      artistScores: artistScores && typeof artistScores === 'object' ? artistScores : undefined,
+      limit,
+      exploreRatio,
+      seedOffset: effSeed,
+    });
+    return {
+      ...r,
+      items: (r.items || []).map(item => {
+        const reason = item.recommendationReason || item.recommendReason || '';
+        return Object.assign(toMineTrack(item, item.source || 'wy'), reason ? { recommendationReason: reason, recommendReason: reason } : {});
+      }),
     };
   });
   handle('import-source', script => manager.importScript(String(script || '')));
@@ -290,14 +334,22 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
     const opts = options && typeof options === 'object' ? options : {};
     const portable = song.lxSource === 'qishui' || song.provider === 'qishui'
       ? { ...song, source: 'qishui', singer: song.singer || song.artist }
-      : song;
+      : (song.lxSource === 'mg' || song.provider === 'migu' ? { ...song, source: 'mg', singer: song.singer || song.artist } : song);
     const expectedDurationMs = Number(song.durationMs || song.duration || 0) || 0;
-    const qishuiSupported = portable.source === 'qishui'
-      ? await manager.supportedSources('musicUrl').catch(() => ['wy', 'tx', 'kg', 'kw'])
-      : undefined;
-    const baseTrack = await resolveImportedSong(portable, qishuiSupported && qishuiSupported.length ? qishuiSupported : (portable.source === 'qishui' ? ['wy', 'tx', 'kg', 'kw'] : undefined));
+    const needsAutoPlatform = portable.source === 'qishui' || portable.source === 'mg';
+    let baseTrack = portable;
+    if (needsAutoPlatform) {
+      const supported = await manager.supportedSources('musicUrl').catch(() => ['wy', 'tx', 'kg', 'kw']);
+      const pref = Array.isArray(supported) && supported.length ? supported : ['wy', 'tx', 'kg', 'kw'];
+      try {
+        baseTrack = await resolveImportedSong(portable, pref);
+      } catch (_) {
+        baseTrack = portable;
+      }
+    }
     const info = toLxRequest(baseTrack, quality);
-    if (!opts.preferCrossPlatform) {
+    const canTryDirect = !opts.preferCrossPlatform && baseTrack.source !== 'qishui';
+    if (canTryDirect) {
       try {
         const hit = await manager.raceMusicUrl(info, {
           expectedDurationMs,
@@ -307,6 +359,7 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
           raceAll: true,
         });
         if (hit && hit.url) {
+          const autoMatched = needsAutoPlatform && baseTrack.source && baseTrack.source !== portable.source;
           return {
             url: hit.url,
             provider: song.provider,
@@ -315,14 +368,16 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
             lxSource: true,
             sourceId: hit.sourceId,
             sourceName: hit.sourceName,
-            switched: !!hit.switched,
+            switched: !!hit.switched || autoMatched,
+            ...(autoMatched ? { switchedPlatform: info.source, matchedSong: toMineTrack(baseTrack, info.source) } : {}),
           };
         }
       } catch (_) {}
     }
-    // 跨平台同曲目竞速兜底：严格先跑时长误差 <=3.0s 的同一录音室母带候选，未命中再试 <=5.5s 候选，杜绝同名异曲/不同编曲/翻唱抢跑。
+    // 跨平台同曲目竞速兜底：优先跑时长误差 <=3.0s，未命中再试 <=5.5s，最后兜底其余已过版本/歌手校验的候选，
+    // 保证导入的汽水/咪咕/其它平台歌单无需手动切平台即可直接自动匹配播放。
     const origSource = info.source || '';
-    const altPlatforms = ['wy', 'tx', 'kg', 'kw'].filter(p => p !== origSource);
+    const altPlatforms = ['wy', 'tx', 'kg', 'kw'].filter(p => p !== origSource || needsAutoPlatform);
     try {
       const cands = await platformCandidates({
         name: song.name || '',
@@ -332,17 +387,19 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
         id: song.id || '',
         durationMs: expectedDurationMs,
       }, altPlatforms);
-      const validCands = (cands || []).filter(cand => (
+      const validStrict = (cands || []).filter(cand => (
         expectedDurationMs > 0
           ? (cand.durationMs > 0 && Math.abs(cand.durationMs - expectedDurationMs) <= 5500)
           : true
       ));
       const tierA = (expectedDurationMs > 0
-        ? validCands.filter(cand => Math.abs(cand.durationMs - expectedDurationMs) <= 3000)
-        : validCands).slice(0, 3);
+        ? validStrict.filter(cand => Math.abs(cand.durationMs - expectedDurationMs) <= 3000)
+        : validStrict).slice(0, 4);
       const tierB = (expectedDurationMs > 0
-        ? validCands.filter(cand => Math.abs(cand.durationMs - expectedDurationMs) > 3000)
-        : []).slice(0, 2);
+        ? validStrict.filter(cand => Math.abs(cand.durationMs - expectedDurationMs) > 3000)
+        : []).slice(0, 3);
+      const usedSet = new Set([...tierA, ...tierB].map(c => `${c.source}:${c.id}`));
+      const tierC = (cands || []).filter(c => !usedSet.has(`${c.source}:${c.id}`)).slice(0, 4);
       const raceTier = async (tierList) => {
         if (!tierList.length) return null;
         return Promise.any(tierList.map(async cand => {
@@ -356,10 +413,10 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
             raceAll: true,
           });
           if (!hit || !hit.url) throw new Error('no_url');
-          return { candInfo, hit };
+          return { cand, candInfo, hit };
         })).catch(() => null);
       };
-      const winner = (await raceTier(tierA)) || (await raceTier(tierB));
+      const winner = (await raceTier(tierA)) || (await raceTier(tierB)) || (await raceTier(tierC));
       if (winner && winner.hit && winner.hit.url) {
         return {
           url: winner.hit.url,
@@ -371,6 +428,7 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
           sourceName: winner.hit.sourceName,
           switched: true,
           switchedPlatform: winner.candInfo.source,
+          matchedSong: toMineTrack(winner.cand, winner.candInfo.source),
         };
       }
     } catch (_) {}

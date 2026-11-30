@@ -1,4 +1,3 @@
-import { request } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
@@ -6,141 +5,678 @@ import { Song } from '../model/Song';
 import { songKey } from './MusicLibrary';
 
 export interface MusicDownload {
-  id: string; song: Song; quality: string; state: string; received: number; total: number; path: string; error: string;
-  exportUri?: string; exportDirPath?: string; exportFileName?: string; exportedPaths?: string[]; exported?: boolean; exportError?: string;
+  id: string;
+  song: Song;
+  quality: string;
+  state: string; // 'queued' | 'downloading' | 'paused' | 'complete' | 'failed' | 'interrupted' | 'cancelled'
+  received: number;
+  total: number;
+  speedBytesPerSec?: number;
+  path: string;
+  error: string;
+  sourceUrl?: string;
+  exportUri?: string;
+  exportDirPath?: string;
+  exportFileName?: string;
+  exportedPaths?: string[];
+  exported?: boolean;
+  exportError?: string;
 }
+
+export interface DownloadResolvedUrl {
+  url: string;
+  quality?: string;
+}
+
+export interface DownloadEnqueueSpec {
+  song: Song;
+  quality: string;
+  url?: string;
+  exportUri?: string;
+  exportDirPath?: string;
+  exportFileName?: string;
+}
+
 export interface DownloadRemoveResult {
   removedPaths: string[];
   removedSongKeys: string[];
   deletedSourceCount: number;
   failedExportFiles: string[];
 }
+
+interface SpeedWindow {
+  at: number;
+  bytes: number;
+  rate: number;
+}
+
+interface WriteGuard {
+  error: string;
+}
+
+const MAX_CONCURRENT_DOWNLOADS = 2;
+const PROGRESS_EMIT_INTERVAL_MS = 550;
+const WRITE_COALESCE_BYTES = 131072; // 128 KB async write coalescing
+
 export class MusicDownloads {
   private context: common.UIAbilityContext | null = null;
   private items: MusicDownload[] = [];
-  private tasks: Map<string, request.DownloadTask> = new Map();
+  private activeIds: Set<string> = new Set();
   private streams: Map<string, http.HttpRequest> = new Map();
   private streamEnds: Map<string, (error?: Error) => void> = new Map();
   private exporting: Set<string> = new Set();
+  private lastProgressEmitAt: number = 0;
+  private pendingProgressTimer: number = -1;
+  private persistTimer: number = -1;
+  private speedWindows: Map<string, SpeedWindow> = new Map();
+
   onChange: (items: MusicDownload[]) => void = () => {};
   onError: (message: string) => void = () => {};
+  urlResolver: ((song: Song, quality: string) => Promise<DownloadResolvedUrl>) | null = null;
+
   initialize(context: common.UIAbilityContext): void {
     this.context = context;
-    try { if (!fileIo.accessSync(`${context.filesDir}/Downloads`)) fileIo.mkdirSync(`${context.filesDir}/Downloads`, true); }
-    catch (error) { this.onError(`下载目录不可用：${(error as Error).message}`); return; }
+    try {
+      if (!fileIo.accessSync(`${context.filesDir}/Downloads`)) fileIo.mkdirSync(`${context.filesDir}/Downloads`, true);
+    } catch (error) {
+      this.onError(`下载目录不可用：${(error as Error).message}`);
+      return;
+    }
     try {
       const saved = fileIo.readTextSync(`${context.filesDir}/Downloads/index.json`);
       this.items = JSON.parse(saved) as MusicDownload[];
-      for (const item of this.items) if (item.state === 'downloading') { item.state = 'interrupted'; item.error = '下载被中断，请重试'; }
-    } catch (_) { this.items = []; }
-    this.onChange(this.items.slice());
-  }
-  private publish(persist: boolean = false): void {
-    try { if (persist && this.context) {
-      const manifest = `${this.context.filesDir}/Downloads/index.json`;
-      const file = fileIo.openSync(`${manifest}.tmp`, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-      try { fileIo.writeSync(file.fd, JSON.stringify(this.items)); fileIo.fsyncSync(file.fd); } finally { fileIo.closeSync(file); }
-      fileIo.renameSync(`${manifest}.tmp`, manifest);
-    }
-    } catch (error) { this.onError(`下载记录保存失败：${(error as Error).message}`); }
-    this.onChange(this.items.slice());
-  }
-  offline(song: Song): string {
-    const item = this.items.find((item: MusicDownload) => songKey(item.song) === songKey(song) && item.state === 'complete');
-    if (!item || !this.context || !item.path.startsWith(`${this.context.filesDir}/Downloads/`)) return '';
-    return fileIo.accessSync(item.path) ? item.path : '';
-  }
-  async start(song: Song, quality: string, url: string, exportUri: string = '', exportDirPath: string = '', exportFileName: string = ''): Promise<void> {
-    if (!this.context || !/^https?:\/\//i.test(url)) throw new Error('无法开始下载');
-    if (this.items.some((item: MusicDownload) => songKey(item.song) === songKey(song) && item.state === 'downloading')) throw new Error('这首歌曲正在下载');
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    const extension = quality.includes('flac') ? 'flac' : 'mp3';
-    const temp = `${this.context.cacheDir}/lxmine-download-${id}.part`;
-    const item: MusicDownload = { id, song, quality, state: 'downloading', received: 0, total: 0,
-      path: `${this.context.filesDir}/Downloads/${id}.${extension}`, error: '', exportUri, exportDirPath, exportFileName, exported: false };
-    this.items.unshift(item); this.publish(true);
-    try {
-      const task = await request.downloadFile(this.context, { url, filePath: temp, title: song.name, description: song.singer, enableMetered: true, background: true });
-      if (item.state === 'cancelled') { await task.remove(); return; }
-      this.tasks.set(id, task);
-      let lastProgress = 0;
-      task.on('progress', (received: number, total: number) => {
-        if (item.state !== 'downloading') return;
-        item.received = received; item.total = total;
-        if (Date.now() - lastProgress >= 250) { lastProgress = Date.now(); this.publish(); }
-      });
-      task.on('complete', () => {
-        if (item.state !== 'downloading') { this.cleanTemp(temp); return; }
-        try {
-          const size = fileIo.statSync(temp).size;
-          if (size <= 0) throw new Error('下载文件为空');
-          const probe = fileIo.openSync(temp, fileIo.OpenMode.READ_ONLY);
-          const prefix = new ArrayBuffer(Math.min(128, size));
-          try { fileIo.readSync(probe.fd, prefix); } finally { fileIo.closeSync(probe); }
-          const text = Array.from(new Uint8Array(prefix)).map((byte: number) => String.fromCharCode(byte)).join('').trim().toLowerCase();
-          if (text.startsWith('<!doctype') || text.startsWith('<html') || text.startsWith('{') || text.startsWith('[')) throw new Error('音源返回了错误页面，未保存为歌曲');
-          fileIo.renameSync(temp, item.path); item.received = size; item.total = size; item.state = 'complete';
-        } catch (error) { item.state = 'failed'; item.error = (error as Error).message; this.cleanTemp(temp); }
-        this.tasks.delete(id); this.publish(true);
-        if (item.state === 'complete') {
-          if (item.exportUri) this.exportFile(item.id, item.exportUri).catch((error: Error) => this.onError(error.message));
-          else if (item.exportDirPath) this.exportToDir(item.id, item.exportDirPath, item.exportFileName || '').catch((error: Error) => this.onError(error.message));
+      for (const item of this.items) {
+        item.speedBytesPerSec = 0;
+        if (item.state === 'downloading' || item.state === 'queued') {
+          item.state = 'paused';
+          item.error = '上次下载已暂停，可点击继续';
         }
-      });
-      task.on('fail', (code: number) => {
-        if (item.state !== 'downloading') return;
-        this.tasks.delete(id);
-        this.streamDownload(item, temp, url).catch((error: Error) => {
-          if (item.state !== 'downloading') return;
-          this.cleanTemp(temp); item.state = 'failed';
-          item.error = `下载失败（${code}）：${error.message}`;
-          this.publish(true); this.onError(item.error);
-        });
-      });
-    } catch (error) { item.state = 'failed'; item.error = (error as Error).message; this.publish(true); throw error as Error; }
+      }
+    } catch (_) {
+      this.items = [];
+    }
+    this.emitNow();
   }
-  private async streamDownload(item: MusicDownload, temp: string, url: string): Promise<void> {
-    this.cleanTemp(temp);
-    const file = fileIo.openSync(temp, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-    const client = http.createHttp(); this.streams.set(item.id, client);
-    item.received = 0; item.total = 0;
-    let lastUpdate = 0;
+
+  private cloneSnapshot(): MusicDownload[] {
+    return this.items.map((item: MusicDownload): MusicDownload => ({
+      id: item.id,
+      song: item.song,
+      quality: item.quality,
+      state: item.state,
+      received: item.received,
+      total: item.total,
+      speedBytesPerSec: item.speedBytesPerSec ?? 0,
+      path: item.path,
+      error: item.error,
+      sourceUrl: item.sourceUrl,
+      exportUri: item.exportUri,
+      exportDirPath: item.exportDirPath,
+      exportFileName: item.exportFileName,
+      exportedPaths: item.exportedPaths ? item.exportedPaths.slice() : undefined,
+      exported: item.exported,
+      exportError: item.exportError
+    }));
+  }
+
+  private emitNow(): void {
+    if (this.pendingProgressTimer >= 0) {
+      clearTimeout(this.pendingProgressTimer);
+      this.pendingProgressTimer = -1;
+    }
+    this.lastProgressEmitAt = Date.now();
+    this.onChange(this.cloneSnapshot());
+  }
+
+  private emitProgressCoalesced(): void {
+    const now = Date.now();
+    const elapsed = now - this.lastProgressEmitAt;
+    if (elapsed >= PROGRESS_EMIT_INTERVAL_MS) {
+      this.emitNow();
+      return;
+    }
+    if (this.pendingProgressTimer < 0) {
+      this.pendingProgressTimer = setTimeout(() => {
+        this.pendingProgressTimer = -1;
+        this.emitNow();
+      }, Math.max(80, PROGRESS_EMIT_INTERVAL_MS - elapsed));
+    }
+  }
+
+  private schedulePersist(immediate: boolean = false): void {
+    if (!this.context) return;
+    if (immediate) {
+      if (this.persistTimer >= 0) {
+        clearTimeout(this.persistTimer);
+        this.persistTimer = -1;
+      }
+      this.persistNow();
+      return;
+    }
+    if (this.persistTimer >= 0) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = -1;
+      this.persistNow();
+    }, 260);
+  }
+
+  private persistNow(): void {
+    if (!this.context) return;
+    try {
+      const manifest = `${this.context.filesDir}/Downloads/index.json`;
+      const serializable = this.items.map((item: MusicDownload): MusicDownload => ({
+        id: item.id,
+        song: item.song,
+        quality: item.quality,
+        state: item.state,
+        received: item.received,
+        total: item.total,
+        speedBytesPerSec: 0,
+        path: item.path,
+        error: item.error,
+        sourceUrl: item.sourceUrl,
+        exportUri: item.exportUri,
+        exportDirPath: item.exportDirPath,
+        exportFileName: item.exportFileName,
+        exportedPaths: item.exportedPaths,
+        exported: item.exported,
+        exportError: item.exportError
+      }));
+      const file = fileIo.openSync(`${manifest}.tmp`, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      try {
+        fileIo.writeSync(file.fd, JSON.stringify(serializable));
+      } finally {
+        fileIo.closeSync(file);
+      }
+      fileIo.renameSync(`${manifest}.tmp`, manifest);
+    } catch (error) {
+      this.onError(`下载记录保存失败：${(error as Error).message}`);
+    }
+  }
+
+  private publish(persist: boolean = false, immediatePersist: boolean = false): void {
+    if (persist) this.schedulePersist(immediatePersist);
+    this.emitNow();
+  }
+
+  private tempPathFor(id: string): string {
+    return `${this.context?.cacheDir || ''}/lxmine-download-${id}.part`;
+  }
+
+  offline(song: Song): string {
+    const item = this.items.find((entry: MusicDownload) => songKey(entry.song) === songKey(song) && entry.state === 'complete');
+    if (!item || !this.context || !item.path.startsWith(`${this.context.filesDir}/Downloads/`)) return '';
+    try { return fileIo.accessSync(item.path) ? item.path : ''; } catch (_) { return ''; }
+  }
+
+  isDownloadedOrActive(song: Song): boolean {
+    if (this.offline(song).length > 0) return true;
+    const key = songKey(song);
+    return this.items.some((entry: MusicDownload) =>
+      songKey(entry.song) === key && (entry.state === 'downloading' || entry.state === 'queued')
+    );
+  }
+
+  async start(
+    song: Song,
+    quality: string,
+    url: string,
+    exportUri: string = '',
+    exportDirPath: string = '',
+    exportFileName: string = ''
+  ): Promise<void> {
+    if (!this.context) throw new Error('无法开始下载');
+    if (url && !/^https?:\/\//i.test(url)) throw new Error('无法开始下载');
+    const key = songKey(song);
+    if (this.items.some((entry: MusicDownload) =>
+      songKey(entry.song) === key && (entry.state === 'downloading' || entry.state === 'queued')
+    )) {
+      throw new Error('这首歌曲已在下载队列中');
+    }
+    this.enqueueBatch([{ song, quality, url, exportUri, exportDirPath, exportFileName }]);
+  }
+
+  enqueueBatch(specs: DownloadEnqueueSpec[]): number {
+    if (!this.context || !specs.length) return 0;
+    let added = 0;
+    const toInsert: MusicDownload[] = [];
+    for (const spec of specs) {
+      const key = songKey(spec.song);
+      const alreadyActive = this.items.some((entry: MusicDownload) =>
+        songKey(entry.song) === key && (entry.state === 'downloading' || entry.state === 'queued')
+      );
+      if (alreadyActive) continue;
+      // 如果已有失败/取消/暂停记录，直接复位复用，避免同一首歌堆出多条重复卡片
+      const reusable = this.items.find((entry: MusicDownload) =>
+        songKey(entry.song) === key &&
+        (entry.state === 'paused' || entry.state === 'failed' || entry.state === 'interrupted' || entry.state === 'cancelled')
+      );
+      if (reusable) {
+        reusable.state = 'queued';
+        reusable.error = '';
+        reusable.speedBytesPerSec = 0;
+        if (spec.url) reusable.sourceUrl = spec.url;
+        if (spec.quality) reusable.quality = spec.quality;
+        if (spec.exportUri) reusable.exportUri = spec.exportUri;
+        if (spec.exportDirPath) reusable.exportDirPath = spec.exportDirPath;
+        if (spec.exportFileName) reusable.exportFileName = spec.exportFileName;
+        added += 1;
+        continue;
+      }
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const extension = (spec.quality || '128k').includes('flac') ? 'flac' : 'mp3';
+      toInsert.push({
+        id,
+        song: spec.song,
+        quality: spec.quality || '128k',
+        state: 'queued',
+        received: 0,
+        total: 0,
+        speedBytesPerSec: 0,
+        path: `${this.context.filesDir}/Downloads/${id}.${extension}`,
+        error: '',
+        sourceUrl: spec.url || '',
+        exportUri: spec.exportUri || '',
+        exportDirPath: spec.exportDirPath || '',
+        exportFileName: spec.exportFileName || '',
+        exported: false
+      });
+      added += 1;
+    }
+    if (toInsert.length > 0) {
+      this.items = toInsert.concat(this.items);
+    }
+    if (added > 0) {
+      this.publish(true, false);
+      this.pumpQueue();
+    }
+    return added;
+  }
+
+  private pumpQueue(): void {
+    if (!this.context) return;
+    while (this.activeIds.size < MAX_CONCURRENT_DOWNLOADS) {
+      const next = this.items.find((entry: MusicDownload) => entry.state === 'queued');
+      if (!next) break;
+      this.launchTask(next);
+    }
+  }
+
+  private launchTask(item: MusicDownload): void {
+    if (!this.context || this.activeIds.has(item.id)) return;
+    item.state = 'downloading';
+    item.error = '';
+    item.speedBytesPerSec = 0;
+    this.activeIds.add(item.id);
+    this.publish(true, false);
+    this.runTask(item).catch(() => {});
+  }
+
+  private async runTask(item: MusicDownload): Promise<void> {
+    const id = item.id;
+    const temp = this.tempPathFor(id);
+    try {
+      let url = (item.sourceUrl || '').trim();
+      if (!url || !/^https?:\/\//i.test(url)) {
+        if (!this.urlResolver) throw new Error('暂未获取到有效下载地址');
+        const resolved = await this.urlResolver(item.song, item.quality);
+        if (item.state !== 'downloading') return;
+        url = (resolved.url || '').trim();
+        if (!url || !/^https?:\/\//i.test(url)) throw new Error('暂未获取到有效下载地址');
+        item.sourceUrl = url;
+        if (resolved.quality) {
+          item.quality = resolved.quality;
+          const nextExt = resolved.quality.includes('flac') ? 'flac' : 'mp3';
+          if (this.context && !item.path.endsWith(`.${nextExt}`)) {
+            item.path = `${this.context.filesDir}/Downloads/${item.id}.${nextExt}`;
+          }
+        }
+      }
+      await this.streamDownloadAsync(item, temp, url);
+    } catch (error) {
+      const msg = (error as Error)?.message || '下载失败';
+      if (item.state === 'downloading') {
+        if (msg === '__PAUSED__') {
+          item.state = 'paused';
+          item.error = '';
+          item.speedBytesPerSec = 0;
+        } else if (msg === '__CANCELLED__') {
+          item.state = 'cancelled';
+          item.error = '已取消';
+          item.speedBytesPerSec = 0;
+          this.cleanTemp(temp);
+        } else {
+          // 链接过期或失败时清掉旧 sourceUrl，重试时自动重新解析直链
+          item.sourceUrl = '';
+          item.state = 'failed';
+          item.error = msg;
+          item.speedBytesPerSec = 0;
+          this.onError(`下载失败（${item.song.name}）：${msg}`);
+        }
+        this.publish(true, false);
+      }
+    } finally {
+      this.activeIds.delete(id);
+      this.speedWindows.delete(id);
+      this.streams.delete(id);
+      this.streamEnds.delete(id);
+      this.pumpQueue();
+    }
+  }
+
+  private async streamDownloadAsync(item: MusicDownload, temp: string, url: string): Promise<void> {
+    let resumeOffset = 0;
+    try {
+      if (fileIo.accessSync(temp)) {
+        const st = fileIo.statSync(temp);
+        if (st.size > 0) resumeOffset = st.size;
+      }
+    } catch (_) {
+      resumeOffset = 0;
+    }
+
+    const client = http.createHttp();
+    this.streams.set(item.id, client);
+    let file: fileIo.File | null = null;
+    let fileReady = false;
+    let writeChain: Promise<void> = Promise.resolve();
+    const writeGuard: WriteGuard = { error: '' };
+    let pendingChunks: Uint8Array[] = [];
+    let pendingBytes = 0;
+    let received = resumeOffset;
+    let expectedTotal = item.total > 0 ? item.total : 0;
+    let contentEncoded = false;
+    let headersHandled = false;
+    let statusCode = 0;
+
+    const openTarget = async (appendMode: boolean): Promise<void> => {
+      if (fileReady && file) return;
+      const flags = appendMode
+        ? (fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.APPEND)
+        : (fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      file = await fileIo.open(temp, flags);
+      fileReady = true;
+    };
+
+    const flushBufferAsync = (force: boolean = false): void => {
+      if (pendingBytes <= 0 || (!force && pendingBytes < WRITE_COALESCE_BYTES)) return;
+      const chunks = pendingChunks;
+      const totalLen = pendingBytes;
+      pendingChunks = [];
+      pendingBytes = 0;
+      const merged = new Uint8Array(totalLen);
+      let off = 0;
+      for (const c of chunks) {
+        merged.set(c, off);
+        off += c.byteLength;
+      }
+      const appendNow = resumeOffset > 0;
+      writeChain = writeChain.then(async () => {
+        if (writeGuard.error.length > 0) return;
+        await openTarget(appendNow);
+        if (file) {
+          await fileIo.write(file.fd, merged.buffer);
+        }
+      }).catch((err: Error) => {
+        writeGuard.error = err?.message || '下载写入磁盘失败';
+        this.streamEnds.get(item.id)?.(err);
+        try { client.destroy(); } catch (_) {}
+      });
+    };
+
+    const initWin: SpeedWindow = { at: Date.now(), bytes: received, rate: 0 };
+    this.speedWindows.set(item.id, initWin);
+
     const ended = new Promise<void>((resolve, reject) => {
-      this.streamEnds.set(item.id, (error?: Error) => { if (error) reject(error); else resolve(); });
+      this.streamEnds.set(item.id, (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
       client.on('dataEnd', () => resolve());
     });
     ended.catch(() => {});
+
     client.on('headersReceive', (raw: Object) => {
+      if (headersHandled) return;
+      headersHandled = true;
       const headers = raw as Record<string, string>;
-      item.total = Number(headers['content-length'] || headers['Content-Length']) || 0;
+      const lower: Record<string, string> = {};
+      if (headers) {
+        Object.keys(headers).forEach((k: string) => {
+          lower[k.toLowerCase()] = String(headers[k] ?? '');
+        });
+      }
+      const contentType = lower['content-type'] || '';
+      if (/text\/html|application\/json/i.test(contentType)) {
+        this.streamEnds.get(item.id)?.(new Error('音源返回了错误页面，未保存为歌曲'));
+        try { client.destroy(); } catch (_) {}
+        return;
+      }
+      contentEncoded = Boolean(lower['content-encoding'] && lower['content-encoding'] !== 'identity');
+      const contentRange = lower['content-range'] || '';
+      const contentLen = Number(lower['content-length'] || 0) || 0;
+      if (resumeOffset > 0 && contentRange.startsWith('bytes ')) {
+        const slashIdx = contentRange.indexOf('/');
+        const fullSize = slashIdx >= 0 ? Number(contentRange.slice(slashIdx + 1)) || 0 : 0;
+        expectedTotal = fullSize > 0 ? fullSize : (resumeOffset + contentLen);
+      } else {
+        // 服务器不支持 Range（返回完整 200），从头覆写避免拼接错乱
+        resumeOffset = 0;
+        received = 0;
+        expectedTotal = contentLen > 0 ? contentLen : 0;
+      }
+      item.received = received;
+      if (expectedTotal > 0) item.total = expectedTotal;
+      const resetWin: SpeedWindow = { at: Date.now(), bytes: received, rate: 0 };
+      this.speedWindows.set(item.id, resetWin);
     });
+
     client.on('dataReceive', (bytes: ArrayBuffer) => {
-      if (item.state !== 'downloading') return;
-      try {
-        fileIo.writeSync(file.fd, bytes); item.received += bytes.byteLength;
-        if (Date.now() - lastUpdate > 200) { lastUpdate = Date.now(); this.publish(); }
-      } catch (error) { this.streamEnds.get(item.id)?.(error as Error); client.destroy(); }
+      if (item.state !== 'downloading' || writeGuard.error.length > 0) return;
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(new Uint8Array(bytes));
+      pendingChunks.push(copy);
+      pendingBytes += copy.byteLength;
+      received += copy.byteLength;
+      item.received = received;
+      if (expectedTotal > 0) item.total = expectedTotal;
+
+      const win = this.speedWindows.get(item.id);
+      const now = Date.now();
+      if (win && now - win.at >= 450) {
+        const dt = (now - win.at) / 1000;
+        const instant = dt > 0 ? Math.max(0, (received - win.bytes) / dt) : 0;
+        win.rate = win.rate > 0 ? (win.rate * 0.45 + instant * 0.55) : instant;
+        win.at = now;
+        win.bytes = received;
+        item.speedBytesPerSec = Math.round(win.rate);
+      }
+      flushBufferAsync(false);
+      this.emitProgressCoalesced();
     });
-    try {
-      const code = await client.requestInStream(url, { method: http.RequestMethod.GET,
-        header: { 'Accept-Encoding': 'identity' }, usingCache: false, connectTimeout: 15000, readTimeout: 120000 });
-      if (code !== 200 && code !== 206) throw new Error(`音源服务器返回 HTTP ${code}`);
-      await ended;
-      if (item.state !== 'downloading') return;
-      if (item.received <= 0 || (item.total > 0 && item.received !== item.total)) throw new Error('下载文件不完整');
-      fileIo.fsyncSync(file.fd);
-    } finally {
-      fileIo.closeSync(file); client.destroy(); this.streams.delete(item.id); this.streamEnds.delete(item.id);
+
+    const reqHeaders: Record<string, string> = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      'Accept-Encoding': 'identity'
+    };
+    if (resumeOffset > 0) {
+      reqHeaders['Range'] = `bytes=${resumeOffset}-`;
     }
-    const probe = fileIo.openSync(temp, fileIo.OpenMode.READ_ONLY);
-    const bytes = new ArrayBuffer(Math.min(64, item.received));
-    try { fileIo.readSync(probe.fd, bytes); } finally { fileIo.closeSync(probe); }
-    const prefix = Array.from(new Uint8Array(bytes)).map((byte: number) => String.fromCharCode(byte)).join('').trim().toLowerCase();
-    if (prefix.startsWith('<!doctype') || prefix.startsWith('<html') || prefix.startsWith('{') || prefix.startsWith('[')) throw new Error('音源返回了错误页面');
-    fileIo.renameSync(temp, item.path); item.total = item.received; item.state = 'complete'; this.publish(true);
-    if (item.exportUri) await this.exportFile(item.id, item.exportUri);
-    else if (item.exportDirPath) await this.exportToDir(item.id, item.exportDirPath, item.exportFileName || '');
+
+    try {
+      statusCode = await client.requestInStream(url, {
+        method: http.RequestMethod.GET,
+        header: reqHeaders,
+        usingCache: false,
+        connectTimeout: 15000,
+        readTimeout: 120000
+      });
+      if (statusCode === 416 && resumeOffset > 0) {
+        // 断点偏移超出文件长度，清空残片后重下
+        this.cleanTemp(temp);
+        item.received = 0;
+        item.total = 0;
+        throw new Error('断点位置失效，请重试');
+      }
+      if (statusCode !== 200 && statusCode !== 206) {
+        throw new Error(`音源服务器返回 HTTP ${statusCode}`);
+      }
+      await ended;
+      flushBufferAsync(true);
+      await writeChain;
+      if (writeGuard.error.length > 0) throw new Error(writeGuard.error);
+      if (item.state !== 'downloading') return;
+      if (received <= 0 || (!contentEncoded && expectedTotal > 0 && received < expectedTotal)) {
+        throw new Error('下载文件不完整');
+      }
+    } finally {
+      flushBufferAsync(true);
+      try { await writeChain; } catch (_) {}
+      if (file) {
+        try { await fileIo.close(file); } catch (_) {}
+        file = null;
+      }
+      try { client.destroy(); } catch (_) {}
+      this.streams.delete(item.id);
+      this.streamEnds.delete(item.id);
+    }
+
+    if (item.state !== 'downloading') return;
+    const probe = await fileIo.open(temp, fileIo.OpenMode.READ_ONLY);
+    const bytes = new ArrayBuffer(Math.min(64, received));
+    try {
+      await fileIo.read(probe.fd, bytes);
+    } finally {
+      try { await fileIo.close(probe); } catch (_) {}
+    }
+    const prefix = Array.from(new Uint8Array(bytes)).map((b: number) => String.fromCharCode(b)).join('').trim().toLowerCase();
+    if (prefix.startsWith('<!doctype') || prefix.startsWith('<html') || prefix.startsWith('{') || prefix.startsWith('[')) {
+      this.cleanTemp(temp);
+      throw new Error('音源返回了错误页面，未保存为歌曲');
+    }
+    fileIo.renameSync(temp, item.path);
+    item.received = received;
+    item.total = received;
+    item.speedBytesPerSec = 0;
+    item.state = 'complete';
+    item.error = '';
+    this.publish(true, false);
+
+    if (item.exportUri) {
+      await this.exportFile(item.id, item.exportUri).catch((e: Error) => this.onError(e.message));
+    } else if (item.exportDirPath) {
+      await this.exportToDir(item.id, item.exportDirPath, item.exportFileName || '').catch((e: Error) => this.onError(e.message));
+    }
   }
+
+  pause(id: string): void {
+    const item = this.items.find((entry: MusicDownload) => entry.id === id);
+    if (!item) return;
+    if (item.state === 'queued') {
+      item.state = 'paused';
+      item.error = '';
+      item.speedBytesPerSec = 0;
+      this.publish(true, false);
+      return;
+    }
+    if (item.state !== 'downloading') return;
+    item.state = 'paused';
+    item.error = '';
+    item.speedBytesPerSec = 0;
+    this.streamEnds.get(id)?.(new Error('__PAUSED__'));
+    try { this.streams.get(id)?.destroy(); } catch (_) {}
+    this.publish(true, false);
+    this.pumpQueue();
+  }
+
+  resume(id: string): void {
+    const item = this.items.find((entry: MusicDownload) => entry.id === id);
+    if (!item) return;
+    if (item.state !== 'paused' && item.state !== 'failed' && item.state !== 'interrupted' && item.state !== 'cancelled') return;
+    if (item.state === 'failed' || item.state === 'cancelled') {
+      item.sourceUrl = '';
+      item.received = 0;
+      item.total = 0;
+      this.cleanTemp(this.tempPathFor(id));
+    }
+    item.state = 'queued';
+    item.error = '';
+    item.speedBytesPerSec = 0;
+    this.publish(true, false);
+    this.pumpQueue();
+  }
+
+  prioritize(id: string): void {
+    const idx = this.items.findIndex((entry: MusicDownload) => entry.id === id);
+    if (idx <= 0) return;
+    const item = this.items[idx];
+    if (item.state !== 'queued' && item.state !== 'paused') return;
+    if (item.state === 'paused') {
+      item.state = 'queued';
+      item.error = '';
+    }
+    this.items.splice(idx, 1);
+    const firstNonActive = this.items.findIndex((entry: MusicDownload) => entry.state !== 'downloading');
+    if (firstNonActive < 0) this.items.push(item);
+    else this.items.splice(firstNonActive, 0, item);
+    this.publish(true, false);
+    this.pumpQueue();
+  }
+
+  pauseAll(): void {
+    let changed = false;
+    for (const item of this.items) {
+      if (item.state === 'queued' || item.state === 'downloading') {
+        const wasActive = item.state === 'downloading';
+        item.state = 'paused';
+        item.error = '';
+        item.speedBytesPerSec = 0;
+        changed = true;
+        if (wasActive) {
+          this.streamEnds.get(item.id)?.(new Error('__PAUSED__'));
+          try { this.streams.get(item.id)?.destroy(); } catch (_) {}
+        }
+      }
+    }
+    if (changed) this.publish(true, false);
+  }
+
+  resumeAll(): void {
+    let changed = false;
+    for (const item of this.items) {
+      if (item.state === 'paused' || item.state === 'interrupted') {
+        item.state = 'queued';
+        item.error = '';
+        item.speedBytesPerSec = 0;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.publish(true, false);
+      this.pumpQueue();
+    }
+  }
+
+  retryFailed(): void {
+    let changed = false;
+    for (const item of this.items) {
+      if (item.state === 'failed' || item.state === 'interrupted' || item.state === 'cancelled') {
+        item.sourceUrl = '';
+        item.received = 0;
+        item.total = 0;
+        item.state = 'queued';
+        item.error = '';
+        item.speedBytesPerSec = 0;
+        this.cleanTemp(this.tempPathFor(item.id));
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.publish(true, false);
+      this.pumpQueue();
+    }
+  }
+
   async exportFile(id: string, uri: string): Promise<void> {
     const item = this.items.find((entry: MusicDownload) => entry.id === id && entry.state === 'complete');
     if (!item || this.exporting.has(id)) return;
@@ -152,17 +688,21 @@ export class MusicDownloads {
       destination = await fileIo.open(uri, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
       await fileIo.copyFile(source.fd, destination.fd);
       await fileIo.fsync(destination.fd);
-      item.exportUri = uri; item.exported = true; item.exportError = '';
+      item.exportUri = uri;
+      item.exported = true;
+      item.exportError = '';
       this.recordExportedPath(item, uri);
     } catch (error) {
       item.exportError = `保存到系统失败：${(error as Error).message}`;
       throw new Error(item.exportError);
     } finally {
-      if (source) fileIo.closeSync(source.fd);
-      if (destination) fileIo.closeSync(destination.fd);
-      this.exporting.delete(id); this.publish(true);
+      if (source) { try { fileIo.closeSync(source.fd); } catch (_) {} }
+      if (destination) { try { fileIo.closeSync(destination.fd); } catch (_) {} }
+      this.exporting.delete(id);
+      this.publish(true, false);
     }
   }
+
   async exportToDir(id: string, dirPath: string, fileName: string): Promise<void> {
     const item = this.items.find((entry: MusicDownload) => entry.id === id && entry.state === 'complete');
     if (!item || !dirPath || this.exporting.has(id)) return;
@@ -171,7 +711,8 @@ export class MusicDownloads {
     let destination: fileIo.File | null = null;
     try {
       const ext = item.path.toLowerCase().endsWith('.flac') ? 'flac' : 'mp3';
-      const rawBase = (fileName || `${item.song.singer} - ${item.song.name}`).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\s*-\s*/, '').trim().slice(0, 120) || item.id;
+      const rawBase = (fileName || `${item.song.singer} - ${item.song.name}`)
+        .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\s*-\s*/, '').trim().slice(0, 120) || item.id;
       const baseNoExt = rawBase.toLowerCase().endsWith(`.${ext}`) ? rawBase.slice(0, -(ext.length + 1)) : rawBase;
       const cleanDir = dirPath.endsWith('/') ? dirPath.slice(0, -1) : dirPath;
       let finalName = `${baseNoExt}.${ext}`;
@@ -186,35 +727,50 @@ export class MusicDownloads {
       destination = await fileIo.open(targetPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
       await fileIo.copyFile(source.fd, destination.fd);
       await fileIo.fsync(destination.fd);
-      item.exportUri = targetPath; item.exportDirPath = cleanDir; item.exportFileName = finalName; item.exported = true; item.exportError = '';
+      item.exportUri = targetPath;
+      item.exportDirPath = cleanDir;
+      item.exportFileName = finalName;
+      item.exported = true;
+      item.exportError = '';
       this.recordExportedPath(item, targetPath);
     } catch (error) {
       item.exportError = `导出到系统目录失败：${(error as Error).message}`;
       throw new Error(item.exportError);
     } finally {
-      if (source) fileIo.closeSync(source.fd);
-      if (destination) fileIo.closeSync(destination.fd);
-      this.exporting.delete(id); this.publish(true);
+      if (source) { try { fileIo.closeSync(source.fd); } catch (_) {} }
+      if (destination) { try { fileIo.closeSync(destination.fd); } catch (_) {} }
+      this.exporting.delete(id);
+      this.publish(true, false);
     }
   }
+
   async exportOfflineSong(song: Song, targetUri: string = '', dirPath: string = '', fileName: string = ''): Promise<boolean> {
     const item = this.items.find((entry: MusicDownload) => songKey(entry.song) === songKey(song) && entry.state === 'complete');
-    if (!item || !fileIo.accessSync(item.path)) return false;
+    if (!item || !this.pathExists(item.path)) return false;
     if (targetUri) { await this.exportFile(item.id, targetUri); return true; }
     if (dirPath) { await this.exportToDir(item.id, dirPath, fileName); return true; }
     return false;
   }
-  private cleanTemp(path: string): void { try { if (fileIo.accessSync(path)) fileIo.unlinkSync(path); } catch (_) {} }
+
+  private cleanTemp(path: string): void {
+    if (!path) return;
+    try { if (fileIo.accessSync(path)) fileIo.unlinkSync(path); } catch (_) {}
+  }
+
   async cancel(id: string): Promise<void> {
-    const item = this.items.find((item: MusicDownload) => item.id === id);
-    if (!item || item.state !== 'downloading') return;
-    item.state = 'cancelled'; item.error = '已取消'; this.publish(true);
-    this.streamEnds.get(id)?.(new Error('已取消'));
-    this.streams.get(id)?.destroy();
-    try { await this.tasks.get(id)?.remove(); } finally {
-      this.tasks.delete(id);
-      if (this.context) this.cleanTemp(`${this.context.cacheDir}/lxmine-download-${id}.part`);
+    const item = this.items.find((entry: MusicDownload) => entry.id === id);
+    if (!item || (item.state !== 'downloading' && item.state !== 'queued' && item.state !== 'paused')) return;
+    const wasActive = item.state === 'downloading';
+    item.state = 'cancelled';
+    item.error = '已取消';
+    item.speedBytesPerSec = 0;
+    this.publish(true, false);
+    if (wasActive) {
+      this.streamEnds.get(id)?.(new Error('__CANCELLED__'));
+      try { this.streams.get(id)?.destroy(); } catch (_) {}
     }
+    this.cleanTemp(this.tempPathFor(id));
+    this.pumpQueue();
   }
 
   updateCovers(covers: Map<string, string>): void {
@@ -229,7 +785,7 @@ export class MusicDownloads {
         changed = true;
       }
     }
-    if (changed) this.publish(true);
+    if (changed) this.publish(true, false);
   }
 
   findByIds(ids: string[]): MusicDownload[] {
@@ -281,9 +837,10 @@ export class MusicDownloads {
     let deletedSourceCount = 0;
     for (const item of this.items) {
       if (!targetIds.has(item.id)) continue;
-      if (item.state === 'downloading') {
+      if (item.state === 'downloading' || item.state === 'queued' || item.state === 'paused') {
         await this.cancel(item.id);
       }
+      this.cleanTemp(this.tempPathFor(item.id));
       removedSongKeys.push(songKey(item.song));
       if (deleteSourceFile) {
         if (this.context && item.path && item.path.startsWith(this.context.filesDir + '/Downloads/')) {
@@ -320,7 +877,8 @@ export class MusicDownloads {
       }
     }
     this.items = this.items.filter((entry: MusicDownload) => !targetIds.has(entry.id));
-    this.publish(true);
+    this.publish(true, true);
+    this.pumpQueue();
     return { removedPaths, removedSongKeys, deletedSourceCount, failedExportFiles };
   }
 }

@@ -18,6 +18,7 @@ export struct SongRow {
   @Prop showRemove: boolean = false;
   @Prop showSwitchPlatform: boolean = false;
   @Prop showPlayNext: boolean = false;
+  @Prop showDislike: boolean = false;
   @Prop removeLabel: string = '从歌单移除';
   @StorageProp('lxmine_liked_keys') private likedKeysBlob: string = '';
   @State private expanded: boolean = false;
@@ -28,6 +29,8 @@ export struct SongRow {
   onDownload: () => void = () => {};
   onRemove: () => void = () => {};
   onSwitchPlatform: () => void = () => {};
+  onDislike: () => void = () => {};
+  onBlockArtist: () => void = () => {};
 
   private isRowLiked(): boolean {
     if (this.likedKeysBlob.length > 0) {
@@ -62,6 +65,12 @@ export struct SongRow {
       }
       if (this.showRemove) {
         MenuItem({ content: this.removeLabel }).onClick(() => this.onRemove())
+      }
+      if (this.showDislike) {
+        MenuItem({ content: '不感兴趣' }).onClick(() => this.onDislike())
+        if (this.song.singer && this.song.singer.trim() && this.song.singer.trim() !== '未知歌手') {
+          MenuItem({ content: '屏蔽歌手' }).onClick(() => this.onBlockArtist())
+        }
       }
     }
   }

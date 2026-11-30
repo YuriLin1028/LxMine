@@ -551,6 +551,16 @@ function createLanSync(deps) {
     stop,
     status,
     devices: () => transport.listDevices(),
+    getIdentity: () => ({ id: identity.id, name: identity.name, platform: process.platform }),
+    getDevices: () => transport.listDevices(),
+    getTrustTokenFor: (peerId) => {
+      const t = trustedMap.get(String(peerId || '').trim());
+      return t ? t.token : '';
+    },
+    verifyTrustToken: (peerId, token) => {
+      const t = trustedMap.get(String(peerId || '').trim());
+      return Boolean(t && safeTokenEqual(t.token, token));
+    },
     trusted: publicTrustedList,
     pending: () => transport.listPending(),
     setAutoSync(enabled) {

@@ -105,6 +105,7 @@ fun SettingsTab(vm: AppViewModel) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
+                    .freeVerticalRubberBand(scroll)
                     .verticalScroll(scroll)
                     .padding(top = (vm.headerHeight() + 12).dp, bottom = 180.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -265,7 +266,7 @@ private fun SettingsMainPanel(vm: AppViewModel) {
     SettingsCard {
         LinkRow(
             title = "下载管理",
-            detail = "${vm.downloadItems.count { it.state == "complete" }} 首已完成",
+            detail = vm.downloadSummaryDetail(),
             label = "查看",
             onClick = { vm.openDownloads() },
         )
@@ -273,6 +274,12 @@ private fun SettingsMainPanel(vm: AppViewModel) {
             title = "局域网同步",
             detail = if (vm.lanAutoSync) "已开启信任圈自动同步 · 手机、平板与电脑双向合并" else "设备信任圈 · 手机、平板与电脑之间双向同步歌单、音源与设置",
             onClick = { vm.openSettingsPanel("sync") },
+        )
+        LinkRow(
+            title = "自组声场 Beta",
+            detail = vm.soundfieldSummary(),
+            label = "配置",
+            onClick = { vm.openSheet("自组声场") },
         )
         LinkRow(
             title = "通用与交互",
@@ -386,6 +393,16 @@ private fun PlaybackSettingsPanel(vm: AppViewModel) {
             detail = "开启后与其他视频、游戏或导航等应用混音播放，互不打断",
             value = vm.mixWithOthers,
             onChange = { vm.setMixWithOthers(it) },
+        )
+    }
+
+    SectionLabel("多设备声场")
+    SettingsCard {
+        LinkRow(
+            title = "自组声场 Beta",
+            detail = vm.soundfieldSummary(),
+            label = "打开",
+            onClick = { vm.openSheet("自组声场") },
         )
     }
 
@@ -572,7 +589,7 @@ private fun AppearanceSettingsPanel(vm: AppViewModel) {
         }
     }
 
-    SectionLabel("非播放页背景（首页 / 曲库 / 设置）")
+    SectionLabel("非播放页背景")
     SettingsCard {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
@@ -628,12 +645,31 @@ private fun GeneralSettingsPanel(vm: AppViewModel) {
             value = vm.refreshAlgoOnDoubleTap,
             onChange = { vm.setRefreshAlgoOnDoubleTap(it) },
         )
+        val dislikedCount = vm.dislikedSongsCount()
         LinkRow(
             title = "清空「不感兴趣」屏蔽列表",
-            detail = if (vm.dislikedKeys.isNotEmpty()) "已屏蔽 ${vm.dislikedKeys.size} 首歌曲，点击恢复推荐" else "暂无屏蔽歌曲",
-            label = if (vm.dislikedKeys.isNotEmpty()) "清空" else "无",
-            onClick = { if (vm.dislikedKeys.isNotEmpty()) vm.clearDislikedSongs() },
+            detail = if (dislikedCount > 0) "已屏蔽 $dislikedCount 首歌曲，点击恢复推荐" else "暂无屏蔽歌曲",
+            label = if (dislikedCount > 0) "清空" else "无",
+            onClick = { if (dislikedCount > 0) vm.clearDislikedSongs() },
         )
+        LinkRow(
+            title = "屏蔽歌手管理",
+            detail = if (vm.blockedArtists.isNotEmpty()) "已屏蔽 ${vm.blockedArtists.size} 位歌手，点击管理或恢复" else "暂无屏蔽歌手",
+            label = if (vm.blockedArtists.isNotEmpty()) "管理" else "无",
+            onClick = { if (vm.blockedArtists.isNotEmpty()) vm.blockedArtistsDialogOpen = true },
+        )
+    }
+    SectionLabel("首页板块显示")
+    SettingsCard {
+        HOME_CHIP_ITEMS.forEach { chip ->
+            val visible = chip.anchor !in vm.hiddenHomeSections
+            ToggleRow(
+                title = chip.label,
+                detail = if (visible) "在首页与快捷置顶栏显示此板块" else "已隐藏，开启后恢复显示",
+                value = visible,
+                onChange = { vm.setHomeSectionVisible(chip.anchor, it) },
+            )
+        }
     }
 }
 
@@ -997,6 +1033,12 @@ private fun SyncPanel(vm: AppViewModel) {
             detail = "开启后，配对新设备时自动同步对方信任圈里的设备并互相引荐；关闭则仅拉入当前配对设备",
             value = vm.trustCircleTransitive,
             onChange = { vm.setTrustCircleTransitive(it) },
+        )
+        LinkRow(
+            title = "自组空间声场",
+            detail = vm.soundfieldSummary(),
+            label = "工作台",
+            onClick = { vm.openSheet("自组声场") },
         )
     }
 

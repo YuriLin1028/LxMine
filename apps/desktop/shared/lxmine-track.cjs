@@ -33,6 +33,8 @@ function toLxRequest(song, quality) {
   if (!source) throw new Error('当前歌曲不支持 LX 自定义源');
   const type = qualityOf(quality);
   const musicInfo = { ...song, source, type, songmid: String(song.songmid || song.mid || song.id),
+    strMediaMid: String(song.strMediaMid || song.songmid || song.mid || song.id),
+    songId: String(song.songId || song.id || ''),
     singer: song.singer || song.artist || '', albumName: song.albumName || song.album || '',
     interval: Math.round(Number(song.durationMs || song.dt || 0) / 1000) };
   if (source === 'kg') {

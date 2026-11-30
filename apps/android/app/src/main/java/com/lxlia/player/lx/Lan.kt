@@ -391,6 +391,7 @@ class LanSyncServer(private val confirmationTimeoutMs: Long = 120000) {
     var verifyTrust: (peerId: String, token: String) -> Boolean = { _, _ -> false }
     var onAcceptVouch: ((voucherId: String, introduced: IntroducedPeer) -> LanPushResult)? = null
     var onUnpair: ((peerId: String) -> Unit)? = null
+    var onPeerAnnounce: ((JSONObject, String) -> Unit)? = null
     var onAutoPlaylists: ((peerId: String, peerName: String, peerDigest: String, playlists: List<MusicPlaylist>) -> AutoSyncExchangeResult)? = null
 
     private fun isTrusted(peerId: String, token: String): Boolean =
@@ -714,6 +715,28 @@ class LanSyncServer(private val confirmationTimeoutMs: Long = 120000) {
                     .put("id", deviceId)
                     .put("name", deviceName)
                     .put("platform", "android")
+                    .put("port", port)
+                    .put("autoSyncPlaylists", autoSyncEnabled())
+                    .toString(),
+            )
+            return
+        }
+        if (method == "POST" && path == "/lxlia-sync/announce") {
+            val parsed = runCatching { JSONObject(body) }.getOrNull()
+            val remoteIp = socket.inetAddress?.hostAddress.orEmpty().removePrefix("::ffff:").trim()
+            if (parsed != null && remoteIp.isNotEmpty() && parsed.optString("protocol") == SYNC_PROTOCOL) {
+                runCatching { onPeerAnnounce?.invoke(parsed, remoteIp) }
+            }
+            reply(
+                socket,
+                200,
+                JSONObject()
+                    .put("protocol", SYNC_PROTOCOL)
+                    .put("type", "announce")
+                    .put("id", deviceId)
+                    .put("name", deviceName)
+                    .put("platform", "android")
+                    .put("receiveMode", "pull")
                     .put("port", port)
                     .put("autoSyncPlaylists", autoSyncEnabled())
                     .toString(),
@@ -1132,30 +1155,49 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
     companion object {
         private const val DISCOVERY_PORT = 41234
 
-        /** 获取本机局域网 IPv4 地址，优先内网网段（192.168 / 10 / 172.16-31）。 */
+        private fun isExcludedInterfaceName(name: String?): Boolean {
+            val lower = name.orEmpty().lowercase()
+            return lower.startsWith("rmnet") || lower.startsWith("ccmni") ||
+                lower.startsWith("tun") || lower.startsWith("ppp") ||
+                lower.startsWith("p2p") || lower.startsWith("dummy") ||
+                lower.startsWith("docker") || lower.startsWith("veth") ||
+                lower.startsWith("virbr") || lower == "lo"
+        }
+
+        /** 获取本机局域网 IPv4 地址，排除蜂窝/VPN 虚拟网口，优先 Wi-Fi 与热点网口。 */
         fun localIpv4(): String {
-            val candidates = mutableListOf<String>()
+            val preferred = mutableListOf<String>()
+            val fallback = mutableListOf<String>()
             runCatching {
                 val interfaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return@runCatching
                 for (iface in interfaces) {
                     if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
+                    if (isExcludedInterfaceName(iface.name)) continue
+                    val lower = iface.name.orEmpty().lowercase()
+                    val isLan = lower.startsWith("wlan") || lower.startsWith("ap") || lower.startsWith("swlan") ||
+                        lower.startsWith("softap") || lower.startsWith("rndis") || lower.startsWith("eth")
                     for (addr in iface.inetAddresses) {
                         if (addr is java.net.Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                             val ip = addr.hostAddress.orEmpty()
-                            if (ip.isNotEmpty()) {
-                                if (addr.isSiteLocalAddress) candidates.add(0, ip) else candidates.add(ip)
-                            }
+                            if (ip.isEmpty() || ip.startsWith("169.254.")) continue
+                            if (isLan && addr.isSiteLocalAddress) preferred.add(0, ip)
+                            else if (isLan) preferred.add(ip)
+                            else if (addr.isSiteLocalAddress) fallback.add(0, ip)
+                            else fallback.add(ip)
                         }
                     }
                 }
             }
-            return candidates.firstOrNull { it.startsWith("192.168.") || it.startsWith("10.") || it.startsWith("172.") }
-                ?: candidates.firstOrNull().orEmpty()
+            return preferred.firstOrNull { it.startsWith("192.168.") || it.startsWith("10.") || it.startsWith("172.") }
+                ?: preferred.firstOrNull()
+                ?: fallback.firstOrNull { it.startsWith("192.168.") || it.startsWith("10.") || it.startsWith("172.") }
+                ?: fallback.firstOrNull().orEmpty()
         }
     }
     private var socket: DatagramSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private val devices = ConcurrentHashMap<String, LanDevice>()
+    private val lastReplyAt = ConcurrentHashMap<String, Long>()
     private var timer: java.util.Timer? = null
     var port: Int = 0
     var ssid: String = ""
@@ -1165,6 +1207,7 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
     var autoSyncProvider: () -> Boolean = { false }
     var syncDigestProvider: () -> String = { "" }
     @Volatile private var broadcasts: Set<String> = setOf("255.255.255.255")
+    @Volatile private var gatewayTargets: Set<String> = emptySet()
     @Volatile private var lastBroadcastRefreshAt: Long = 0L
 
     @Synchronized
@@ -1191,15 +1234,17 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
             refreshBroadcasts()
             thread(name = "lxmine-lan-discovery", isDaemon = true) {
                 val buffer = ByteArray(8192)
-                while (true) {
+                while (!udp.isClosed) {
                     val packet = DatagramPacket(buffer, buffer.size)
                     try {
                         udp.receive(packet)
                     } catch (_: Exception) {
-                        break
+                        if (udp.isClosed || socket !== udp) break
+                        runCatching { Thread.sleep(200) }
+                        continue
                     }
                     val text = String(packet.data, 0, packet.length, Charsets.UTF_8)
-                    handleMessage(text, packet.address.hostAddress ?: "")
+                    handleMessage(text, packet.address?.hostAddress ?: "")
                 }
             }
             timer = java.util.Timer("lxmine-lan-announce", true).apply {
@@ -1228,7 +1273,11 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
                     .put("id", deviceId)
                     .toString()
                     .toByteArray(Charsets.UTF_8)
-                for (host in broadcasts) {
+                val byeTargets = mutableSetOf<String>().apply {
+                    addAll(broadcasts)
+                    devices.values.forEach { if (it.address.isNotEmpty()) add(it.address) }
+                }
+                for (host in byeTargets) {
                     runCatching { udp.send(DatagramPacket(bye, bye.size, InetAddress.getByName(host), DISCOVERY_PORT)) }
                 }
             }
@@ -1248,18 +1297,45 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
         start(context)
     }
 
-    /** 按网卡子网计算广播地址（部分路由器不回 255.255.255.255）。 */
+    /** 按网卡子网计算广播地址与热点网关单播地址（部分 SoftAP 接口 broadcast 为 null，需按前缀位推导）。 */
     private fun refreshBroadcasts() {
         lastBroadcastRefreshAt = System.currentTimeMillis()
         runCatching {
             val targets = mutableSetOf("255.255.255.255")
-            for (iface in java.net.NetworkInterface.getNetworkInterfaces()) {
-                if (!iface.isUp || iface.isLoopback) continue
+            val gateways = mutableSetOf<String>()
+            val selfIps = mutableSetOf<String>()
+            val interfaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback || isExcludedInterfaceName(iface.name)) continue
                 for (address in iface.interfaceAddresses) {
-                    address.broadcast?.hostAddress?.let { targets.add(it) }
+                    val inet = address.address as? java.net.Inet4Address ?: continue
+                    if (inet.isLoopbackAddress || inet.isLinkLocalAddress) continue
+                    val ipStr = inet.hostAddress.orEmpty()
+                    if (ipStr.isEmpty() || ipStr.startsWith("169.254.")) continue
+                    selfIps.add(ipStr)
+                    val explicitBroadcast = address.broadcast?.hostAddress
+                    if (!explicitBroadcast.isNullOrEmpty()) {
+                        targets.add(explicitBroadcast)
+                    }
+                    val prefix = address.networkPrefixLength.toInt()
+                    if (prefix in 1..30) {
+                        val b = inet.address
+                        val ipInt = ((b[0].toInt() and 0xff) shl 24) or
+                            ((b[1].toInt() and 0xff) shl 16) or
+                            ((b[2].toInt() and 0xff) shl 8) or
+                            (b[3].toInt() and 0xff)
+                        val mask = (-1 shl (32 - prefix))
+                        val bc = ipInt or mask.inv()
+                        val bcStr = "${(bc ushr 24) and 0xff}.${(bc ushr 16) and 0xff}.${(bc ushr 8) and 0xff}.${bc and 0xff}"
+                        targets.add(bcStr)
+                        val gw = (ipInt and mask) or 1
+                        val gwStr = "${(gw ushr 24) and 0xff}.${(gw ushr 16) and 0xff}.${(gw ushr 8) and 0xff}.${gw and 0xff}"
+                        if (gwStr != ipStr) gateways.add(gwStr)
+                    }
                 }
             }
             broadcasts = targets
+            gatewayTargets = gateways.filterNot { it in selfIps }.toSet()
         }
     }
 
@@ -1283,7 +1359,14 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
             .put("ts", System.currentTimeMillis())
             .toString()
             .toByteArray(Charsets.UTF_8)
-        val targets = if (directAddress != null) listOf(directAddress) else broadcasts
+        val targets = if (directAddress != null) {
+            listOf(directAddress)
+        } else {
+            val all = LinkedHashSet<String>(broadcasts)
+            all.addAll(gatewayTargets)
+            devices.values.forEach { if (it.address.isNotEmpty()) all.add(it.address) }
+            all
+        }
         for (host in targets) {
             runCatching {
                 udp.send(DatagramPacket(payload, payload.size, InetAddress.getByName(host), DISCOVERY_PORT))
@@ -1291,12 +1374,11 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
         }
     }
 
-    private fun handleMessage(text: String, address: String) {
-        val parsed = runCatching { JSONObject(text) }.getOrNull() ?: return
+    fun injectPeer(parsed: JSONObject, address: String, replyUdp: Boolean = true) {
         if (parsed.optString("protocol") != SYNC_PROTOCOL) return
         val id = parsed.optString("id")
         if (id.isEmpty() || id == deviceId) return
-        val type = parsed.optString("type")
+        val type = parsed.optString("type").ifEmpty { "announce" }
         if (type == "bye") {
             if (devices.remove(id) != null) {
                 onDevices?.invoke(devices.values.sortedBy { it.name })
@@ -1306,6 +1388,8 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
         if (type != "announce") return
         val port = parsed.optInt("port")
         if (port < 1 || port > 65535) return
+        val cleanAddr = address.removePrefix("::ffff:").trim()
+        if (cleanAddr.isEmpty()) return
         val requested = parsed.optJSONArray("pullRequests")
         val pullIds = mutableListOf<String>()
         if (requested != null) for (index in 0 until requested.length()) {
@@ -1314,14 +1398,15 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
                 pullIds.add(request.getString("id"))
             }
         }
+        val now = System.currentTimeMillis()
         val previous = devices[id]
         val device = LanDevice(
             id = id,
             name = parsed.optString("name").ifEmpty { "LxMine" },
             platform = parsed.optString("platform").ifEmpty { "unknown" },
-            address = address,
+            address = cleanAddr,
             port = port,
-            lastSeen = System.currentTimeMillis(),
+            lastSeen = now,
             ssid = parsed.optString("ssid"),
             receiveMode = parsed.optString("receiveMode", "direct"),
             pullRequests = pullIds,
@@ -1329,8 +1414,10 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
             syncDigest = parsed.optString("syncDigest"),
         )
         devices[id] = device
-        if (previous == null && address.isNotEmpty()) {
-            announce(address)
+        val lastReplied = lastReplyAt[id] ?: 0L
+        if (replyUdp && (previous == null || now - lastReplied >= 2000L)) {
+            lastReplyAt[id] = now
+            announce(cleanAddr)
         }
         val changed = previous == null ||
             previous.name != device.name ||
@@ -1346,6 +1433,11 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
         }
     }
 
+    private fun handleMessage(text: String, address: String) {
+        val parsed = runCatching { JSONObject(text) }.getOrNull() ?: return
+        injectPeer(parsed, address, replyUdp = true)
+    }
+
     private fun prune() {
         val now = System.currentTimeMillis()
         val stale = devices.values.filter { now - it.lastSeen > 10000 }.map { it.id }
@@ -1355,4 +1447,9 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
     }
 
     fun announceNow() = announce(null)
+
+    fun announceTo(address: String) {
+        if (address.isNotEmpty()) announce(address)
+        announce(null)
+    }
 }

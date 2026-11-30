@@ -581,7 +581,10 @@
       ].join('|');
       if (nextLyrics !== lyricKey) {
         lyricKey = nextLyrics;
-        var lines = LxMineLyrics.stageLines(data.lines || [], data.duration);
+        var lines = LxMineLyrics.stageLines(data.lines || [], data.duration).filter(function (line) {
+          var cleanText = String(line && line.text || '').trim();
+          return cleanText && !isPlaceholderLyricLine(cleanText);
+        });
         var translations = (data.translationLines || []).map(function (line, index, all) {
           var cleanText = String(line.text || '').trim();
           return { t: line.timeMs / 1000, text: isPlaceholderLyricLine(cleanText) ? '' : cleanText, duration: Math.max(0.1, ((all[index + 1] ? all[index + 1].timeMs : data.duration || line.timeMs + 4800) - line.timeMs) / 1000) };

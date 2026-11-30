@@ -242,11 +242,30 @@ class LocalServer(private val context: Context, private val http: OkHttpClient) 
                     writeEmpty(output, 502, "Cover unavailable")
                     return@use
                 }
-                val bytes = body.bytes()
-                if (bytes.size > 6 * 1024 * 1024) {
+                val maxCoverBytes = 6 * 1024 * 1024
+                if (body.contentLength() > maxCoverBytes) {
                     writeEmpty(output, 502, "Cover too large")
                     return@use
                 }
+                val bufStream = java.io.ByteArrayOutputStream()
+                val chunk = ByteArray(16 * 1024)
+                var tooLarge = false
+                body.byteStream().use { input ->
+                    while (true) {
+                        val n = input.read(chunk)
+                        if (n <= 0) break
+                        if (bufStream.size() + n > maxCoverBytes) {
+                            tooLarge = true
+                            break
+                        }
+                        bufStream.write(chunk, 0, n)
+                    }
+                }
+                if (tooLarge) {
+                    writeEmpty(output, 502, "Cover too large")
+                    return@use
+                }
+                val bytes = bufStream.toByteArray()
                 val mime = result.header("content-type") ?: "image/jpeg"
                 if (bytes.size <= 1500 * 1024) {
                     synchronized(coverCache) { coverCache[remote] = mime to bytes }

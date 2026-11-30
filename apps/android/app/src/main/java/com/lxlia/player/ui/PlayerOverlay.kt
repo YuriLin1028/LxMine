@@ -4,6 +4,7 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,7 +14,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import androidx.compose.ui.draw.clip
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -27,6 +32,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lxlia.player.model.MINE_RADIO_MODES
@@ -47,12 +53,12 @@ fun PlayerOverlay(vm: AppViewModel, controlsReveal: androidx.compose.runtime.Sta
             vm.positionMs = com.lxlia.player.audio.PlaybackController.positionMs
             reveal.animateTo(
                 targetValue = 1f,
-                animationSpec = spring(dampingRatio = 0.80f, stiffness = Spring.StiffnessMediumLow),
+                animationSpec = spring(dampingRatio = 0.94f, stiffness = 460f),
             )
         } else if (mounted) {
             reveal.animateTo(
                 targetValue = 0f,
-                animationSpec = spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMedium),
+                animationSpec = spring(dampingRatio = 0.98f, stiffness = 560f),
             )
             mounted = false
         }
@@ -93,26 +99,65 @@ fun PlayerOverlay(vm: AppViewModel, controlsReveal: androidx.compose.runtime.Sta
                 .fillMaxWidth()
                 .blockHiddenPlayerChrome(controlsVisible)
                 .pointerInput(Unit) { detectTapGestures { } }
+                .pointerInput(Unit) {
+                    var dragY = 0f
+                    var dismissed = false
+                    val thresholdPx = 48.dp.toPx()
+                    detectVerticalDragGestures(
+                        onDragStart = { dragY = 0f; dismissed = false },
+                        onDragEnd = { dragY = 0f; dismissed = false },
+                        onDragCancel = { dragY = 0f; dismissed = false },
+                        onVerticalDrag = { _, delta ->
+                            dragY += delta
+                            if (!dismissed && dragY > thresholdPx) {
+                                dismissed = true
+                                vm.showPlayer = false
+                            }
+                        },
+                    )
+                }
                 .padding(
                     start = maxOf(if (vm.wide) 32f else 20f, vm.leftInset + 12f).dp,
                     end = maxOf(if (vm.wide) 32f else 20f, vm.rightInset + 12f).dp,
                     top = topOffset,
                 ),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (vm.wide) 8.dp else 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             MaterialIconButton("ic_back.svg", "返回", diameter = 38.dp, onClick = { vm.showPlayer = false })
-            Spacer(Modifier.weight(1f))
-            // 统一对齐鸿蒙顶栏顺序：投播 -> 分享 -> 耳返 -> 动效 -> 沉浸
-            CastBall(vm)
-            val shareContext = androidx.compose.ui.platform.LocalContext.current
-            androidx.compose.runtime.key(vm.foreground) {
-                MaterialIconButton("ic_share_official.svg", "分享歌曲", diameter = 38.dp, onClick = {
-                    android.os.Handler(android.os.Looper.getMainLooper()).post {
-                        vm.shareCurrent(shareContext)
+            if (vm.roamMode) {
+                GlassSurface(
+                    shape = RoundedCornerShape(18.dp),
+                    interactive = false,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(Modifier.size(7.dp).clip(CircleShape).background(ACCENT))
+                        Text("随心听模式", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TEXT, maxLines = 1)
                     }
-                })
+                }
             }
+            Spacer(Modifier.weight(1f))
+            // 统一对齐鸿蒙顶栏顺序：投播 -> 自组声场 -> 分享 -> 耳返 -> 动效 -> 沉浸
+            CastBall(vm)
+            val sfActive = vm.soundfieldActive()
+            MaterialIconButton(
+                icon = if (sfActive) "ic_soundfield_on.svg" else "ic_soundfield.svg",
+                label = "自组声场 Beta",
+                diameter = 38.dp,
+                selected = sfActive,
+                systemSymbol = false,
+                onClick = { vm.openSheet("自组声场") },
+            )
+            val shareContext = androidx.compose.ui.platform.LocalContext.current
+            MaterialIconButton("ic_share_official.svg", "分享歌曲", diameter = 38.dp, onClick = {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    vm.shareCurrent(shareContext)
+                }
+            })
             MaterialIconButton(
                 icon = if (vm.earMonitorState.active) "mic_on.svg" else "mic.svg",
                 label = "耳返",
@@ -190,6 +235,25 @@ private fun CastBall(vm: AppViewModel) {
     if (open) {
         GlassDialog(onDismiss = { open = false }) {
             Text("选择播放设备", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TEXT)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(ACCENT.copy(alpha = 0.14f))
+                    .tapNoRipple {
+                        open = false
+                        vm.openSheet("自组声场")
+                    }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("组建多设备声场", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, color = ACCENT)
+                    Text(vm.soundfieldSummary(), fontSize = 12.sp, color = MUTED, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Text("打开", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = ACCENT)
+            }
             if (routes.isEmpty()) {
                 Text("此设备暂不支持投播，可用蓝牙从系统设置切换输出", color = MUTED, fontSize = 13.sp)
             } else {

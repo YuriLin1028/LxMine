@@ -372,7 +372,7 @@ data class HomeFeed(
         fun listSig(items: List<FeedPlaylist>): String = items.joinToString(",") { "${it.id}:${it.count}" }
         fun songSig(songs: List<Song>): String = songs.joinToString(",") { "${it.source}:${it.id}" }
         val sectionSig = sections.joinToString("|") { "${it.id}:${listSig(it.items)}" }
-        return "$sectionSig#${listSig(charts)}#${listSig(bannerCharts)}#${songSig(newSongs)}#${songSig(forYou)}#${songSig(similar)}#${daily?.count ?: 0}#${dailySongs.size}"
+        return "$sectionSig#${listSig(charts)}#${listSig(bannerCharts)}#${songSig(newSongs)}#${songSig(forYou)}#${songSig(similar)}#${daily?.count ?: 0}#${songSig(dailySongs)}"
     }
 
     companion object {

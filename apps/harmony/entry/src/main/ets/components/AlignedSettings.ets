@@ -18,6 +18,7 @@ import {
 } from '../services/AudioFxPresets';
 import { SMART_STAGE_MODE_ID, SMART_STAGE_MODE_TIP } from '../services/SmartStageSelector';
 import { SHORTCUT_ACTIONS, ShortcutActionDef, defaultShortcutBindings, formatKeyEventCombo } from '../services/KeyboardShortcuts';
+import { HOME_CHIP_ITEMS, HomeChipItem } from './HomeChips';
 
 interface SettingsCopy { title: string; detail: string; }
 interface SettingsLink { title: string; detail: string; action: () => void; label?: string; }
@@ -74,10 +75,14 @@ export struct AlignedSettings {
   @Prop lanLocalAddress: string = '';
   @Prop carDetail: string = '';
   @Prop completedDownloads: number = 0;
+  @Prop downloadDetail: string = '';
   @Prop dislikedCount: number = 0;
+  @Prop blockedArtistsCount: number = 0;
+  @Prop hiddenHomeSectionsJson: string = '[]';
   @Prop devices: LanDevice[] = [];
   @Prop trustedDevices: TrustedDevice[] = [];
   @Prop lanSsid: string = '';
+  @Prop soundfieldSummary: string = '多设备协同 · 拖拽摆位与声学校准';
   @Prop message: string = '';
   @Prop lyrics: LyricPreferences = { colorMode: 'cover-gradient', primary: '#7DD3FC', secondary: '#A5B4FC', showTranslation: true, showRomaji: false, scale: 1, lineSpacing: 1.2, maxLines: 0 };
   @Prop lyricOffset: number = 0;
@@ -130,6 +135,7 @@ export struct AlignedSettings {
   onSendDirect: (target: string) => void = () => {};
   onLanAutoSync: (value: boolean) => void = () => {};
   onTrustCircleTransitive: (value: boolean) => void = () => {};
+  onOpenSoundfield: () => void = () => {};
   onQuality: (value: string) => void = () => {};
   onMode: (value: string) => void = () => {};
   onStyle: (value: string) => void = () => {};
@@ -154,6 +160,8 @@ export struct AlignedSettings {
   onMixWithOthers: (value: boolean) => void = () => {};
   onRefreshAlgoDoubleTap: (value: boolean) => void = () => {};
   onClearDisliked: () => void = () => {};
+  onManageBlockedArtists: () => void = () => {};
+  onToggleHomeSection: (id: string, visible: boolean) => void = () => {};
   onColorMode: (value: string) => void = () => {};
   onPrimary: (value: string) => void = () => {};
   onSecondary: (value: string) => void = () => {};
@@ -372,7 +380,7 @@ export struct AlignedSettings {
     Column({ space: 1 }) {
       this.link({
         title: '下载管理',
-        detail: `${this.completedDownloads} 首已完成`,
+        detail: this.downloadDetail || `${this.completedDownloads} 首已完成`,
         action: this.onDownloads,
         label: '查看'
       })
@@ -380,6 +388,12 @@ export struct AlignedSettings {
         title: '局域网同步',
         detail: this.lanAutoSync ? '已开启信任圈自动同步 · 手机、平板与电脑双向合并' : '设备信任圈 · 手机、平板与电脑之间双向同步歌单、音源与设置',
         action: () => this.onPanel('sync')
+      })
+      this.link({
+        title: '自组声场 Beta',
+        detail: this.soundfieldSummary,
+        label: '配置',
+        action: () => this.onOpenSoundfield()
       })
       this.link({
         title: '通用与交互',
@@ -457,6 +471,16 @@ export struct AlignedSettings {
         this.toggle({ title: '旋转锁定时允许播放页横屏', detail: '开启后即使系统开启竖屏锁定，横置手机仍可进入沉浸横屏', value: this.allowLandscapeLocked, action: this.onAllowLandscapeLocked })
       }
       this.toggle({ title: '允许与其他应用同时播放', detail: '开启后与其他视频、游戏或导航等应用混音播放，互不打断', value: this.mixWithOthers, action: this.onMixWithOthers })
+    }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
+
+    this.title('多设备声场')
+    Column({ space: 1 }) {
+      this.link({
+        title: '自组声场 Beta',
+        detail: this.soundfieldSummary,
+        label: '打开',
+        action: () => this.onOpenSoundfield()
+      })
     }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
 
     this.title('音效与均衡器')
@@ -652,7 +676,7 @@ export struct AlignedSettings {
       }.width('100%').padding({ left: 18, right: 18, top: 10, bottom: 14 })
     }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
 
-    this.title('非播放页背景（首页 / 曲库 / 设置）')
+    this.title('非播放页背景')
     Column({ space: 1 }) {
       Row({ space: 10 }) {
         this.copy({ title: '页面自定义背景图', detail: this.pageBgCustom ? '已启用自定义背景，自动适配深浅色可读蒙层' : '默认使用纯净深浅主题底色' })
@@ -959,6 +983,14 @@ export struct AlignedSettings {
     }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
   }
 
+  private isHomeSectionVisible(id: string): boolean {
+    try {
+      const parsed = JSON.parse(this.hiddenHomeSectionsJson || '[]') as Object;
+      if (Array.isArray(parsed)) return !parsed.includes(id);
+    } catch (_) {}
+    return true;
+  }
+
   /** 二级页：通用与交互 */
   @Builder private generalPanel() {
     this.title('行为与交互')
@@ -974,6 +1006,24 @@ export struct AlignedSettings {
         label: this.dislikedCount > 0 ? '清空' : '无',
         action: () => { if (this.dislikedCount > 0) this.onClearDisliked(); }
       })
+      this.link({
+        title: '屏蔽歌手管理',
+        detail: this.blockedArtistsCount > 0 ? `已屏蔽 ${this.blockedArtistsCount} 位歌手，点击管理或恢复` : '暂无屏蔽歌手',
+        label: this.blockedArtistsCount > 0 ? '管理' : '无',
+        action: () => { if (this.blockedArtistsCount > 0) this.onManageBlockedArtists(); }
+      })
+    }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
+
+    this.title('首页板块显示')
+    Column({ space: 1 }) {
+      ForEach(HOME_CHIP_ITEMS, (chip: HomeChipItem) => {
+        this.toggle({
+          title: chip.label,
+          detail: this.isHomeSectionVisible(chip.anchor) ? '在首页与快捷置顶栏显示此板块' : '已隐藏，开启后恢复显示',
+          value: this.isHomeSectionVisible(chip.anchor),
+          action: (val: boolean) => this.onToggleHomeSection(chip.anchor, val)
+        })
+      }, (chip: HomeChipItem) => `${chip.anchor}:${this.hiddenHomeSectionsJson}`)
     }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
 
     if (this.isHarmonyPc) {
@@ -1191,6 +1241,7 @@ export struct AlignedSettings {
     Column({ space: 1 }) {
       this.toggle({ title: '同局域网自动同步歌单', detail: '仅与信任圈内同样开启此项的设备自动合并歌单与收藏（不覆盖音源与设置）', value: this.lanAutoSync, action: this.onLanAutoSync })
       this.toggle({ title: '信任圈成员互通', detail: '开启后，配对新设备时自动同步对方信任圈里的设备并互相引荐；关闭则仅拉入当前配对设备', value: this.trustCircleTransitive, action: this.onTrustCircleTransitive })
+      this.link({ title: '自组空间声场', detail: this.soundfieldSummary, label: '工作台', action: () => this.onOpenSoundfield() })
     }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
 
     // 直接渲染 Text，避免 @Builder 原始值传参导致 trustedDevices.length 变化不刷新。
@@ -1291,42 +1342,42 @@ export struct AlignedSettings {
         Scroll(this.subScroller) {
           Column({ space: 2 }) { this.playbackPanel() }
             .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 12, bottom: 180 })
-        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).fadingEdge(false)
+        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
           .transition(this.subPanelTransition())
       } else if (this.panel === 'appearance') {
         Scroll(this.subScroller) {
           Column({ space: 2 }) { this.appearancePanel() }
             .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 12, bottom: 180 })
-        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).fadingEdge(false)
+        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
           .transition(this.subPanelTransition())
       } else if (this.panel === 'lyrics') {
         Scroll(this.subScroller) {
           Column({ space: 2 }) { this.lyricPanel() }
             .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 12, bottom: 180 })
-        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).fadingEdge(false)
+        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
           .transition(this.subPanelTransition())
       } else if (this.panel === 'general') {
         Scroll(this.subScroller) {
           Column({ space: 2 }) { this.generalPanel() }
             .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 12, bottom: 180 })
-        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).fadingEdge(false)
+        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
           .transition(this.subPanelTransition())
       } else if (this.panel === 'shortcuts') {
         Scroll(this.subScroller) {
           Column({ space: 2 }) { this.shortcutsPanel() }
             .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 12, bottom: 180 })
-        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).fadingEdge(false)
+        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
           .transition(this.subPanelTransition())
       } else if (this.panel === 'sync') {
         Scroll(this.subScroller) {
           Column({ space: 2 }) { this.syncPanel() }
             .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 12, bottom: 180 })
-        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).fadingEdge(false)
+        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
           .transition(this.subPanelTransition())
       } else if (this.panel === 'car' && PRODUCT_NAME.toString() !== 'store') {
@@ -1337,14 +1388,14 @@ export struct AlignedSettings {
             Text('连接检测与车机应用入口分别接入。普通版不会因检测到连接而自动进入车机应用列表。HiCar 兼容版请在车机应用尝鲜区添加“咪咕音乐”，打开后仍为 LxMine；兼容版不能与官方咪咕音乐共存。').fontSize(13).fontColor(MUTED).padding({ top: 16 })
           }
             .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 12, bottom: 180 })
-        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).fadingEdge(false)
+        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
           .transition(this.subPanelTransition())
       } else {
         Scroll(this.scroller) {
           Column({ space: 2 }) { this.main() }
             .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 12, bottom: 180 })
-        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).fadingEdge(false)
+        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.scroller.currentOffset().yOffset); })
           .transition(this.mainPanelTransition())
       }

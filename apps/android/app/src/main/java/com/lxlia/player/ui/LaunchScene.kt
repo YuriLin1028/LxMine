@@ -80,6 +80,16 @@ fun LaunchScene(onFinish: () -> Unit) {
                     settings.domStorageEnabled = true
                     settings.mediaPlaybackRequiresUserGesture = false
                     setOnTouchListener { _, _ -> exiting }
+                    webViewClient = object : android.webkit.WebViewClient() {
+                        override fun onRenderProcessGone(
+                            view: WebView?,
+                            detail: android.webkit.RenderProcessGoneDetail?,
+                        ): Boolean {
+                            webView = null
+                            bridge.done()
+                            return true
+                        }
+                    }
                     addJavascriptInterface(bridge, "__lxStartup")
                     loadUrl("file:///android_asset/mine-stage/startup.html")
                     webView = this

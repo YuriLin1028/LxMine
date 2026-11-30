@@ -28,6 +28,22 @@ foreach ($file in $manifest) {
   }
 }
 $json | Set-Content -LiteralPath (Join-Path $destination 'runtime-manifest.json') -Encoding utf8NoBOM
+$setupCandidate = Join-Path (Split-Path -Parent $source) ("LxMine-$($package.version)-Setup.exe")
+if (Test-Path -LiteralPath $setupCandidate) {
+  $setupSha = (Get-FileHash -LiteralPath $setupCandidate -Algorithm SHA256).Hash.ToLowerInvariant()
+  $receipt = [ordered]@{
+    version = [string]$package.version
+    name = [IO.Path]::GetFileName($setupCandidate)
+    digest = $setupSha
+    installedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  } | ConvertTo-Json -Compress
+  $receipt | Set-Content -LiteralPath (Join-Path $destination '.lxmine-installed-asset.json') -Encoding utf8NoBOM
+  if ($env:APPDATA) {
+    $appDataDir = Join-Path $env:APPDATA 'LxMine'
+    New-Item -ItemType Directory -Path $appDataDir -Force | Out-Null
+    $receipt | Set-Content -LiteralPath (Join-Path $appDataDir 'installed-update.json') -Encoding utf8NoBOM
+  }
+}
 $pointer = [ordered]@{ entry = "$name\LxMine.exe"; bundleSHA256 = $digest; version = $package.version; publishedAt = [DateTimeOffset]::Now.ToString('o'); source = $source }
 $temporary = Join-Path $runtimeRoot 'current.pending.json'
 $pointer | ConvertTo-Json | Set-Content -LiteralPath $temporary -Encoding utf8NoBOM

@@ -14,6 +14,10 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -36,6 +40,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -50,6 +55,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -57,12 +63,15 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
@@ -71,16 +80,43 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.lxlia.player.lx.CatalogueEntity
 import com.lxlia.player.model.FeedPlaylist
 import com.lxlia.player.model.MusicPlaylist
 import com.lxlia.player.model.Song
 
-// ---- 曲库：时刻/相册式随机方块拼贴 ----
+// ---- 曲库：时刻/相册式拼贴 + 自由 DIY 排序/变形 + 常规列表模式 ----
+
+data class LibraryShapeSpec(val code: String, val label: String, val cs: Int, val rs: Int) {
+    val area: Int get() = cs * rs
+}
+
+val ALL_LIBRARY_SHAPES: List<LibraryShapeSpec> = listOf(
+    LibraryShapeSpec("1x1", "小方格 (1×1)", 1, 1),
+    LibraryShapeSpec("2x1", "宽横条 (2×1)", 2, 1),
+    LibraryShapeSpec("1x2", "高竖卡 (1×2)", 1, 2),
+    LibraryShapeSpec("1x3", "修长竖卡 (1×3)", 1, 3),
+    LibraryShapeSpec("3x1", "超宽横幅 (3×1)", 3, 1),
+    LibraryShapeSpec("2x2", "大方格 (2×2)", 2, 2),
+    LibraryShapeSpec("4x1", "通栏横幅 (4×1)", 4, 1),
+    LibraryShapeSpec("2x3", "高大海报 (2×3)", 2, 3),
+    LibraryShapeSpec("3x2", "大横幅 (3×2)", 3, 2),
+)
+
+fun libraryShapesForColumns(columns: Int): List<LibraryShapeSpec> {
+    val c = columns.coerceAtLeast(2)
+    return ALL_LIBRARY_SHAPES.filter { it.cs <= c }
+}
+
+private fun libraryShapeLabelOf(code: String): String =
+    ALL_LIBRARY_SHAPES.firstOrNull { it.code == code }?.label ?: code
 
 private data class LibraryTile(
+    val tileKey: String,
     val kind: String,
     val id: String,
     val name: String,
@@ -90,7 +126,7 @@ private data class LibraryTile(
     val iconKind: String,
 )
 
-private data class MosaicSlot(val tile: LibraryTile, val x: Float, val y: Float, val w: Float, val h: Float)
+private data class MosaicSlot(val tile: LibraryTile, val x: Float, val y: Float, val w: Float, val h: Float, val shapeCode: String)
 
 private fun libraryTiles(vm: AppViewModel): List<LibraryTile> {
     val out = mutableListOf<LibraryTile>()
@@ -98,6 +134,7 @@ private fun libraryTiles(vm: AppViewModel): List<LibraryTile> {
     if (favorite != null) {
         out.add(
             LibraryTile(
+                tileKey = "__favorite__",
                 kind = "playlist",
                 id = favorite.id,
                 name = favorite.name,
@@ -110,6 +147,7 @@ private fun libraryTiles(vm: AppViewModel): List<LibraryTile> {
     }
     out.add(
         LibraryTile(
+            tileKey = "__recent__",
             kind = "recent",
             id = "recent-local",
             name = "最近播放",
@@ -123,6 +161,7 @@ private fun libraryTiles(vm: AppViewModel): List<LibraryTile> {
         if (playlist.isFavorite || playlist.id == favorite?.id) continue
         out.add(
             LibraryTile(
+                tileKey = "pl:${playlist.id}",
                 kind = "playlist",
                 id = playlist.id,
                 name = playlist.name,
@@ -135,6 +174,7 @@ private fun libraryTiles(vm: AppViewModel): List<LibraryTile> {
     }
     out.add(
         LibraryTile(
+            tileKey = "__local__",
             kind = "local",
             id = "local-android",
             name = "本地音乐",
@@ -145,6 +185,30 @@ private fun libraryTiles(vm: AppViewModel): List<LibraryTile> {
         )
     )
     return out
+}
+
+private fun orderedLibraryTiles(tiles: List<LibraryTile>, manualOrder: List<String>, seed: Int): List<LibraryTile> {
+    if (manualOrder.isEmpty()) return shuffledTiles(tiles, seed)
+    val byKey = tiles.associateBy { it.tileKey }
+    val out = mutableListOf<LibraryTile>()
+    val seen = mutableSetOf<String>()
+    for (key in manualOrder) {
+        val hit = byKey[key]
+        if (hit != null && seen.add(key)) out.add(hit)
+    }
+    for (tile in tiles) {
+        if (seen.add(tile.tileKey)) out.add(tile)
+    }
+    return out
+}
+
+private fun effectiveTileSpan(tileKey: String, index: Int, columns: Int, total: Int, seed: Int, customShapes: Map<String, String>): IntArray {
+    val customCode = customShapes[tileKey]
+    if (!customCode.isNullOrEmpty()) {
+        val hit = ALL_LIBRARY_SHAPES.firstOrNull { it.code == customCode }
+        if (hit != null) return intArrayOf(minOf(hit.cs, columns), hit.rs)
+    }
+    return spanFor(index, columns, total, seed)
 }
 
 /** 曲库 Bento 多形态模板池：每次点击刷新除卡片顺序外，连方块大小与纵横形状一并随机变化（#14）。 */
@@ -261,31 +325,75 @@ private fun LibraryMosaicPage(vm: AppViewModel) {
         }
     }
     val tiles = remember(vm.playlists, vm.recentSongs, vm.localTracks, vm.libraryMosaicSeed) { libraryTiles(vm) }
+    val ordered = remember(tiles, vm.libraryOrder, vm.libraryMosaicSeed) {
+        orderedLibraryTiles(tiles, vm.libraryOrder, vm.libraryMosaicSeed)
+    }
+    val orderedKeys = remember(ordered) { ordered.map { it.tileKey } }
     // 容器宽度已经扣掉页面边距：拼贴直接铺满内容区，只固定卡片间距。
     val contentWidth = maxOf(240f, vm.viewportWidth.toFloat() - if (vm.wide) 64f else 40f)
     val columns = if (contentWidth >= 620f) 4 else 2
     val gap = 12f
     val cell = (contentWidth - (columns - 1) * gap) / columns
     val rowHeight = cell * 0.78f
-    val slots = remember(tiles, columns, cell, vm.libraryMosaicSeed) {
-        buildMosaic(shuffledTiles(tiles, vm.libraryMosaicSeed), columns, cell, rowHeight, gap, vm.libraryMosaicSeed)
+    val slots = remember(ordered, columns, cell, vm.libraryMosaicSeed, vm.libraryShapes) {
+        buildMosaic(ordered, columns, cell, rowHeight, gap, vm.libraryMosaicSeed, vm.libraryShapes)
     }
     val mosaicHeight = (slots.maxOfOrNull { it.y + it.h } ?: 0f)
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .freeVerticalRubberBand(scroll)
             .verticalScroll(scroll)
             .padding(top = (vm.headerHeight() + 12).dp, bottom = 180.dp),
+        verticalArrangement = if (vm.libraryViewMode == "list") Arrangement.spacedBy(8.dp) else Arrangement.Top,
     ) {
-        Box(Modifier.fillMaxWidth().height(mosaicHeight.dp)) {
-            slots.forEach { slot ->
-                LibraryTileView(slot) { openLibraryTile(vm, slot.tile) }
+        if (vm.libraryViewMode == "list") {
+            ordered.forEach { tile ->
+                LibraryListRowView(
+                    tile = tile,
+                    onOpen = { openLibraryTile(vm, tile) },
+                    onPinTop = { vm.pinLibraryTileTop(tile.tileKey, orderedKeys) },
+                    onOpenDiy = { vm.libraryDiyOpen = true },
+                    onSwitchMode = { vm.setLibraryViewMode("mosaic") },
+                )
+            }
+        } else {
+            Box(Modifier.fillMaxWidth().height(mosaicHeight.dp)) {
+                slots.forEach { slot ->
+                    LibraryTileView(
+                        slot = slot,
+                        onOpen = { openLibraryTile(vm, slot.tile) },
+                        onPinTop = { vm.pinLibraryTileTop(slot.tile.tileKey, orderedKeys) },
+                        onEnlarge = {
+                            val label = vm.adjustLibraryTileShape(slot.tile.tileKey, "enlarge", slot.shapeCode, columns)
+                            vm.notify("已调整为 $label", 1400)
+                        },
+                        onShrink = {
+                            val label = vm.adjustLibraryTileShape(slot.tile.tileKey, "shrink", slot.shapeCode, columns)
+                            vm.notify("已调整为 $label", 1400)
+                        },
+                        onMorph = {
+                            val label = vm.adjustLibraryTileShape(slot.tile.tileKey, "morph", slot.shapeCode, columns)
+                            vm.notify("已切换为 $label", 1400)
+                        },
+                        onOpenDiy = { vm.libraryDiyOpen = true },
+                        onSwitchMode = { vm.setLibraryViewMode("list") },
+                    )
+                }
             }
         }
     }
 }
 
-private fun buildMosaic(tiles: List<LibraryTile>, columns: Int, cell: Float, rowHeight: Float, gap: Float, seed: Int): List<MosaicSlot> {
+private fun buildMosaic(
+    tiles: List<LibraryTile>,
+    columns: Int,
+    cell: Float,
+    rowHeight: Float,
+    gap: Float,
+    seed: Int,
+    customShapes: Map<String, String>,
+): List<MosaicSlot> {
     val occupied = mutableListOf<BooleanArray>()
     fun row(index: Int): BooleanArray {
         while (occupied.size <= index) occupied.add(BooleanArray(columns))
@@ -294,9 +402,10 @@ private fun buildMosaic(tiles: List<LibraryTile>, columns: Int, cell: Float, row
     val slots = mutableListOf<MosaicSlot>()
     var maxRow = 0
     tiles.forEachIndexed { index, tile ->
-        val span = spanFor(index, columns, tiles.size, seed)
+        val span = effectiveTileSpan(tile.tileKey, index, columns, tiles.size, seed, customShapes)
         val cs = span[0]
         val rs = span[1]
+        val shapeCode = "${cs}x${rs}"
         var placed = false
         var r = 0
         while (!placed && r < 200) {
@@ -318,7 +427,7 @@ private fun buildMosaic(tiles: List<LibraryTile>, columns: Int, cell: Float, row
                     }
                     val w = cs * cell + (cs - 1) * gap
                     val h = rs * rowHeight + (rs - 1) * gap
-                    slots.add(MosaicSlot(tile, c * cell + c * gap, r * rowHeight + r * gap, w, h))
+                    slots.add(MosaicSlot(tile, c * cell + c * gap, r * rowHeight + r * gap, w, h, shapeCode))
                     if (r + rs > maxRow) maxRow = r + rs
                     placed = true
                 }
@@ -331,21 +440,114 @@ private fun buildMosaic(tiles: List<LibraryTile>, columns: Int, cell: Float, row
 }
 
 @Composable
-private fun LibraryTileView(slot: MosaicSlot, onOpen: () -> Unit) {
+private fun LibraryListRowView(
+    tile: LibraryTile,
+    onOpen: () -> Unit,
+    onPinTop: () -> Unit,
+    onOpenDiy: () -> Unit,
+    onSwitchMode: () -> Unit,
+) {
+    val rowShape = RoundedCornerShape(16.dp)
+    val menu = rememberGlassMenuTrigger(widthDp = 188f) {
+        listOf(
+            GlassMenuItem("置顶到首位") { onPinTop() },
+            GlassMenuItem("DIY 排序与变形…") { onOpenDiy() },
+            GlassMenuItem("切换为拼贴模式") { onSwitchMode() },
+        )
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(menu.modifier)
+            .clip(rowShape)
+            .background(CARD_SURFACE)
+            .border(0.75.dp, BORDER_SUBTLE, rowShape)
+            .combinedClickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onOpen,
+                onLongClick = { menu.show() },
+            )
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(54.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(
+                    Brush.linearGradient(
+                        if (tile.iconKind == "heart") listOf(Color(0xFF5E1D28), Color(0xFFB8334A))
+                        else gradFor(tile.name),
+                    ),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (tile.cover.isNotEmpty()) {
+                RemoteImage(tile.cover, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            } else {
+                AssetIcon(
+                    when (tile.iconKind) {
+                        "heart" -> "ic_heart_fill.svg"
+                        "clock" -> "symbol_clock.svg"
+                        else -> "ic_music.svg"
+                    },
+                    size = 24.dp,
+                    tint = if (tile.iconKind == "heart") null else Color.White,
+                    systemSymbol = false,
+                )
+            }
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(tile.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TEXT, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${tile.count} · ${tile.detail}", fontSize = 12.sp, color = MUTED, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Text("›", fontSize = 18.sp, color = MUTED)
+    }
+}
+
+@Composable
+private fun LibraryTileView(
+    slot: MosaicSlot,
+    onOpen: () -> Unit,
+    onPinTop: () -> Unit,
+    onEnlarge: () -> Unit,
+    onShrink: () -> Unit,
+    onMorph: () -> Unit,
+    onOpenDiy: () -> Unit,
+    onSwitchMode: () -> Unit,
+) {
     val tileShape = RoundedCornerShape(18.dp)
     val borderBrush = if (AppAppearance.light) {
         Brush.verticalGradient(listOf(Color(0x22000000), Color(0x08000000)))
     } else {
         Brush.verticalGradient(listOf(Color(0x2EFFFFFF), Color(0x0AFFFFFF)))
     }
+    val tileMenu = rememberGlassMenuTrigger(widthDp = 196f) {
+        listOf(
+            GlassMenuItem("置顶到首位") { onPinTop() },
+            GlassMenuItem("增大卡片") { onEnlarge() },
+            GlassMenuItem("缩小卡片") { onShrink() },
+            GlassMenuItem("切换形态（变形）") { onMorph() },
+            GlassMenuItem("DIY 排序与变形…") { onOpenDiy() },
+            GlassMenuItem("切换为常规列表模式") { onSwitchMode() },
+        )
+    }
     Box(
         modifier = Modifier
             .offset(x = slot.x.dp, y = slot.y.dp)
             .width(slot.w.dp)
             .height(slot.h.dp)
+            .then(tileMenu.modifier)
             .clip(tileShape)
             .border(0.75.dp, borderBrush, tileShape)
-            .tapNoRipple(onOpen),
+            .combinedClickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onOpen,
+                onLongClick = { tileMenu.show() },
+            ),
     ) {
         if (slot.tile.cover.isNotEmpty()) {
             RemoteImage(slot.tile.cover, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -443,6 +645,221 @@ private fun openLibraryTile(vm: AppViewModel, tile: LibraryTile) {
             "",
         )
         else -> vm.playlists.firstOrNull { it.id == tile.id }?.let { vm.openPlaylist(it) }
+    }
+}
+
+/** 曲库布局 DIY 固定独立页：原生拖拽自动滚动排序 + 增大/缩小/变形 + 列表/拼贴模式切换。 */
+@Composable
+fun LibraryDiyDialog(
+    vm: AppViewModel,
+    wide: Boolean,
+    statusInset: Float,
+    bottomInset: Float,
+    onDismiss: () -> Unit,
+) {
+    val contentWidth = maxOf(240f, vm.viewportWidth.toFloat() - if (wide) 64f else 40f)
+    val columns = if (contentWidth >= 620f) 4 else 2
+    val initialTiles = remember(vm.playlists, vm.recentSongs, vm.localTracks, vm.libraryMosaicSeed, vm.libraryOrder) {
+        orderedLibraryTiles(libraryTiles(vm), vm.libraryOrder, vm.libraryMosaicSeed)
+    }
+    var list by remember(initialTiles) { mutableStateOf(initialTiles) }
+    val lazyState = rememberLazyListState()
+    val density = LocalDensity.current
+    val topPadPx = with(density) { 114.dp.toPx() }
+    val reorderState = rememberReorderableLazyListState(
+        listState = lazyState,
+        itemCount = list.size,
+        topBlurPadding = 114.dp,
+        onMove = { from, to ->
+            val mutable = list.toMutableList()
+            val moved = mutable.removeAt(from)
+            mutable.add(to, moved)
+            list = mutable
+            vm.updateLibraryOrder(mutable.map { it.tileKey })
+        },
+    )
+
+    GlassSheet(
+        onDismiss = onDismiss,
+        wide = wide,
+        large = true,
+    ) {
+        Box(Modifier.fillMaxSize()) {
+            LazyColumn(
+                state = lazyState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .reorderableLazyList(reorderState, topPadPx)
+                    .topProgressiveFade(112f),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 114.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                itemsIndexed(list, key = { _, item -> item.tileKey }) { idx, tile ->
+                    val span = effectiveTileSpan(tile.tileKey, idx, columns, list.size, vm.libraryMosaicSeed, vm.libraryShapes)
+                    val code = "${span[0]}x${span[1]}"
+                    val isDragging = reorderState.draggingKey == tile.tileKey
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .zIndex(if (isDragging) 10f else 0f)
+                            .graphicsLayer {
+                                if (isDragging) {
+                                    translationY = reorderState.dragDeltaY
+                                    scaleX = 1.02f
+                                    scaleY = 1.02f
+                                    alpha = 0.94f
+                                }
+                            }
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (isDragging) ACCENT.copy(alpha = 0.16f) else CARD_SURFACE)
+                            .border(0.75.dp, if (isDragging) ACCENT.copy(alpha = 0.5f) else BORDER_SUBTLE, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier.size(30.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("≡", fontSize = 18.sp, color = if (isDragging) ACCENT else MUTED)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(
+                                    Brush.linearGradient(
+                                        if (tile.iconKind == "heart") listOf(Color(0xFF5E1D28), Color(0xFFB8334A))
+                                        else gradFor(tile.name),
+                                    ),
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (tile.cover.isNotEmpty()) {
+                                RemoteImage(tile.cover, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            } else {
+                                AssetIcon(
+                                    when (tile.iconKind) {
+                                        "heart" -> "ic_heart_fill.svg"
+                                        "clock" -> "symbol_clock.svg"
+                                        else -> "ic_music.svg"
+                                    },
+                                    size = 18.dp,
+                                    tint = if (tile.iconKind == "heart") null else Color.White,
+                                    systemSymbol = false,
+                                )
+                            }
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(tile.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TEXT, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                if (vm.libraryViewMode == "mosaic") "${tile.count} · ${libraryShapeLabelOf(code)}" else tile.count,
+                                fontSize = 11.sp,
+                                color = MUTED,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (idx > 0) {
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(CHIP_BG)
+                                    .clickable {
+                                        val next = list.toMutableList()
+                                        val moved = next.removeAt(idx)
+                                        next.add(0, moved)
+                                        list = next
+                                        vm.updateLibraryOrder(next.map { it.tileKey })
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                            ) {
+                                Text("置顶", fontSize = 11.sp, color = TEXT)
+                            }
+                        }
+                        if (vm.libraryViewMode == "mosaic") {
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(CHIP_BG)
+                                    .clickable { vm.adjustLibraryTileShape(tile.tileKey, "shrink", code, columns) }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                            ) {
+                                Text("缩", fontSize = 11.sp, color = TEXT)
+                            }
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(CHIP_BG)
+                                    .clickable { vm.adjustLibraryTileShape(tile.tileKey, "enlarge", code, columns) }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                            ) {
+                                Text("大", fontSize = 11.sp, color = TEXT)
+                            }
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(ACCENT.copy(alpha = 0.16f))
+                                    .clickable { vm.adjustLibraryTileShape(tile.tileKey, "morph", code, columns) }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                            ) {
+                                Text("变形", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = ACCENT)
+                            }
+                        }
+                    }
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 16.dp, top = 16.dp, bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("曲库布局 DIY", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TEXT)
+                        Text("按住左侧 ≡ 拖动排序，可自由增大、缩小或切换形态", fontSize = 11.sp, color = MUTED)
+                    }
+                    SheetHeaderTextAction("完成", color = ACCENT, onClick = onDismiss)
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(15.dp))
+                            .background(ACCENT.copy(alpha = 0.16f))
+                            .clickable {
+                                vm.setLibraryViewMode(if (vm.libraryViewMode == "list") "mosaic" else "list")
+                            }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            if (vm.libraryViewMode == "list") "列表模式 · 点此切拼贴" else "拼贴模式 · 点此切列表",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = ACCENT,
+                        )
+                    }
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(15.dp))
+                            .background(CHIP_BG)
+                            .clickable { vm.refreshLibraryMosaic() }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text("随机洗牌", fontSize = 12.sp, color = TEXT)
+                    }
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(15.dp))
+                            .background(CHIP_BG)
+                            .clickable { vm.resetLibraryLayout() }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text("恢复默认", fontSize = 12.sp, color = MUTED)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -678,11 +1095,20 @@ private fun LocalMusicPage(vm: AppViewModel) {
 @Composable
 private fun DownloadsPage(vm: AppViewModel) {
     val listState = rememberLazyListState()
+    var filterTab by remember { mutableStateOf("all") } // all | active | complete
     var batchMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf(setOf<String>()) }
     var pendingDeleteIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var pendingDeleteTitle by remember { mutableStateOf("") }
     var deleteSourceFile by remember { mutableStateOf(false) }
+
+    fun formatSpeed(bps: Long): String = when {
+        bps >= 1048576L -> "${"%.1f".format(bps / 1048576.0)} MB/s"
+        bps > 0L -> "${maxOf(1L, bps / 1024L)} KB/s"
+        else -> ""
+    }
+
+    fun formatSize(bytes: Long): String = "${"%.1f".format(bytes.coerceAtLeast(0L) / 1048576.0)} MB"
 
     LaunchedEffect(vm.downloadItems) {
         if (vm.downloadItems.isEmpty()) {
@@ -704,6 +1130,21 @@ private fun DownloadsPage(vm: AppViewModel) {
         }
     }
 
+    val downloadingCount = remember(vm.downloadItems) { vm.downloadItems.count { it.state == "downloading" } }
+    val queuedCount = remember(vm.downloadItems) { vm.downloadItems.count { it.state == "queued" } }
+    val pausedCount = remember(vm.downloadItems) { vm.downloadItems.count { it.state == "paused" || it.state == "interrupted" } }
+    val failedCount = remember(vm.downloadItems) { vm.downloadItems.count { it.state == "failed" || it.state == "cancelled" } }
+    val completedCount = remember(vm.downloadItems) { vm.downloadItems.count { it.state == "complete" } }
+    val totalSpeed = remember(vm.downloadItems) {
+        vm.downloadItems.filter { it.state == "downloading" }.sumOf { it.speedBytesPerSec }
+    }
+    val visibleItems = remember(vm.downloadItems, filterTab) {
+        when (filterTab) {
+            "active" -> vm.downloadItems.filter { it.state != "complete" }
+            "complete" -> vm.downloadItems.filter { it.state == "complete" }
+            else -> vm.downloadItems
+        }
+    }
     val selectedCompletedIds = remember(vm.downloadItems, selectedIds) {
         vm.downloadItems.filter { it.id in selectedIds && it.state == "complete" }.map { it.id }
     }
@@ -721,6 +1162,75 @@ private fun DownloadsPage(vm: AppViewModel) {
                     Text("下载的音乐会保存在这里", fontSize = 17.sp, color = MUTED, modifier = Modifier.padding(24.dp))
                 }
             } else {
+                if (downloadingCount > 0 || queuedCount > 0 || pausedCount > 0 || failedCount > 0) {
+                    item(key = "dl-summary") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(if (AppAppearance.light) Color(0x0A000000) else Color(0x0DFFFFFF))
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(
+                                    when {
+                                        downloadingCount > 0 -> "正在下载 $downloadingCount 首${if (queuedCount > 0) " · 排队 $queuedCount 首" else ""}"
+                                        queuedCount > 0 -> "排队等待 $queuedCount 首"
+                                        pausedCount > 0 -> "已暂停 $pausedCount 首"
+                                        else -> "有 $failedCount 首下载未完成"
+                                    },
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TEXT,
+                                    maxLines = 1,
+                                )
+                                Text(
+                                    if (totalSpeed > 0L) "实时总速度 ${formatSpeed(totalSpeed)} · 智能限流 2 线程防卡顿"
+                                    else "应用内支持单曲暂停、断点续传、插队优先与失败重试",
+                                    fontSize = 12.sp,
+                                    color = MUTED,
+                                    maxLines = 1,
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (downloadingCount > 0 || queuedCount > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(15.dp))
+                                            .background(pillBg)
+                                            .clickable { vm.pauseAllDownloads() }
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    ) {
+                                        Text("全部暂停", fontSize = 12.sp, color = TEXT, maxLines = 1, softWrap = false)
+                                    }
+                                }
+                                if (pausedCount > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(15.dp))
+                                            .background(ACCENT.copy(alpha = 0.18f))
+                                            .clickable { vm.resumeAllDownloads() }
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    ) {
+                                        Text("全部继续", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = ACCENT, maxLines = 1, softWrap = false)
+                                    }
+                                }
+                                if (failedCount > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(15.dp))
+                                            .background(ACCENT.copy(alpha = 0.18f))
+                                            .clickable { vm.retryFailedDownloads() }
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    ) {
+                                        Text("重试失败", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = ACCENT, maxLines = 1, softWrap = false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 item(key = "batch-toolbar") {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -728,13 +1238,13 @@ private fun DownloadsPage(vm: AppViewModel) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (batchMode) {
-                            val allSelected = selectedIds.size == vm.downloadItems.size
+                            val allSelected = visibleItems.isNotEmpty() && selectedIds.size == visibleItems.size
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(16.dp))
                                     .background(pillBg)
                                     .clickable {
-                                        selectedIds = if (allSelected) emptySet() else vm.downloadItems.map { it.id }.toSet()
+                                        selectedIds = if (allSelected) emptySet() else visibleItems.map { it.id }.toSet()
                                     }
                                     .padding(horizontal = 12.dp, vertical = 7.dp),
                             ) {
@@ -793,24 +1303,57 @@ private fun DownloadsPage(vm: AppViewModel) {
                                 Text("完成", fontSize = 13.sp, color = TEXT, maxLines = 1, softWrap = false)
                             }
                         } else {
+                            listOf(
+                                "all" to "全部 ${vm.downloadItems.size}",
+                                "active" to "进行中 ${vm.downloadItems.size - completedCount}",
+                                "complete" to "已完成 $completedCount",
+                            ).forEach { (tabId, tabLabel) ->
+                                val activeTab = filterTab == tabId
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(15.dp))
+                                        .background(if (activeTab) ACCENT.copy(alpha = 0.2f) else pillBg)
+                                        .clickable { filterTab = tabId }
+                                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        tabLabel,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (activeTab) FontWeight.Medium else FontWeight.Normal,
+                                        color = if (activeTab) ACCENT else MUTED,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
                             Spacer(Modifier.weight(1f))
                             Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(16.dp))
+                                    .clip(RoundedCornerShape(15.dp))
                                     .background(pillBg)
                                     .clickable {
                                         batchMode = true
                                         selectedIds = emptySet()
                                     }
-                                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
                             ) {
-                                Text("批量管理", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ACCENT, maxLines = 1, softWrap = false)
+                                Text("批量管理", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = ACCENT, maxLines = 1, softWrap = false)
                             }
                         }
                     }
                 }
             }
-            items(vm.downloadItems, key = { it.id }) { item ->
+            if (vm.downloadItems.isNotEmpty() && visibleItems.isEmpty()) {
+                item(key = "filter-empty") {
+                    Text(
+                        if (filterTab == "active") "当前没有进行中的下载任务" else "还没有已完成的下载歌曲",
+                        fontSize = 14.sp,
+                        color = MUTED,
+                        modifier = Modifier.padding(20.dp),
+                    )
+                }
+            }
+            itemsIndexed(visibleItems, key = { idx, item -> "dl:${item.id}:$idx" }) { _, item ->
                 val isSelected = item.id in selectedIds
                 Column(
                     modifier = Modifier
@@ -828,7 +1371,7 @@ private fun DownloadsPage(vm: AppViewModel) {
                                 vm.playSong(item.song, vm.downloadItems.filter { it.state == "complete" }.map { it.song })
                             }
                         }
-                        .padding(16.dp),
+                        .padding(15.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -854,12 +1397,25 @@ private fun DownloadsPage(vm: AppViewModel) {
                                     "complete" -> if (item.exportError.isNotEmpty()) "已下载 · ${item.exportError}"
                                         else if (item.publicUri.isNotEmpty()) "已保存到系统 · ${item.publicLocation} · ${item.quality}"
                                         else "已下载 · ${item.quality} · 可另存到系统"
-                                    "downloading" -> "${"%.1f".format(item.received / 1048576.0)} MB" +
-                                        if (item.total > 0) " / ${"%.1f".format(item.total / 1048576.0)} MB" else ""
-                                    else -> item.error
+                                    "downloading" -> {
+                                        val pct = if (item.total > 0L) ((item.received * 100L) / item.total).coerceIn(0L, 100L) else 0L
+                                        val spd = formatSpeed(item.speedBytesPerSec)
+                                        val sizePart = if (item.total > 0L) "${formatSize(item.received)} / ${formatSize(item.total)} ($pct%)" else formatSize(item.received)
+                                        if (spd.isNotEmpty()) "下载中 · $sizePart · $spd" else "下载中 · $sizePart"
+                                    }
+                                    "queued" -> "排队等待中 · ${item.quality}"
+                                    "paused", "interrupted" -> {
+                                        if (item.received > 0L) {
+                                            val pct = if (item.total > 0L) " (${((item.received * 100L) / item.total).coerceIn(0L, 100L)}%)" else ""
+                                            "已暂停 · ${formatSize(item.received)}${if (item.total > 0L) " / ${formatSize(item.total)}" else ""}$pct"
+                                        } else {
+                                            item.error.ifEmpty { "已暂停 · 点击继续" }
+                                        }
+                                    }
+                                    else -> item.error.ifEmpty { if (item.state == "cancelled") "已取消" else "下载失败" }
                                 },
                                 fontSize = 12.sp,
-                                color = MUTED,
+                                color = if (item.state == "failed") Color(0xFFFF7A85) else MUTED,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -869,27 +1425,48 @@ private fun DownloadsPage(vm: AppViewModel) {
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                if (item.state == "downloading") {
-                                    TextAction("取消", color = MUTED) { vm.cancelDownload(item.id) }
-                                }
-                                if (item.state == "complete") {
-                                    TextAction("另存为", color = ACCENT) { vm.requestDownloadExport(item.id) }
-                                }
-                                if (item.state != "downloading") {
-                                    TextAction("删除", color = Color(0xFFFF6B76)) {
-                                        pendingDeleteIds = listOf(item.id)
-                                        pendingDeleteTitle = "确认删除「${item.song.name}」吗？"
-                                        deleteSourceFile = false
+                                when (item.state) {
+                                    "downloading" -> {
+                                        TextAction("暂停", color = ACCENT) { vm.pauseDownload(item.id) }
+                                        TextAction("取消", color = MUTED) { vm.cancelDownload(item.id) }
+                                    }
+                                    "queued" -> {
+                                        TextAction("优先", color = ACCENT) { vm.prioritizeDownload(item.id) }
+                                        TextAction("暂停", color = MUTED) { vm.pauseDownload(item.id) }
+                                    }
+                                    "paused", "interrupted" -> {
+                                        TextAction("继续", color = ACCENT) { vm.resumeDownload(item.id) }
+                                        TextAction("删除", color = Color(0xFFFF6B76)) {
+                                            pendingDeleteIds = listOf(item.id)
+                                            pendingDeleteTitle = "确认删除「${item.song.name}」吗？"
+                                            deleteSourceFile = false
+                                        }
+                                    }
+                                    "failed", "cancelled" -> {
+                                        TextAction("重试", color = ACCENT) { vm.resumeDownload(item.id) }
+                                        TextAction("删除", color = Color(0xFFFF6B76)) {
+                                            pendingDeleteIds = listOf(item.id)
+                                            pendingDeleteTitle = "确认删除「${item.song.name}」吗？"
+                                            deleteSourceFile = false
+                                        }
+                                    }
+                                    "complete" -> {
+                                        TextAction("另存为", color = ACCENT) { vm.requestDownloadExport(item.id) }
+                                        TextAction("删除", color = Color(0xFFFF6B76)) {
+                                            pendingDeleteIds = listOf(item.id)
+                                            pendingDeleteTitle = "确认删除「${item.song.name}」吗？"
+                                            deleteSourceFile = false
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    if (item.state == "downloading") {
+                    if (item.state == "downloading" || ((item.state == "paused" || item.state == "interrupted") && item.total > 0L && item.received > 0L)) {
                         LinearProgressIndicator(
-                            progress = { if (item.total > 0) (item.received.toFloat() / item.total).coerceIn(0f, 1f) else 0f },
+                            progress = { if (item.total > 0L) (item.received.toFloat() / item.total).coerceIn(0f, 1f) else 0f },
                             modifier = Modifier.fillMaxWidth().height(3.dp),
-                            color = ACCENT,
+                            color = if (item.state == "downloading") ACCENT else MUTED,
                             trackColor = TRACK_BG,
                         )
                     }
@@ -989,7 +1566,7 @@ fun FeedOverlay(vm: AppViewModel) {
     LaunchedEffect(vm.feedClosing) {
         appear.animateTo(
             if (vm.feedClosing) 0f else 1f,
-            spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
+            spring(dampingRatio = 0.92f, stiffness = 480f),
         )
     }
     val feedBackdrop = rememberLayerBackdrop {
@@ -1006,7 +1583,7 @@ fun FeedOverlay(vm: AppViewModel) {
             .fillMaxSize()
             .graphicsLayer {
                 alpha = appear.value
-                translationY = (1f - appear.value) * 18.dp.toPx()
+                translationX = (1f - appear.value) * 36.dp.toPx()
             }
     ) {
         Box(
@@ -1291,7 +1868,7 @@ fun CatalogueResults(vm: AppViewModel) {
         verticalArrangement = Arrangement.spacedBy(8.dp),
         contentPadding = PaddingValues(top = (vm.headerHeight() + 8).dp, bottom = 180.dp),
     ) {
-        items(vm.entities, key = { "${it.source}:${it.kind}:${it.id}" }) { item ->
+        itemsIndexed(vm.entities, key = { idx, item -> "ent:${item.source}:${item.kind}:${item.id}:$idx" }) { _, item ->
             CatalogueRow(vm, item)
         }
         if (vm.hasMore) {
@@ -1358,4 +1935,262 @@ private fun CatalogueRow(vm: AppViewModel, item: CatalogueEntity) {
             color = MUTED,
         )
     }
+}
+
+@Composable
+fun RoamTab(vm: AppViewModel) {
+    val song = if (vm.roamMode) vm.selected else null
+    val reasonText = song?.let { vm.roamReasons[it.key] ?: "随心听模式 · 无限推荐" }
+        ?: if (vm.roamLoading) "正在计算推荐口味…" else "点击立即开启随心听"
+    val scroll = rememberScrollState()
+    val vw = vm.viewportWidth.coerceAtLeast(320)
+    val vh = vm.viewportHeight.coerceAtLeast(480)
+    val split = vw >= 720 && vh >= 460
+    val availH = (vh - vm.headerHeight() - vm.bottomInset - 190f).coerceAtLeast(300f)
+    val artSizeDp = if (split) {
+        minOf(400f, vw * 0.30f, availH * 0.66f).coerceAtLeast(220f).dp
+    } else {
+        minOf(310f, vw * 0.56f, availH * 0.44f).coerceAtLeast(200f).dp
+    }
+    val cardMaxWidthDp = if (split) {
+        minOf(1120f, (vw * 0.84f).coerceAtLeast(660f)).dp
+    } else {
+        minOf(580f, (vw * 0.92f).coerceAtLeast(320f)).dp
+    }
+    val titleSp = if (split) (vw * 0.026f).coerceIn(26f, 42f).sp else (vw * 0.055f).coerceIn(21f, 28f).sp
+    val singerSp = if (split) (vw * 0.013f).coerceIn(15f, 21f).sp else 14.sp
+
+    val artwork: @Composable () -> Unit = {
+        Box(
+            modifier = Modifier
+                .size(artSizeDp)
+                .clip(RoundedCornerShape((artSizeDp.value * 0.115f).dp))
+                .background(Brush.linearGradient(gradFor(song?.name ?: "随心听")))
+                .border(0.8.dp, Color(0x28FFFFFF), RoundedCornerShape((artSizeDp.value * 0.115f).dp))
+                .tapNoRipple {
+                    if (song != null) vm.showPlayer = true else vm.startRoamMode(false)
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            AssetIcon("ic_roam.svg", size = (artSizeDp.value * 0.28f).dp, tint = Color(0xE0FFFFFF))
+            if (song != null && song.coverUrl.isNotEmpty()) {
+                RemoteImage(song.coverUrl, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            }
+        }
+    }
+
+    val meta: @Composable (Modifier) -> Unit = { mod ->
+        Column(
+            modifier = mod,
+            horizontalAlignment = if (split) Alignment.Start else Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(if (split) 20.dp else 16.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(ACCENT.copy(alpha = 0.14f))
+                    .border(0.6.dp, ACCENT.copy(alpha = 0.34f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = if (split) 15.dp else 12.dp, vertical = if (split) 6.dp else 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Box(Modifier.size(if (split) 8.dp else 7.dp).clip(CircleShape).background(ACCENT))
+                Text(
+                    reasonText,
+                    fontSize = if (split) 13.5.sp else 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ACCENT,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = if (split) Alignment.Start else Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(if (split) 8.dp else 5.dp),
+            ) {
+                Text(
+                    song?.name ?: "随心听无线电台",
+                    fontSize = titleSp,
+                    fontWeight = FontWeight.Bold,
+                    color = TEXT,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    song?.singer?.ifEmpty { "未知歌手" } ?: "根据收藏、常听与相似歌单持续发现合拍好歌",
+                    fontSize = singerSp,
+                    color = MUTED,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            val btnSizeDp = if (split) (vh * 0.058f).coerceIn(48f, 56f).dp else 46.dp
+            val iconSizeDp = if (split) 22.dp else 20.dp
+            val primaryLabel = if (song != null) "打开播放页" else "立即开始播放"
+            val primaryInteraction = remember { MutableInteractionSource() }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(
+                    if (split) 16.dp else 14.dp,
+                    if (split) Alignment.Start else Alignment.CenterHorizontally,
+                ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                GlassSurface(
+                    modifier = Modifier.size(btnSizeDp),
+                    shape = CircleShape,
+                    tone = GlassTone.UltraThin,
+                    tintOverride = ACCENT,
+                    interactive = true,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clickable(
+                                interactionSource = primaryInteraction,
+                                indication = null,
+                                onClickLabel = primaryLabel,
+                                onClick = { if (song != null) vm.showPlayer = true else vm.startRoamMode(false) },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        AssetIcon(
+                            if (song != null) "fullscreen.svg" else "ic_play.svg",
+                            size = iconSizeDp,
+                            tint = ON_ACCENT,
+                            systemSymbol = false,
+                        )
+                    }
+                }
+                MaterialIconButton(
+                    icon = "ic_next.svg",
+                    label = "下一首",
+                    diameter = btnSizeDp,
+                    systemSymbol = false,
+                ) {
+                    vm.startRoamMode(true)
+                }
+                if (song != null) {
+                    MaterialIconButton(
+                        icon = "ic_dislike.svg",
+                        label = "不感兴趣",
+                        diameter = btnSizeDp,
+                        systemSymbol = false,
+                    ) {
+                        vm.dislikeSong(song)
+                    }
+                    MaterialIconButton(
+                        icon = "ic_block_artist.svg",
+                        label = "屏蔽歌手",
+                        diameter = btnSizeDp,
+                        systemSymbol = false,
+                    ) {
+                        vm.requestBlockArtistForSong(song)
+                    }
+                }
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .freeVerticalRubberBand(scroll)
+            .verticalScroll(scroll)
+            .padding(
+                top = (vm.headerHeight() + 18).dp,
+                bottom = (vm.bottomInset + 148).dp,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        val rubberMod = Modifier
+        if (split) {
+            val hPad = (vw * 0.038f).coerceIn(32f, 56f).dp
+            val vPad = (vh * 0.048f).coerceIn(30f, 52f).dp
+            val gap = (vw * 0.04f).coerceIn(32f, 60f).dp
+            Row(
+                modifier = rubberMod
+                    .widthIn(max = cardMaxWidthDp)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(34.dp))
+                    .background(CARD_SURFACE)
+                    .border(0.6.dp, BORDER_SUBTLE, RoundedCornerShape(34.dp))
+                    .padding(horizontal = hPad, vertical = vPad),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                artwork()
+                meta(Modifier.weight(1f))
+            }
+        } else {
+            Column(
+                modifier = rubberMod
+                    .widthIn(max = cardMaxWidthDp)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(30.dp))
+                    .background(CARD_SURFACE)
+                    .border(0.6.dp, BORDER_SUBTLE, RoundedCornerShape(30.dp))
+                    .padding(horizontal = 24.dp, vertical = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                artwork()
+                meta(Modifier.fillMaxWidth())
+            }
+        }
+    }
+}
+
+/**
+ * 与随心听对齐的自由上下拉回弹修饰器：
+ * 即使页面内容未超过一屏（如曲库只有几个歌单、设置页在平板上），仍可自由上下拖动并弹簧回弹，
+ * 且配合主容器手指方向手势稳定切换底栏一栏/两栏，松手回弹绝不反向翻回两栏。
+ */
+fun Modifier.freeVerticalRubberBand(
+    scroll: ScrollState,
+    externalTarget: androidx.compose.runtime.MutableFloatState? = null,
+    externalOffset: androidx.compose.runtime.State<Float>? = null,
+): Modifier = composed {
+    val densityVal = LocalDensity.current.density.coerceAtLeast(1f)
+    val internalTarget = remember { mutableFloatStateOf(0f) }
+    val targetState = externalTarget ?: internalTarget
+    val rubberOffsetDpState = externalOffset ?: animateFloatAsState(
+        targetValue = targetState.floatValue,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f),
+        label = "page-rubber-band",
+    )
+    this
+        .pointerInput(scroll, densityVal, targetState) {
+            var dragYDp = 0f
+            awaitEachGesture {
+                try {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    dragYDp = 0f
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull() ?: break
+                        if (!change.pressed) break
+                        val dyPx = change.position.y - change.previousPosition.y
+                        val dxPx = change.position.x - change.previousPosition.x
+                        val dyDp = dyPx / densityVal
+                        if (kotlin.math.abs(dyPx) > kotlin.math.abs(dxPx) && kotlin.math.abs(dyDp) >= 0.4f) {
+                            val canRubber = scroll.maxValue <= 0 ||
+                                (scroll.value <= 0 && dyDp > 0f) ||
+                                (scroll.value >= scroll.maxValue && dyDp < 0f)
+                            if (canRubber) {
+                                dragYDp = (dragYDp + dyDp).coerceIn(-130f, 130f)
+                                targetState.floatValue = (kotlin.math.tanh((dragYDp / 88f).toDouble()) * 24.0).toFloat()
+                            } else if (targetState.floatValue != 0f) {
+                                dragYDp = 0f
+                                targetState.floatValue = 0f
+                            }
+                        }
+                    }
+                } finally {
+                    targetState.floatValue = 0f
+                }
+            }
+        }
+        .graphicsLayer { translationY = rubberOffsetDpState.value * densityVal }
 }

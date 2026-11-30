@@ -140,30 +140,47 @@ fun AppViewModel.openEntity(entity: CatalogueEntity) {
 // ---- 首页融合数据 ----
 
 private fun AppViewModel.collectTasteSeed(seedOffset: Int = algoRefreshSeed): Triple<List<String>, Set<String>, List<Song>> {
+    val dislikedSet = dislikedKeys.toSet()
+    val blockedList = blockedArtists
+    val blockedNorms = blockedList.map { HomeFeedApi.normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
+    val habitMap = currentArtistHabitScores()
     val artists = HomeFeedApi.extractTopTasteArtists(
         playlists = playlists,
         recentSongs = recentSongs,
         currentSong = selected,
         maxArtists = 4,
         seedOffset = seedOffset,
+        dislikedKeys = dislikedSet,
+        blockedArtists = blockedList,
+        artistHabitScores = habitMap,
     )
     val favoriteSongs = playlists.firstOrNull { it.isFavorite }?.songs.orEmpty()
+    val liveKnown = loadLiveRecExclusions(includeHomeShown = true)
     val known = buildSet {
-        recentSongs.take(15).forEach { add(it.key) }
-        favoriteSongs.take(20).forEach { add(it.key) }
+        addAll(liveKnown)
+        recentSongs.take(15).forEach {
+            add(it.key)
+            add(HomeFeedApi.canonicalSongKey(it))
+        }
+        favoriteSongs.take(20).forEach {
+            add(it.key)
+            add(HomeFeedApi.canonicalSongKey(it))
+        }
     }
-    // 协同过滤种子曲目：融合当前曲目、红心喜欢与最近播放（按种子偏移轮换，避免首页推荐反复雷同，#13）
-    val pool = buildList {
-        selected?.let { if (it.source != "local") add(it) }
-        addAll(favoriteSongs.filter { it.source != "local" }.take(24))
-        addAll(recentSongs.filter { it.source != "local" }.take(18))
-    }.distinctBy { it.key }
-    val seedSongs = if (pool.size <= 10 || seedOffset <= 0) {
-        pool.take(10)
-    } else {
-        val shift = ((seedOffset * 3) % pool.size + pool.size) % pool.size
-        (0 until minOf(10, pool.size)).map { idx -> pool[(shift + idx) % pool.size] }
-    }
+    // 协同过滤种子曲目：优先当前曲目 + 最近实时播放 + 按时段轮换收藏曲目，避免每天固定前几首老收藏
+    val cleanRecent = recentSongs.filter { it.source != "local" && !HomeFeedApi.isSongHidden(it, dislikedSet, blockedNorms) }
+    val cleanFavs = favoriteSongs.filter { it.source != "local" && !HomeFeedApi.isSongHidden(it, dislikedSet, blockedNorms) }
+    val timeSlot = (System.currentTimeMillis() / 7_200_000L).toInt() + seedOffset * 3
+    val rotatedFavs = if (cleanFavs.size > 6) {
+        val sh = Math.floorMod(timeSlot, cleanFavs.size)
+        (0 until minOf(12, cleanFavs.size)).map { idx -> cleanFavs[(sh + idx) % cleanFavs.size] }
+    } else cleanFavs
+    val seedSongs = buildList {
+        selected?.let { if (it.source != "local" && !HomeFeedApi.isSongHidden(it, dislikedSet, blockedNorms)) add(it) }
+        addAll(cleanRecent.take(4))
+        addAll(rotatedFavs.take(6))
+        addAll(cleanRecent.drop(4).take(4))
+    }.distinctBy { HomeFeedApi.canonicalSongKey(it).ifEmpty { it.key } }.take(12)
     return Triple(artists, known, seedSongs)
 }
 
@@ -193,6 +210,8 @@ fun AppViewModel.refreshHomeFeed(
     val seed = algoRefreshSeed
     val (tasteArtists, knownKeys, seedSongs) = if (recalculateAlgo) collectTasteSeed(seed) else Triple(emptyList(), emptySet(), emptyList())
     val disliked = dislikedKeys.toSet()
+    val blocked = blockedArtists.toList()
+    val habitMap = currentArtistHabitScores()
     val previousFeed = homeFeed
     viewModelScope.launch {
         try {
@@ -204,18 +223,21 @@ fun AppViewModel.refreshHomeFeed(
                     algoSeed = if (recalculateAlgo) seed else 0,
                     dislikedKeys = disliked,
                     seedSongs = seedSongs,
+                    blockedArtists = blocked,
+                    artistHabitScores = habitMap,
                 )
             }
             if (!recalculateAlgo && previousFeed != null &&
                 (previousFeed.forYou.isNotEmpty() || previousFeed.similar.isNotEmpty() || previousFeed.dailySongs.isNotEmpty())
             ) {
+                val filteredPrev = HomeFeedApi.filterFeed(previousFeed, dislikedKeys.toSet(), blockedArtists)
                 feed = feed.copy(
-                    forYou = previousFeed.forYou.ifEmpty { previousFeed.similar },
-                    similar = previousFeed.similar,
-                    personalized = previousFeed.personalized,
-                    topArtists = previousFeed.topArtists,
-                    daily = previousFeed.daily ?: feed.daily,
-                    dailySongs = previousFeed.dailySongs.ifEmpty { feed.dailySongs },
+                    forYou = filteredPrev.forYou.ifEmpty { filteredPrev.similar },
+                    similar = filteredPrev.similar,
+                    personalized = filteredPrev.personalized,
+                    topArtists = filteredPrev.topArtists,
+                    daily = filteredPrev.daily ?: feed.daily,
+                    dailySongs = filteredPrev.dailySongs.ifEmpty { feed.dailySongs },
                 )
             }
             if (token != homeFeedToken) return@launch
@@ -228,19 +250,37 @@ fun AppViewModel.refreshHomeFeed(
     }
 }
 
-fun AppViewModel.refreshPersonalizationIfNeeded() {
+fun AppViewModel.refreshPersonalizationIfNeeded(force: Boolean = false) {
     val current = homeFeed ?: return
-    if ((current.forYou.isNotEmpty() || current.similar.isNotEmpty()) || homeFeedRefreshing || !storeReady) return
-    val (tasteArtists, knownKeys, seedSongs) = collectTasteSeed()
+    if (!force && (current.forYou.isNotEmpty() || current.similar.isNotEmpty())) return
+    if (homeFeedRefreshing || !storeReady) return
+    val now = System.currentTimeMillis()
+    if (force && now - lastLiveHomeReenrichAt < 90_000L) return
+    lastLiveHomeReenrichAt = now
+    habitDirtyEvents = 0
+    val liveSeed = algoRefreshSeed + ((now / 7_200_000L).toInt())
+    val (tasteArtists, knownKeys, seedSongs) = collectTasteSeed(liveSeed)
     if (tasteArtists.isEmpty() && seedSongs.isEmpty()) return
     val disliked = dislikedKeys.toSet()
+    val blocked = blockedArtists.toList()
+    val habitMap = currentArtistHabitScores()
     viewModelScope.launch {
         val personal = runCatching {
-            HomeFeedApi.fetchPersonalizedSongs(tasteArtists, knownKeys, algoRefreshSeed, disliked, host, seedSongs)
+            HomeFeedApi.fetchPersonalizedSongs(
+                artists = tasteArtists,
+                excludeKeys = knownKeys,
+                algoSeed = liveSeed,
+                dislikedKeys = disliked,
+                host = host,
+                seedSongs = seedSongs,
+                blockedArtists = blocked,
+                artistHabitScores = habitMap,
+            )
         }.getOrDefault(emptyList())
         if (personal.isEmpty()) return@launch
         val latest = homeFeed ?: return@launch
-        val dayNumber = (System.currentTimeMillis() / 86400000L) + algoRefreshSeed.toLong() * 1315423911L
+        recordHomeShownSongs(personal)
+        val dayNumber = (System.currentTimeMillis() / 86400000L) + liveSeed.toLong() * 1315423911L
         val blended = HomeFeedApi.blendPersonalizedDaily(latest.newSongs, personal, dayNumber, 30)
         val updatedDaily = FeedPlaylist(
             id = "daily-30",
@@ -262,24 +302,41 @@ fun AppViewModel.refreshPersonalizationIfNeeded() {
     }
 }
 
+fun AppViewModel.maybeRefreshHomeOnResumeOrTab() {
+    if (!hostReady || !storeReady || homeFeedRefreshing) return
+    val now = System.currentTimeMillis()
+    val dayKey = (now / 86_400_000L).toInt()
+    val stale = (homeFeedDayKey != 0 && homeFeedDayKey != dayKey) || (homeFeedFetchedAt > 0L && now - homeFeedFetchedAt >= 30L * 60_000L)
+    if (stale) {
+        algoRefreshSeed++
+        refreshHomeFeed(force = false, recalculateAlgo = true, immediateApply = false)
+    } else if (habitDirtyEvents >= 2) {
+        refreshPersonalizationIfNeeded(force = true)
+    }
+}
+
 fun AppViewModel.queueHomeFeed(feed: HomeFeed, immediate: Boolean = false) {
+    val cleanFeed = HomeFeedApi.filterFeed(feed, dislikedKeys.toSet(), blockedArtists)
+    homeFeedFetchedAt = System.currentTimeMillis()
+    homeFeedDayKey = (homeFeedFetchedAt / 86_400_000L).toInt()
+    if (cleanFeed.forYou.isNotEmpty()) recordHomeShownSongs(cleanFeed.forYou)
     // 没有旧内容（冷启动/双击刷新）时无滚动可保护，直接回填，避免多等一个延迟窗口。
     if (homeFeed == null || immediate) {
         pendingHomeFeed = null
         homeFeedApplyJob?.cancel()
-        homeFeed = feed
-        store.saveHomeCache("all", feed.toJson().toString())
-        hydrateCoversFor(feed.forYou + feed.similar + feed.dailySongs + feed.newSongs.take(30))
+        homeFeed = cleanFeed
+        store.saveHomeCache("all", cleanFeed.toJson().toString())
+        hydrateCoversFor(cleanFeed.forYou + cleanFeed.similar + cleanFeed.dailySongs + cleanFeed.newSongs.take(30))
         return
     }
     // 缓存快照与网络结果通常完全一致；直接跳过整表替换，避免滚动中无意义重建。
-    if (feed.signature() == homeFeed?.signature()) {
+    if (cleanFeed.signature() == homeFeed?.signature()) {
         pendingHomeFeed = null
         homeFeedApplyJob?.cancel()
-        hydrateCoversFor(feed.forYou + feed.similar + feed.dailySongs + feed.newSongs.take(30))
+        hydrateCoversFor(cleanFeed.forYou + cleanFeed.similar + cleanFeed.dailySongs + cleanFeed.newSongs.take(30))
         return
     }
-    pendingHomeFeed = feed
+    pendingHomeFeed = cleanFeed
     schedulePendingHomeFeed()
 }
 
@@ -305,9 +362,53 @@ private fun AppViewModel.schedulePendingHomeFeed() {
 /** 曲库右上角刷新：换一个持久化种子，立即重排，重启后保持新排列。 */
 fun AppViewModel.refreshLibraryMosaic() {
     libraryMosaicSeed = (1..Int.MAX_VALUE - 1).random()
+    libraryOrder = emptyList()
+    libraryShapes = emptyMap()
     settings["lxmine_mosaic_seed"] = libraryMosaicSeed
     save()
     notify("曲库排列已刷新", 1500)
+}
+
+fun AppViewModel.setLibraryViewMode(mode: String) {
+    libraryViewMode = if (mode == "list") "list" else "mosaic"
+    save()
+    notify(if (libraryViewMode == "list") "已切换为常规列表模式" else "已切换为拼贴模式", 1500)
+}
+
+fun AppViewModel.updateLibraryOrder(order: List<String>) {
+    libraryOrder = order.distinct()
+    save()
+}
+
+fun AppViewModel.pinLibraryTileTop(tileKey: String, currentOrder: List<String>) {
+    val base = if (libraryOrder.isNotEmpty()) libraryOrder else currentOrder
+    libraryOrder = listOf(tileKey) + base.filter { it != tileKey }
+    save()
+    notify("已置顶到曲库首位", 1500)
+}
+
+fun AppViewModel.adjustLibraryTileShape(tileKey: String, action: String, fallbackCode: String, maxCols: Int): String {
+    val allowed = libraryShapesForColumns(maxCols)
+    val curCode = libraryShapes[tileKey] ?: fallbackCode
+    val curIdx = allowed.indexOfFirst { it.code == curCode }.coerceAtLeast(0)
+    val cur = allowed[curIdx]
+    val next = when (action) {
+        "enlarge" -> allowed.drop(curIdx + 1).firstOrNull { it.area > cur.area } ?: allowed.getOrElse(curIdx + 1) { cur }
+        "shrink" -> allowed.take(curIdx).lastOrNull { it.area < cur.area } ?: allowed.getOrElse(curIdx - 1) { cur }
+        "morph" -> allowed[(curIdx + 1) % allowed.size]
+        else -> allowed.firstOrNull { it.code == action } ?: cur
+    }
+    libraryShapes = libraryShapes.toMutableMap().apply { put(tileKey, next.code) }
+    save()
+    return next.label
+}
+
+fun AppViewModel.resetLibraryLayout() {
+    libraryViewMode = "mosaic"
+    libraryOrder = emptyList()
+    libraryShapes = emptyMap()
+    save()
+    notify("已恢复默认曲库布局", 1600)
 }
 
 // ---- 板块详情 / 歌单详情 ----
@@ -409,7 +510,11 @@ fun AppViewModel.openFeedSection(section: String) {
                     )
                     if (feedSection != "similar" || token != feedSectionToken) return@launch
                     val feed = homeFeed ?: return@launch
-                    homeFeed = feed.copy(similar = result.items.filter { it.key != seed.key })
+                    val dislikedSet = dislikedKeys.toSet()
+                    val blockedNorms = blockedArtists.map { HomeFeedApi.normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
+                    homeFeed = feed.copy(
+                        similar = result.items.filter { it.key != seed.key && !HomeFeedApi.isSongHidden(it, dislikedSet, blockedNorms) },
+                    )
                     if (!result.warning.isNullOrEmpty()) message = result.warning!!
                     feedSectionLoading = false
                 } catch (exception: Exception) {

@@ -2243,9 +2243,10 @@ if (document.readyState === 'loading') {
 var scene = new THREE.Scene();
 scene.background = null;
 var camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 100);
-var RENDER_DPR_CAP = window.__LXMINE_NATIVE_STAGE ? 2.15 : 1.35;
-var RENDER_PIXEL_BUDGET = window.__LXMINE_NATIVE_STAGE ? 1950000 : 2200000;
-var RENDER_MIN_DPR = window.__LXMINE_NATIVE_STAGE ? 1.15 : 0.80;
+var IS_ANDROID_NATIVE_STAGE = !!(typeof window !== 'undefined' && window.__LXMINE_NATIVE_STAGE && typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '') && !/OpenHarmony/i.test(navigator.userAgent || ''));
+var RENDER_DPR_CAP = IS_ANDROID_NATIVE_STAGE ? 1.35 : (window.__LXMINE_NATIVE_STAGE ? 2.15 : 1.35);
+var RENDER_PIXEL_BUDGET = IS_ANDROID_NATIVE_STAGE ? 820000 : (window.__LXMINE_NATIVE_STAGE ? 1950000 : 2200000);
+var RENDER_MIN_DPR = IS_ANDROID_NATIVE_STAGE ? 0.72 : (window.__LXMINE_NATIVE_STAGE ? 1.15 : 0.80);
 // 0 = display vsync. Foreground visible motion must keep VSync cadence.
 var RENDER_VISIBLE_VSYNC = true;
 var RENDER_IDLE_FPS = 72;
@@ -2335,8 +2336,8 @@ function sampleAdaptiveFrameCost(costMs, targetFps) {
   if (foregroundStage && now > 5000) {
     var scale = adaptiveFrameLoadState.resolutionScale;
     var elapsed = now - adaptiveFrameLoadState.lastResolutionAt;
-    var minResScale = window.__LXMINE_NATIVE_STAGE ? 0.85 : 0.72;
-    if (adaptiveFrameLoadState.level >= 2 && elapsed > 2000) scale = Math.max(minResScale, scale * (window.__LXMINE_NATIVE_STAGE ? 0.92 : 0.88));
+    var minResScale = IS_ANDROID_NATIVE_STAGE ? 0.65 : (window.__LXMINE_NATIVE_STAGE ? 0.85 : 0.72);
+    if (adaptiveFrameLoadState.level >= 2 && elapsed > 2000) scale = Math.max(minResScale, scale * (IS_ANDROID_NATIVE_STAGE ? 0.88 : (window.__LXMINE_NATIVE_STAGE ? 0.92 : 0.88)));
     else if (adaptiveFrameLoadState.level === 0 && adaptiveFrameLoadState.avgMs < budget * 0.45 && elapsed > 10000) scale = Math.min(1, scale * 1.05);
     if (Math.abs(scale - adaptiveFrameLoadState.resolutionScale) > 0.001) {
       adaptiveFrameLoadState.resolutionScale = scale;
@@ -2395,6 +2396,8 @@ function renderQualityProfile() {
   var quality = normalizePerformanceQuality(fx && fx.performanceQuality);
   var profile = (typeof runtimeHardwareProfile !== 'undefined' && runtimeHardwareProfile) ? runtimeHardwareProfile : null;
   var lowSpec = profile && profile.lowSpec;
+  if (IS_ANDROID_NATIVE_STAGE && quality === 'eco') return { cap: 1.10, min: 0.65, budget: 580000 };
+  if (IS_ANDROID_NATIVE_STAGE) return { cap: 1.35, min: 0.72, budget: 820000 };
   if (typeof window !== 'undefined' && window.__LXMINE_NATIVE_STAGE && quality === 'eco') return { cap: 1.40, min: 0.90, budget: 1100000 };
   if (typeof window !== 'undefined' && window.__LXMINE_NATIVE_STAGE && quality === 'balanced') return { cap: 1.65, min: 1.00, budget: 1500000 };
   if (quality === 'eco') return { cap: lowSpec ? 0.95 : 1.05, min: 0.65, budget: lowSpec ? 1500000 : 1850000 };
@@ -12611,14 +12614,14 @@ function finalizeLyricQualitySelectionFrame() {
 
 function resetLyricRenderUploadFrameBudget(deferQualityFinalize) {
   lyricRenderUploadFrameBudget.frame += 1;
-  lyricRenderUploadFrameBudget.remaining = 1;
+  lyricRenderUploadFrameBudget.remaining = 3;
   lyricRenderUploadFrameBudget.consumed = 0;
   beginLyricQualitySelectionFrame(deferQualityFinalize);
   if (typeof window !== 'undefined') {
     window.__mineradioLyricUploadBudgetStats = {
       frame: lyricRenderUploadFrameBudget.frame,
       consumed: 0,
-      remaining: 1,
+      remaining: 3,
       maxConsumed: lyricRenderUploadFrameBudget.maxConsumed
     };
   }
@@ -13597,6 +13600,9 @@ function setLyricTrackTarget(mesh, payload) {
       var previousPending = data.trackPendingPayload;
       if (!previousPending || Number(previousPending.trackIndex) !== targetLineIndex || previousPending.key !== payload.key) {
         data.trackPendingProgress = null;
+        data.trackPendingSince = (typeof stageLyricNowMs === 'function' ? stageLyricNowMs() : Date.now());
+      } else if (!data.trackPendingSince) {
+        data.trackPendingSince = (typeof stageLyricNowMs === 'function' ? stageLyricNowMs() : Date.now());
       }
       data.trackPendingPayload = payload;
       ensureStageLyricPersistentTrackRows(mesh, targetLineIndex, { reason: 'persistent-track-demand', urgent: true });
@@ -13607,6 +13613,7 @@ function setLyricTrackTarget(mesh, payload) {
   var pendingProgress = data.trackPendingProgress;
   data.trackPendingPayload = null;
   data.trackPendingProgress = null;
+  data.trackPendingSince = 0;
   data.trackTargetIndex = targetIndex;
   data.trackTargetLineIndex = targetLineIndex;
   data.trackTargetVirtualIndex = targetIndex;
@@ -13954,12 +13961,15 @@ function invalidateStageLyricPayloadForNewLyrics(reason) {
 
 function stageLyricWarmupPending() {
   if (stageLyricPrewarm.mesh) return false;
+  var now = stageLyricNowMs();
+  var until = Number(stageLyricWarmup.until) || 0;
+  if (until > 0 && now > until + 900) return false;
   if (stageLyricPrewarm.timer || stageLyricPrewarm.workTimer || stageLyricPrewarm.workRaf || stageLyricPrewarm.build) return true;
   if (normalizeLyricDisplayMode(fx && fx.lyricDisplayMode) === 'single') {
     var singleLineIndex = stageLyricSingleLineBootstrapIndex();
     if (singleLineIndex >= 0 && stageLyricSingleLineIndexPrewarmReady(singleLineIndex)) return false;
   }
-  return (Number(stageLyricWarmup.until) || 0) > stageLyricNowMs();
+  return until > now;
 }
 
 function stageLyricPayloadIsSingleLine(payload) {
@@ -14796,7 +14806,7 @@ function stageLyricPersistentTargetRowsReady(mesh, targetIndex, options) {
     var entry = stageLyricTrackBaseEntry(lineIndex);
     if (!entry) continue;
     required[lineIndex + '|primary'] = true;
-    if (normalizeLyricTranslationMode(fx && fx.lyricTranslationMode) !== 'off' && makeStageLyricTranslationEntry(entry, lineIndex === targetIndex)) {
+    if (normalizeLyricTranslationMode(fx && fx.lyricTranslationMode) !== 'off' && makeStageLyricTranslationEntry(entry, false)) {
       required[lineIndex + '|translation'] = true;
     }
   }
@@ -14994,8 +15004,8 @@ function trimStageLyricPersistentTrackRows(mesh, targetIndex, options) {
   var keepEnd = Math.min(lyricsLines.length - 1, targetIndex + maxOffset + (interactive ? 5 : 24));
   if (window.__LXMINE_NATIVE_STAGE) {
     var viewportWindow = lyricMeshTrackWindow(targetIndex, data.displayMode || (fx && fx.lyricDisplayMode));
-    keepStart = viewportWindow.start;
-    keepEnd = viewportWindow.end;
+    keepStart = Math.min(viewportWindow.start, Math.max(0, targetIndex + minOffset));
+    keepEnd = Math.max(viewportWindow.end, Math.min(lyricsLines.length - 1, targetIndex + maxOffset));
   }
   var preserveTargetIndex = Number(options.preserveTargetIndex);
   var preserveStart = Infinity;
@@ -15961,8 +15971,28 @@ function updateStageLyrics3D(dt) {
       }
     }
     var previewMotionBlend = previewMotionLock ? 0 : clampRange(Number(mesh.userData.progressPreviewMotionBlend), 0, 1);
-    if (isCurrent && data.trackPersistent && data.trackPendingPayload && stageLyricPersistentTargetRowsReady(mesh, data.trackPendingPayload.trackIndex)) {
-      commitStageLyricPersistentPendingTarget(mesh);
+    if (isCurrent && data.trackPersistent && data.trackPendingPayload) {
+      var pendingReady = stageLyricPersistentTargetRowsReady(mesh, data.trackPendingPayload.trackIndex);
+      if (!pendingReady && data.trackPendingSince > 0 && (stageLyricNowMs() - data.trackPendingSince) > 450) {
+        var pRows = data.rowLayers || [];
+        for (var pri = 0; pri < pRows.length; pri++) {
+          if (pRows[pri] && pRows[pri].mesh && !pRows[pri].renderLineUploaded) pRows[pri].renderLineUploaded = true;
+        }
+        pendingReady = stageLyricPersistentTargetRowsReady(mesh, data.trackPendingPayload.trackIndex);
+        if (!pendingReady) {
+          var stalledPayload = data.trackPendingPayload;
+          data.trackPendingPayload = null;
+          data.trackPendingSince = 0;
+          var recoverIdx = Number(stalledPayload.trackIndex);
+          if (isFinite(recoverIdx)) {
+            var recoverPayload = buildStageLyricDisplayPayload(recoverIdx, { lightweightTrack: true }) || stalledPayload;
+            if (showStageLine(recoverPayload, true, { noSyncBuild: false })) stageLyrics.currentIdx = recoverIdx;
+          }
+        }
+      }
+      if (pendingReady) {
+        commitStageLyricPersistentPendingTarget(mesh);
+      }
     }
     var lineStepWorld = clampRange(Number(data.lineWorldStep) || lyricMotion.slide, 0.36, 1.85);
     var singleLineSwap = stageLyricUsesSingleLineSwap(mesh);
@@ -16516,7 +16546,7 @@ function lyricMeshTrackWindow(index, mode, options) {
   var hasTranslations = translationMode !== 'off';
   var total = last + 1;
   var lightweightTrack = !!options.lightweightTrack;
-  if (window.__LXMINE_NATIVE_STAGE && mode === 'cinema') {
+  if (window.__LXMINE_NATIVE_STAGE && (mode === 'cinema' || mode === 'custom')) {
     var nativePageSize = Math.min(total, lineCount + 8);
     var nativePageStep = 4;
     var nativeStart = Math.floor((idx - Math.floor(nativePageSize / 2)) / nativePageStep) * nativePageStep;
@@ -16778,7 +16808,7 @@ function tickLyricsParticles() {
   var nativeTrack = typeof window.lxmineNativeTime === 'function';
   var pausedWithTrack = !!(holdLyricsOnPause && !isAnalysisPlaybackActive() && lyricsLines && lyricsLines.length &&
     (nativeTrack || (audio && audio.src && !audio.ended)));
-  if (!audio || !lyricsLines.length || (audio && audio.ended)) {
+  if (!lyricsLines.length || (!nativeTrack && (!audio || audio.ended))) {
     retireCurrentStageLyricForIdle();
     return;
   }
@@ -16840,7 +16870,7 @@ function tickLyricsParticles() {
     displayPayload = buildStageLyricPlaybackPayload(newIdx);
   }
   if (!displayPayload) {
-    clearStageLyrics();
+    // Blank or placeholder interlude line: preserve current 3D lyrics instead of wiping the stage blank!
     return;
   }
   var displayedNewLine = false;
@@ -16849,9 +16879,10 @@ function tickLyricsParticles() {
       ? clampRange(newIdx - stageLyrics.currentIdx, -2, 2)
       : 0;
     var displayed = showStageLine(displayPayload, false, { noSyncBuild: true });
+    var lightweightFallback = null;
     if (!displayed && displayPayload && !displayPayload.trackLightweight && stageLyricMultiLineWarmupLoad()) {
       requestStageLyricDemandPrewarm(displayPayload);
-      var lightweightFallback = buildStageLyricDisplayPayload(newIdx, { lightweightTrack: true });
+      lightweightFallback = buildStageLyricDisplayPayload(newIdx, { lightweightTrack: true });
       if (lightweightFallback) {
         displayed = showStageLine(lightweightFallback, false, { noSyncBuild: true });
         if (displayed) {
@@ -16861,8 +16892,15 @@ function tickLyricsParticles() {
       }
     }
     if (!displayed) {
-      requestStageLyricDemandPrewarm(displayPayload);
-      return;
+      if (!stageLyrics.current) {
+        var syncFallback = lightweightFallback || buildStageLyricDisplayPayload(newIdx, { lightweightTrack: true }) || displayPayload;
+        displayed = showStageLine(syncFallback, false, { noSyncBuild: false });
+        if (displayed) displayPayload = syncFallback;
+      }
+      if (!displayed) {
+        requestStageLyricDemandPrewarm(displayPayload);
+        return;
+      }
     }
     if (displayPayload.trackLightweight && typeof scheduleStageLyricFullTrackWarmup === 'function') {
       scheduleStageLyricFullTrackWarmup('lightweight-upgrade', 96);
@@ -61119,15 +61157,16 @@ function getAdaptiveRenderFps(now) {
   if (isDeepBackgroundMode()) return 1;
   if (window.__lxmineStagePresentation && !window.__lxmineStagePresentation.detail) return 6;
   if (isLxMineDetailStageVisible()) {
+    var androidWebViewStage = typeof IS_ANDROID_NATIVE_STAGE !== 'undefined' && IS_ANDROID_NATIVE_STAGE;
     if (isParentUiOverlayAnimating(now)) return 60;
     if (playing || (typeof isRenderInteractionActive === 'function' && isRenderInteractionActive(now))) {
       stagePausedSince = 0;
-      return 0;
+      return androidWebViewStage ? 60 : 0;
     }
     if (!stagePausedSince) stagePausedSince = Number(now) || performance.now();
     // Only drop to 30fps after genuinely paused >2.5s; keep full VSync during track switch/buffering.
     if (((Number(now) || performance.now()) - stagePausedSince) > 2500) return 30;
-    return 0;
+    return androidWebViewStage ? 60 : 0;
   }
   var mode = (typeof normalizeForegroundFpsMode === 'function') ? normalizeForegroundFpsMode(fx && fx.foregroundFpsMode) : 'adaptive';
   var fixedFps = (typeof foregroundFixedFpsForMode === 'function') ? foregroundFixedFpsForMode(mode) : null;

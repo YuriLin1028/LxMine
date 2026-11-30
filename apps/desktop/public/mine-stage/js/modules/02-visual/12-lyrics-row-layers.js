@@ -1347,14 +1347,14 @@ function finalizeLyricQualitySelectionFrame() {
 
 function resetLyricRenderUploadFrameBudget(deferQualityFinalize) {
   lyricRenderUploadFrameBudget.frame += 1;
-  lyricRenderUploadFrameBudget.remaining = 1;
+  lyricRenderUploadFrameBudget.remaining = 3;
   lyricRenderUploadFrameBudget.consumed = 0;
   beginLyricQualitySelectionFrame(deferQualityFinalize);
   if (typeof window !== 'undefined') {
     window.__mineradioLyricUploadBudgetStats = {
       frame: lyricRenderUploadFrameBudget.frame,
       consumed: 0,
-      remaining: 1,
+      remaining: 3,
       maxConsumed: lyricRenderUploadFrameBudget.maxConsumed
     };
   }

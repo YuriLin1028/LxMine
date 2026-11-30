@@ -95,8 +95,8 @@ export class LocalMusic {
 
   pathFor(song: Song): string {
     const item = this.items.find((entry: LocalTrack) => songKey(entry.song) === songKey(song));
-    if (!item || !fileIo.accessSync(item.path)) return '';
-    return item.path;
+    if (!item) return '';
+    try { return fileIo.accessSync(item.path) ? item.path : ''; } catch (_) { return ''; }
   }
 
   lyricFor(song: Song): string {
@@ -109,7 +109,9 @@ export class LocalMusic {
     if (!this.dir) return;
     let changed = false;
     for (const download of downloads) {
-      if (!download || !download.song || !download.path || !fileIo.accessSync(download.path)) continue;
+      let exists = false;
+      try { exists = !!(download && download.path && fileIo.accessSync(download.path)); } catch (_) { exists = false; }
+      if (!download || !download.song || !exists) continue;
       if (this.items.some((item: LocalTrack) => songKey(item.song) === songKey(download.song))) continue;
       this.items.push({ song: download.song, path: download.path,
         sourceUri: `download:${songKey(download.song)}`, addedAt: Date.now(), lyric: '' });

@@ -63,8 +63,8 @@ export struct SongListView {
             onDownload: () => this.onDownload(song), onRemove: () => this.onRemove(song),
             onSwitchPlatform: () => this.onSwitchPlatform(song) })
         }
-      }, (song: Song) => this.itemKey(song))
-    }.width('100%').layoutWeight(1).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).fadingEdge(false).cachedCount(8)
+      }, (song: Song, index: number) => `${this.itemKey(song)}#${index}`)
+    }.width('100%').layoutWeight(1).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false).cachedCount(8)
       .contentStartOffset(this.contentTop).contentEndOffset(this.contentBottom)
       .onDidScroll((offset: number, state: ScrollState) => {
         if (state !== ScrollState.Idle) this.onScroll(this.scroller.currentOffset().yOffset);

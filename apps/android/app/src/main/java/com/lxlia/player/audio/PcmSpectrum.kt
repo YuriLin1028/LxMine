@@ -96,8 +96,7 @@ internal class PcmSpectrum {
         }
         val frameBytes = sampleBytes * channels
         val frameCount = buffer.remaining() / frameBytes
-        // Stage WebView consumes spectrum at 10Hz (100ms); computing ~12Hz halves CPU FFT cost cleanly.
-        val transformInterval = (sampleRate / 12).coerceAtLeast(1)
+        val transformInterval = (sampleRate / 24).coerceAtLeast(1)
         for (frameIndex in 0 until frameCount) {
             var mono = 0f
             repeat(channels) { mono += readSample(buffer) }

@@ -107,8 +107,20 @@ fun AppHeader(vm: AppViewModel) {
                         }
                     }
                     if (vm.tab == "资料库" && vm.openedPlaylist == null && !vm.downloadsOpen) {
+                        val layoutMenu = rememberGlassMenuTrigger(widthDp = 196f) {
+                            listOf(
+                                GlassMenuItem(if (vm.libraryViewMode == "list") "切换为拼贴模式" else "切换为常规列表模式") {
+                                    vm.setLibraryViewMode(if (vm.libraryViewMode == "list") "mosaic" else "list")
+                                },
+                                GlassMenuItem("DIY 排序与变形…") { vm.libraryDiyOpen = true },
+                                GlassMenuItem("随机排列") { vm.refreshLibraryMosaic() },
+                                GlassMenuItem("恢复默认布局") { vm.resetLibraryLayout() },
+                            )
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
-                            MaterialIconButton("refresh.svg", "随机排列", diameter = 38.dp, onClick = { vm.refreshLibraryMosaic() })
+                            Box(layoutMenu.modifier) {
+                                MaterialIconButton("refresh.svg", "曲库布局与 DIY", diameter = 38.dp, onClick = { layoutMenu.show() })
+                            }
                             MaterialIconButton("ic_download.svg", "下载管理", diameter = 38.dp, onClick = { vm.openDownloads() })
                             MaterialIconButton("ic_import.svg", "导入歌单", diameter = 38.dp, onClick = { vm.openSheet("导入歌单") })
                             MaterialIconButton("ic_plus.svg", "新建歌单", diameter = 38.dp, onClick = { vm.openSheet("新建歌单") })

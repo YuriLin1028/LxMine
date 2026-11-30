@@ -21,7 +21,7 @@ export interface LanDevice {
 
 export interface PullSyncRequest { id: string; receiverId: string; kind?: string; }
 
-interface AnnounceMessage {
+export interface AnnounceMessage {
   protocol?: string;
   type?: string;
   id?: string;
@@ -54,6 +54,8 @@ export class LanDiscovery {
   private autoSyncPlaylists: boolean = false;
   private listener: ((devices: LanDevice[]) => void) | null = null;
   private broadcasts: string[] = ['255.255.255.255'];
+  private gatewayTargets: string[] = [];
+  private lastReplyAt: Map<string, number> = new Map();
   private lastNetworkRefresh: number = 0;
   pendingRequests: () => PullSyncRequest[] = () => [];
   syncDigestProvider: () => string = () => '';
@@ -89,7 +91,7 @@ export class LanDiscovery {
     try {
       await udp.bind(local);
       await udp.setExtraOptions({ broadcast: true, reuseAddress: true });
-      if (generation !== this.generation) { await udp.close(); return; }
+      if (generation !== this.generation) { await udp.close().catch(() => {}); return; }
     } catch (error) { await udp.close().catch(() => {}); throw new Error((error as BusinessError).message); }
     udp.on('message', (info: socket.SocketMessageInfo) => this.handleMessage(info));
     udp.on('error', (error: BusinessError) => console.warn(`[LanDiscovery] socket error: ${error.message}`));
@@ -115,10 +117,12 @@ export class LanDiscovery {
     const udp = this.detach();
     if (!udp) return;
     const bye = JSON.stringify({ protocol: PROTOCOL, type: 'bye', id: this.deviceId });
-    for (const host of this.broadcasts) {
+    const targets: Set<string> = new Set(this.broadcasts);
+    this.devices.forEach((dev: LanDevice) => { if (dev.address) targets.add(dev.address); });
+    targets.forEach((host: string) => {
       const target: socket.NetAddress = { address: host, port: DISCOVERY_PORT, family: 1 };
       udp.send({ data: bye, address: target }).catch(() => {});
-    }
+    });
     udp.close().catch(() => {});
   }
   async restart(): Promise<void> {
@@ -146,7 +150,9 @@ export class LanDiscovery {
 
   private async refreshNetworks(): Promise<void> {
     this.lastNetworkRefresh = Date.now();
-    const targets: Set<string> = new Set();
+    const targets: Set<string> = new Set(['255.255.255.255']);
+    const gateways: Set<string> = new Set();
+    const selfIps: Set<string> = new Set();
     let resolvedIp = '';
     try {
       for (const net of await connection.getAllNets()) {
@@ -159,16 +165,28 @@ export class LanDiscovery {
           const parts = link.address.address.split('.').map((part: string) => Number(part));
           if (parts.length !== 4 || parts[0] === 127 || (parts[0] === 169 && parts[1] === 254) || link.prefixLength < 1 || link.prefixLength > 30) continue;
           if (parts[0] === 172 && parts[1] === 17) continue;
+          selfIps.add(link.address.address);
           if (!resolvedIp) resolvedIp = link.address.address;
           const ip = ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
           const mask = (0xffffffff << (32 - link.prefixLength)) >>> 0;
           const broadcast = (ip | ~mask) >>> 0;
           targets.add([24, 16, 8, 0].map((shift: number) => (broadcast >>> shift) & 255).join('.'));
+          const gw = ((ip & mask) | 1) >>> 0;
+          const gwStr = [24, 16, 8, 0].map((shift: number) => (gw >>> shift) & 255).join('.');
+          if (!selfIps.has(gwStr)) gateways.add(gwStr);
         }
       }
+      // 手机开启个人热点（SoftAP）时 getAllNets 可能不列出热点网口，补充常见热点子网广播兜底。
+      let hotspotOn = false;
+      try { hotspotOn = wifiManager.isHotspotActive(); } catch (_) {}
+      if (hotspotOn) {
+        targets.add('192.168.43.255');
+        targets.add('192.168.137.255');
+        targets.add('192.168.49.255');
+      }
       if (resolvedIp) this.localIp = resolvedIp;
-      if (!targets.size) targets.add('255.255.255.255');
       this.broadcasts = Array.from(targets);
+      this.gatewayTargets = Array.from(gateways).filter((g: string) => !selfIps.has(g));
     } catch (_) {}
   }
   private async refreshSsid(): Promise<void> {
@@ -196,46 +214,56 @@ export class LanDiscovery {
       ssid: this.ssid,
       ts: Date.now(),
     });
-    if (!address && Date.now() - this.lastNetworkRefresh > 15000) this.refreshNetworks();
-    for (const host of address ? [address] : this.broadcasts) {
+    if (!address && Date.now() - this.lastNetworkRefresh > 15000) this.refreshNetworks().catch(() => {});
+    const sendTargets: Set<string> = new Set();
+    if (address) {
+      sendTargets.add(address);
+    } else {
+      for (const h of this.broadcasts) sendTargets.add(h);
+      for (const g of this.gatewayTargets) sendTargets.add(g);
+      this.devices.forEach((dev: LanDevice) => { if (dev.address) sendTargets.add(dev.address); });
+    }
+    sendTargets.forEach((host: string) => {
       const target: socket.NetAddress = { address: host, port: DISCOVERY_PORT, family: 1 };
-      this.udp.send({ data: payload, address: target }).catch((error: BusinessError) => {
+      this.udp?.send({ data: payload, address: target }).catch((error: BusinessError) => {
         console.warn(`[LanDiscovery] announce failed: ${error.message}`);
       });
-    }
+    });
   }
 
-  private handleMessage(info: socket.SocketMessageInfo): void {
-    let parsed: AnnounceMessage;
-    try {
-      parsed = JSON.parse(buffer.from(info.message).toString()) as AnnounceMessage;
-    } catch (error) {
-      return;
-    }
-    if (parsed.protocol !== PROTOCOL || parsed.id === this.deviceId || !parsed.id) return;
+  /** 接收来自 TCP /lxlia-sync/announce 或 UDP 发现的对端宣告，持续单播回礼保障热点双向可见。 */
+  injectPeer(parsed: AnnounceMessage, remoteAddress: string, replyUdp: boolean = true): void {
+    if (!parsed || parsed.protocol !== PROTOCOL || parsed.id === this.deviceId || !parsed.id) return;
     if (parsed.type === 'bye') {
       if (this.devices.delete(parsed.id)) this.emit();
       return;
     }
-    if (parsed.type !== 'announce' || !parsed.port || parsed.port < 1 || parsed.port > 65535) return;
+    if (!parsed.port || parsed.port < 1 || parsed.port > 65535) return;
+    const cleanAddr = remoteAddress.replace(/^::ffff:/, '').trim();
+    if (!cleanAddr) return;
+    const now = Date.now();
     const previous = this.devices.get(parsed.id);
     const firstSeen = !previous;
     const device: LanDevice = {
       id: parsed.id,
       name: parsed.name ?? 'LxMine',
       platform: parsed.platform ?? 'unknown',
-      address: info.remoteInfo.address,
+      address: cleanAddr,
       port: parsed.port ?? 0,
-      lastSeen: Date.now(),
+      lastSeen: now,
       ssid: parsed.ssid ?? '',
       receiveMode: parsed.receiveMode === 'pull' ? 'pull' : 'direct',
       autoSyncPlaylists: parsed.autoSyncPlaylists === true,
       syncDigest: typeof parsed.syncDigest === 'string' ? parsed.syncDigest : '',
     };
     this.devices.set(device.id, device);
-    if (firstSeen) {
-      console.info(`[LanDiscovery] seen ${device.name} ${device.address}:${device.port} ssid=${device.ssid || '-'}`);
-      this.announce(info.remoteInfo.address);
+    const lastReplied = this.lastReplyAt.get(device.id) ?? 0;
+    if (replyUdp && (firstSeen || now - lastReplied >= 2000)) {
+      this.lastReplyAt.set(device.id, now);
+      if (firstSeen) {
+        console.info(`[LanDiscovery] seen ${device.name} ${device.address}:${device.port} ssid=${device.ssid || '-'}`);
+      }
+      this.announce(cleanAddr);
     }
     const changed = !previous ||
       previous.name !== device.name ||
@@ -246,6 +274,22 @@ export class LanDiscovery {
       previous.autoSyncPlaylists !== device.autoSyncPlaylists ||
       previous.syncDigest !== device.syncDigest;
     if (changed) this.emit();
+  }
+
+  private handleMessage(info: socket.SocketMessageInfo): void {
+    let parsed: AnnounceMessage;
+    try {
+      parsed = JSON.parse(buffer.from(info.message).toString()) as AnnounceMessage;
+    } catch (error) {
+      return;
+    }
+    if (parsed.type !== 'bye' && parsed.type !== 'announce') return;
+    this.injectPeer(parsed, info.remoteInfo.address, true);
+  }
+
+  announceTo(address: string): void {
+    if (address) this.announce(address);
+    this.announce();
   }
 
   private prune(): void {

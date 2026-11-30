@@ -333,7 +333,7 @@ struct DockNavigationContent {
     Button({ type: ButtonType.Normal }) {
       if (this.model.collapsed) {
         Stack({ alignContent: Alignment.Center }) {
-          Image(this.model.tab === '发现' ? $r('app.media.ic_home') : this.model.tab === '资料库' ? $r('app.media.ic_library') : $r('app.media.ic_settings'))
+          Image(this.currentTabIcon())
             .width(24).height(24).fillColor(ACCENT)
         }.width(56).height(56)
       } else {
@@ -342,17 +342,18 @@ struct DockNavigationContent {
           Text(label).fontSize(8).fontColor(this.model.tab === target ? ACCENT : MUTED)
         }
       }
-    }.width(this.model.collapsed ? 56 : 40).height(this.model.collapsed ? 56 : 46).padding(0)
+    }.width(this.model.collapsed ? 56 : 44).height(this.model.collapsed ? 56 : 46).padding(0)
       .borderRadius(this.model.collapsed ? 28 : 14).stateEffect(false).buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent)
       .systemMaterial(uiMaterial.Material.empty).id('dock-nav-' + target).accessibilityText(index === 0 && this.model.collapsed ? '展开导航' : label)
-      .position({ x: this.model.collapsed ? 0 : this.model.navWidth * ((index + 0.5) / 3) - 20, y: this.model.collapsed ? 0 : 7 })
+      .position({ x: this.model.collapsed ? 0 : this.model.navWidth * ((index + 0.5) / 4) - 22, y: this.model.collapsed ? 0 : 7 })
       .scale({ x: index > 0 && this.model.collapsed ? 0 : 1, y: index > 0 && this.model.collapsed ? 0 : 1 })
-      // 一栏时当前页那个圆球要能直接点开；其余两个已缩到 0，直接屏蔽。
+      // 一栏时当前页那个圆球要能直接点开；其余几个已缩到 0，直接屏蔽。
       .hitTestBehavior(this.model.collapsed ? (index === 0 ? HitTestMode.Default : HitTestMode.BLOCK_DESCENDANTS) : HitTestMode.None)
       .onClick(() => { if (this.navDragging) return; if (index === 0 && this.model.collapsed) this.model.onExpand(); else this.model.onTab(target); })
       .animation({ curve: curves.springMotion(0.46, 0.82) })
   }
   private currentTabIcon(): Resource {
+    if (this.model.tab === '随心听') return $r('app.media.ic_roam');
     if (this.model.tab === '资料库') return $r('app.media.ic_library');
     if (this.model.tab === '设置') return $r('app.media.ic_settings');
     return $r('app.media.ic_home');
@@ -376,8 +377,9 @@ struct DockNavigationContent {
         }
         Stack({ alignContent: Alignment.TopStart }) {
           this.navButton('发现', '首页', $r('app.media.ic_home'), 0)
-          this.navButton('资料库', '曲库', $r('app.media.ic_library'), 1)
-          this.navButton('设置', '设置', $r('app.media.ic_settings'), 2)
+          this.navButton('随心听', '随心听', $r('app.media.ic_roam'), 1)
+          this.navButton('资料库', '曲库', $r('app.media.ic_library'), 2)
+          this.navButton('设置', '设置', $r('app.media.ic_settings'), 3)
         }.onTouch((event: TouchEvent) => {
           if (event.type === TouchType.Down) {
             this.navPressed = true; this.navTap = true; this.navDragging = false;
@@ -390,8 +392,8 @@ struct DockNavigationContent {
             this.navPressed = false;
             if (event.type === TouchType.Up && this.navTap && !this.navDragging) {
               if (this.model.collapsed) { this.model.onExpand(); return; }
-              const tabs: string[] = ['发现', '资料库', '设置'];
-              const index = Math.max(0, Math.min(2, Math.floor(this.navLastX / (this.model.navWidth / 3))));
+              const tabs: string[] = ['发现', '随心听', '资料库', '设置'];
+              const index = Math.max(0, Math.min(3, Math.floor(this.navLastX / (this.model.navWidth / 4))));
               if (tabs[index] !== this.model.tab) this.model.onTab(tabs[index]);
             }
             return;
@@ -406,8 +408,8 @@ struct DockNavigationContent {
             if (Math.abs(dx) <= 10 || Math.abs(dx) <= Math.abs(dy) * 1.2) return;
             this.navDragging = true;
           }
-          const tabs: string[] = ['发现', '资料库', '设置'];
-          const index = Math.max(0, Math.min(2, Math.floor(x / (this.model.navWidth / 3))));
+          const tabs: string[] = ['发现', '随心听', '资料库', '设置'];
+          const index = Math.max(0, Math.min(3, Math.floor(x / (this.model.navWidth / 4))));
           if (tabs[index] !== this.model.tab) this.model.onTab(tabs[index]);
         }).width(this.model.collapsed ? 56 : this.model.navWidth).height(56).clip(false).borderRadius(28)
           .backgroundColor(Color.Transparent).systemMaterial(this.boostImmersive ? uiMaterial.Material.empty : musicSurfaceMaterial())
@@ -556,7 +558,7 @@ export struct DockLayer {
     return 38;
   }
   private navWidth(): number {
-    if (this.split() && !this.centered()) return 240;
+    if (this.split() && !this.centered()) return 264;
     return this.dockWidth();
   }
   private navX(): number {

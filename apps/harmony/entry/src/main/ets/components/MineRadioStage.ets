@@ -210,8 +210,9 @@ export struct MineRadioStage {
   }
   private recoverRenderer(): void {
     this.crashed = false;
-    if (this.recoveryCount++ < 2) this.controller.refresh();
-    else {
+    if (this.recoveryCount++ < 2) {
+      try { this.controller.refresh(); } catch (_) { this.onDegraded(); }
+    } else {
       this.onDegraded();
     }
   }
@@ -261,6 +262,8 @@ export struct MineRadioStage {
     if (!forceImmediate && !this.visible && !this.vocalCancelActive) return;
     const enrichedLines = this.getEnrichedLines();
     const livePos = Math.max(0, this.getLivePositionMs());
+    const lastLyricMs = enrichedLines.length > 0 ? enrichedLines[enrichedLines.length - 1].timeMs : 0;
+    const effectiveDuration = Math.max(this.duration, lastLyricMs > 0 ? lastLyricMs + 5000 : 0);
     const data: MineRadioMetadata = {
       translationLines: this.translationLines,
       lyricColorMode: this.lyricColorMode,
@@ -277,7 +280,7 @@ export struct MineRadioStage {
       wallpaperBgOpacity: this.wallpaperBgOpacity,
       wallpaperOverallOpacity: this.wallpaperOverallOpacity,
       appearance: this.light ? 'light' : 'dark',
-      duration: this.duration,
+      duration: effectiveDuration,
       lyricOffset: this.lyricOffset,
       lyricScale: this.lyricScale,
       lyricLineSpacing: this.lyricLineSpacing,
@@ -328,7 +331,7 @@ export struct MineRadioStage {
           if (!this.plain && value.includes('false') && !value.includes('preset') && !value.includes('folia') && this.visible && this.recoveryCount < 2) {
             this.recoveryCount++;
             this.ready = false;
-            this.controller.refresh();
+            try { this.controller.refresh(); } catch (_) {}
           }
         }).catch(() => {});
     }
@@ -342,7 +345,9 @@ export struct MineRadioStage {
     try {
       let buffer = MineRadioStage.rawAssetCache.get(name);
       if (!buffer) {
-        const bytes = this.getUIContext().getHostContext()!.resourceManager.getRawFileContentSync(`mine-stage/${name}`);
+        const hostCtx = this.getUIContext()?.getHostContext();
+        if (!hostCtx) return null;
+        const bytes = hostCtx.resourceManager.getRawFileContentSync(`mine-stage/${name}`);
         buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
         if (buffer.byteLength <= 6 * 1024 * 1024 && MineRadioStage.rawAssetCache.size < 96) {
           MineRadioStage.rawAssetCache.set(name, buffer);
@@ -373,8 +378,10 @@ export struct MineRadioStage {
     let remote: string = '';
     try { remote = decodeURIComponent(url.split('url=')[1].split('&')[0]); } catch (_) { return null; }
     if (remote.startsWith('file://')) {
-      const path = decodeURIComponent(remote.slice(7));
-      if (!path.startsWith(`${this.getUIContext().getHostContext()!.filesDir}/`) || path.split('/').includes('..')) return null;
+      let path = '';
+      try { path = decodeURIComponent(remote.slice(7)); } catch (_) { return null; }
+      const hostCtx = this.getUIContext()?.getHostContext();
+      if (!hostCtx || !path.startsWith(`${hostCtx.filesDir}/`) || path.split('/').includes('..')) return null;
       let file: fileIo.File | null = null;
       try {
         const size = fileIo.statSync(path).size;

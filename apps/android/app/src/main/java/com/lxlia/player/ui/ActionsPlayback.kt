@@ -7,8 +7,10 @@ import com.lxlia.player.lx.LyricParser
 import com.lxlia.player.model.LyricLine
 import com.lxlia.player.model.MusicPlaylist
 import com.lxlia.player.model.Song
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -22,11 +24,29 @@ fun AppViewModel.playSong(
     fromSearch: Boolean = false,
     playAllSearch: Boolean = false,
     preserveQueue: Boolean = false,
+    preserveRoam: Boolean = false,
+    fromSoundfieldRemote: Boolean = false,
 ) {
+    if (!fromSoundfieldRemote && soundfieldState.mode == "slave") {
+        com.lxlia.player.audio.SoundfieldEngine.sendRemotePlaySong(song)
+        return
+    }
     pendingPlayback = null
-    var playList = list.ifEmpty { listOf(song) }
-    var resolvedFromSearch = fromSearch
-    if ((fromSearch && !playAllSearch) || preserveQueue) {
+    if (!preserveRoam && roamMode) {
+        selected?.let { cur ->
+            val dur = duration.takeIf { it > 0L } ?: cur.durationMs
+            val pos = positionMs.coerceAtLeast(0L)
+            roamLastSong = cur
+            roamLastPositionMs = if (dur > 5000L && pos >= dur - 2500L) 0L else pos
+        }
+        roamMode = false
+    } else if (preserveRoam) {
+        roamLastSong = song
+        roamLastPositionMs = startMs.coerceAtLeast(0L)
+    }
+    var playList = if (preserveRoam) listOf(song) else list.ifEmpty { listOf(song) }
+    var resolvedFromSearch = if (preserveRoam) false else fromSearch
+    if (!preserveRoam && ((fromSearch && !playAllSearch) || preserveQueue)) {
         val mappedId = if (fromSearch) searchAddedPlaylistMap[song.key] else null
         var switchedToTarget = false
         if (mappedId != null) {
@@ -54,14 +74,31 @@ fun AppViewModel.playSong(
         }
     }
     playingFromSearch = resolvedFromSearch
-    val index = playList.indexOfFirst { it.key == song.key }.coerceAtLeast(0)
-    val local = localMusic.pathFor(song).ifEmpty { downloads.offline(song) }
+    var targetSong = song
+    var local = localMusic.pathFor(targetSong).ifEmpty { downloads.offline(targetSong) }
+    if (local.isEmpty() && targetSong.source == "local") {
+        val targetName = targetSong.name.trim().lowercase()
+        val targetSinger = targetSong.singer.trim().lowercase()
+        val matchedLocal = localMusic.songs().firstOrNull { item ->
+            val n = item.name.trim().lowercase()
+            if (n.isEmpty() || n != targetName) return@firstOrNull false
+            if (targetSinger.isEmpty()) return@firstOrNull true
+            val s = item.singer.trim().lowercase()
+            s.isEmpty() || s == targetSinger || s.contains(targetSinger) || targetSinger.contains(s)
+        }
+        if (matchedLocal != null) {
+            targetSong = matchedLocal
+            playList = playList.map { if (it.key == song.key) matchedLocal else it }
+            local = localMusic.pathFor(matchedLocal)
+        }
+    }
+    val index = playList.indexOfFirst { it.key == targetSong.key }.coerceAtLeast(0)
     // 仅在尚未导入任何音源时跳转设置；已有导入音源时直接全源并发竞速，不因单一激活源失败而阻断播放。
     if (local.isEmpty() && sources.isEmpty()) {
         tab = "设置"
         return
     }
-    selected = song
+    selected = targetSong
     coverColors = EMPTY_COVER_COLORS
     autoMixPreloadToken++
     autoMixPreloadInFlight = false
@@ -72,23 +109,27 @@ fun AppViewModel.playSong(
     queue = playList
     positionMs = startMs.coerceAtLeast(0)
     livePositionMs = positionMs
-    duration = song.durationMs
-    resetLyricsForSong(song.key)
+    duration = targetSong.durationMs
+    resetLyricsForSong(targetSong.key)
     resolving = true
     error = ""
     playbackUrl = ""
     updateSmartStage(false)
-    loadCoverColors(song)
-    loadLyricsFor(song)
+    loadCoverColors(targetSong)
+    loadLyricsFor(targetSong)
     refreshAutoMixPlan()
     PlaybackController.playFromList(playList, index, startMs, autoPlay)
 }
 
 fun AppViewModel.togglePlayback() {
+    if (soundfieldState.mode == "slave") {
+        com.lxlia.player.audio.SoundfieldEngine.sendRemotePlayback("toggle")
+        return
+    }
     if (resolving) return
     if (playing) {
         PlaybackController.pause()
-    } else if (PlaybackController.current == null || !PlaybackController.resume()) {
+    } else if (PlaybackController.current?.key != selected?.key || !PlaybackController.resume()) {
         val song = selected
         if (song == null) {
             tab = "发现"
@@ -106,6 +147,10 @@ fun AppViewModel.togglePlayback() {
 }
 
 fun AppViewModel.advance(step: Int) {
+    if (soundfieldState.mode == "slave") {
+        com.lxlia.player.audio.SoundfieldEngine.sendRemotePlayback(if (step < 0) "prev" else "next")
+        return
+    }
     PlaybackController.advance(step)
 }
 
@@ -161,6 +206,10 @@ fun AppViewModel.applyQueueOrder(keys: List<String>) {
 
 fun AppViewModel.seek(timeMs: Long) {
     val target = timeMs.coerceAtLeast(0L)
+    if (soundfieldState.mode == "slave") {
+        com.lxlia.player.audio.SoundfieldEngine.sendRemotePlayback("seek", target)
+        return
+    }
     positionMs = target
     livePositionMs = target
     lastPositionUiAt = System.currentTimeMillis()
@@ -400,18 +449,14 @@ fun AppViewModel.downloadSong(song: Song) {
         notify("「${song.name}」已下载完成", 2000)
         return
     }
-    notify("正在获取「${song.name}」的下载地址…", 2000)
-    viewModelScope.launch {
-        try {
-            val info = engine.songInfo(engine.resolveIdentity(song))
-            val url = engine.resolveUrl(song)
-            downloads.start(song, info.type, url)
-            message = "开始下载「${song.name}」"
-            notify(message)
-        } catch (exception: Exception) {
-            error = "下载失败：${exception.message}"
-            notify(error, 3000)
-        }
+    val added = downloads.enqueueBatch(
+        listOf(com.lxlia.player.lx.DownloadEnqueueSpec(song = song, quality = quality))
+    )
+    if (added > 0) {
+        message = "已加入下载队列「${song.name}」，可在曲库下载页精准管理"
+        notify(message, 2400)
+    } else {
+        notify("「${song.name}」已在下载队列中", 2000)
     }
 }
 
@@ -465,49 +510,78 @@ fun AppViewModel.executeBatchDownloadToTree(treeUri: android.net.Uri) {
             android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
         )
     }
-    message = "开始批量下载 ${songs.size} 首歌曲到所选目录…"
-    notify(message, 2500)
     batchDownloadJob?.cancel()
     batchDownloadJob = viewModelScope.launch {
-        var exported = 0
-        var started = 0
-        var failed = 0
-        songs.forEachIndexed { index, song ->
-            try {
-                if (downloads.offline(song).isNotEmpty()) {
-                    if (downloads.exportOfflineToTree(song, treeUri)) exported++
-                } else if (!downloads.isDownloadedOrActive(song)) {
-                    val info = engine.songInfo(engine.resolveIdentity(song))
-                    val url = engine.resolveUrl(song)
-                    downloads.start(song, info.type, url, targetTreeUri = treeUri)
-                    started++
-                }
-                message = "批量下载进度：${index + 1}/${songs.size} · ${song.name}"
-                if ((index + 1) % 5 == 0 || index == 0) {
-                    notify("批量下载进度：${index + 1}/${songs.size}（${song.name}）", 1800)
-                }
-            } catch (_: Exception) {
-                failed++
+        val toQueue = mutableListOf<com.lxlia.player.lx.DownloadEnqueueSpec>()
+        val cachedSongs = mutableListOf<Song>()
+        for (song in songs) {
+            if (downloads.offline(song).isNotEmpty()) cachedSongs.add(song)
+            else if (!downloads.isDownloadedOrActive(song)) {
+                toQueue.add(com.lxlia.player.lx.DownloadEnqueueSpec(song = song, quality = quality, targetTreeUri = treeUri))
             }
-            delay(180)
+        }
+        val queued = if (toQueue.isNotEmpty()) downloads.enqueueBatch(toQueue) else 0
+        var exported = 0
+        for (song in cachedSongs) {
+            runCatching { if (downloads.exportOfflineToTree(song, treeUri)) exported++ }
         }
         val summary = buildString {
-            append("批量处理完成：")
-            if (started > 0) append("开始下载 $started 首")
+            if (queued > 0) append("已加入下载队列 $queued 首（限流 2 线程，可在曲库下载页管理）")
             if (exported > 0) {
-                if (started > 0) append("，")
+                if (queued > 0) append("，")
                 append("导出已缓存 $exported 首")
             }
-            if (started == 0 && exported == 0 && failed == 0) append("全部歌曲正在下载中")
-            if (failed > 0) append("，失败 $failed 首")
+            if (queued == 0 && exported == 0) append("所选歌曲已在下载队列中")
         }
         message = summary
-        notify(summary, 3500)
+        notify(summary, 3200)
     }
 }
 
 fun AppViewModel.cancelDownload(id: String) {
     downloads.cancel(id)
+}
+
+fun AppViewModel.pauseDownload(id: String) {
+    downloads.pause(id)
+}
+
+fun AppViewModel.resumeDownload(id: String) {
+    downloads.resume(id)
+}
+
+fun AppViewModel.prioritizeDownload(id: String) {
+    downloads.prioritize(id)
+}
+
+fun AppViewModel.pauseAllDownloads() {
+    downloads.pauseAll()
+}
+
+fun AppViewModel.resumeAllDownloads() {
+    downloads.resumeAll()
+}
+
+fun AppViewModel.retryFailedDownloads() {
+    downloads.retryFailed()
+}
+
+fun AppViewModel.downloadSummaryDetail(): String {
+    val active = downloadItems.count { it.state == "downloading" }
+    val queued = downloadItems.count { it.state == "queued" }
+    val paused = downloadItems.count { it.state == "paused" || it.state == "interrupted" }
+    val done = downloadItems.count { it.state == "complete" }
+    if (active > 0 || queued > 0) {
+        val speed = downloadItems.filter { it.state == "downloading" }.sumOf { it.speedBytesPerSec }
+        val speedText = when {
+            speed >= 1048576L -> " · ${"%.1f".format(speed / 1048576.0)} MB/s"
+            speed > 0L -> " · ${maxOf(1L, speed / 1024L)} KB/s"
+            else -> ""
+        }
+        return "下载中 $active 首${if (queued > 0) " · 排队 $queued 首" else ""}$speedText"
+    }
+    if (paused > 0) return "已暂停 $paused 首 · $done 首已完成"
+    return "$done 首已完成"
 }
 
 fun AppViewModel.requestDownloadExport(id: String) {
@@ -760,6 +834,8 @@ fun AppViewModel.confirmSwitchPlatform(candidate: Song) {
             queue = nextQueue
             PlaybackController.replaceQueueSong(idx, oldSong.key, mergedCandidate)
         }
+        // 同时将切换后的可播平台版本写回包含原曲的自建/导入歌单，下次直接可播
+        replaceSongInPlaylists(oldSong, mergedCandidate)
         if (selected?.key == oldSong.key) {
             playSong(mergedCandidate, queue, startMs = 0, autoPlay = true)
         } else {
@@ -1030,7 +1106,9 @@ fun AppViewModel.requestEarMonitorMode(nextMode: String) {
 
 fun AppViewModel.onEarMonitorPermissionResult(granted: Boolean) {
     val target = pendingEarMonitorMode
+    val wantSfCal = pendingSoundfieldCalibration
     pendingEarMonitorMode = ""
+    pendingSoundfieldCalibration = false
     if (!granted) {
         notify("未获得麦克风权限，请在系统应用权限设置中开启「麦克风」", 3200)
         runCatching {
@@ -1042,9 +1120,245 @@ fun AppViewModel.onEarMonitorPermissionResult(granted: Boolean) {
         }
         return
     }
+    if (wantSfCal) {
+        startSoundfieldCalibration()
+        return
+    }
     if (target.isNotEmpty()) {
         val ok = earMonitor.setMode(target)
         if (!ok) notify("耳返启动失败，请确认耳机与麦克风未被占用后重试", 2600)
+    }
+}
+
+fun AppViewModel.soundfieldActive(): Boolean {
+    val s = soundfieldState
+    return s.active || s.mode == "slave" || (s.mode == "master" && s.nodes.size > 1)
+}
+
+fun AppViewModel.soundfieldSummary(): String {
+    val s = soundfieldState
+    return when {
+        s.syncState == "checking" && s.syncText.isNotEmpty() -> s.syncText
+        soundfieldActive() -> {
+            val rtt = if (s.avgRttMs > 0f) " · 同步 ${s.avgRttMs}ms" else ""
+            "声场已同步 · ${s.nodes.size.coerceAtLeast(2)} 台设备$rtt"
+        }
+        else -> "多设备协同 · 拖拽摆位与智能自检"
+    }
+}
+
+fun AppViewModel.syncPeerPlayerFromSoundfield(snap: com.lxlia.player.audio.SoundfieldSnapshot) {
+    val sl = snap.slave ?: return
+    if (PlaybackController.playing) PlaybackController.pause()
+    val remoteSong = sl.song
+    if (remoteSong != null) {
+        val nextKey = "${remoteSong.source}:${remoteSong.id}:${remoteSong.name}"
+        if (nextKey != sfPeerSongKey) {
+            sfPeerSongKey = nextKey
+            pendingPlayback = null
+            selected = remoteSong
+            duration = remoteSong.durationMs
+            positionMs = sl.posMs
+            livePositionMs = sl.posMs
+            resolving = false
+            error = ""
+            resetLyricsForSong(remoteSong.key)
+            updateSmartStage(false)
+            loadCoverColors(remoteSong)
+            if (!remoteSong.id.startsWith("sf-")) {
+                loadLyricsFor(remoteSong)
+            }
+        } else if (remoteSong.durationMs > 0L && duration != remoteSong.durationMs) {
+            duration = remoteSong.durationMs
+        }
+    }
+    playing = sl.playing
+    if (sfPeerTickJob == null || sfPeerTickJob?.isActive != true) {
+        sfPeerTickJob = viewModelScope.launch {
+            while (soundfieldState.mode == "slave") {
+                val curSl = soundfieldState.slave
+                if (curSl != null) {
+                    val baseAt = (if (curSl.posAtMasterMs > 0L) curSl.posAtMasterMs else System.currentTimeMillis()) + curSl.clockOffsetMs.toLong()
+                    val computed = if (curSl.playing) {
+                        val raw = (curSl.posMs + (System.currentTimeMillis() - baseAt)).coerceAtLeast(0L)
+                        if (duration > 0L) raw.coerceAtMost(duration) else raw
+                    } else {
+                        curSl.posMs.coerceAtLeast(0L)
+                    }
+                    playing = curSl.playing
+                    livePositionMs = computed
+                    positionMs = computed
+                }
+                delay(if (showPlayer) 180L else 600L)
+            }
+        }
+    }
+}
+
+fun AppViewModel.exitPeerPlayerFromSoundfield() {
+    sfPeerTickJob?.cancel()
+    sfPeerTickJob = null
+    sfPeerSongKey = ""
+    pendingPlayback = null
+    resolving = false
+    val cur = selected
+    if (cur != null && cur.source == "local" && localMusic.pathFor(cur).isEmpty() && downloads.offline(cur).isEmpty()) {
+        val targetName = cur.name.trim().lowercase()
+        val targetSinger = cur.singer.trim().lowercase()
+        val matchedLocal = localMusic.songs().firstOrNull { item ->
+            val n = item.name.trim().lowercase()
+            if (n.isEmpty() || n != targetName) return@firstOrNull false
+            if (targetSinger.isEmpty()) return@firstOrNull true
+            val s = item.singer.trim().lowercase()
+            s.isEmpty() || s == targetSinger || s.contains(targetSinger) || targetSinger.contains(s)
+        }
+        if (matchedLocal != null) {
+            selected = matchedLocal
+        } else if (cur.name.isNotEmpty()) {
+            selected = cur.copy(source = "wy", id = "sf-${cur.name}")
+        }
+    }
+    playing = PlaybackController.playing && PlaybackController.current?.key == selected?.key
+}
+
+fun AppViewModel.pushSoundfieldPlaybackMeta(force: Boolean = false, fromBarrier: Boolean = false) {
+    if (soundfieldState.mode != "master") return
+    if (sfBarrierHoldActive && !fromBarrier) return
+    val now = System.currentTimeMillis()
+    if (!force && now - lastSoundfieldMetaAt < 260L) return
+    lastSoundfieldMetaAt = now
+    val curSong = selected
+    val targetMs = (livePositionMs + lyricOffset).coerceAtLeast(0L)
+    val lyrList = lyrics
+    var curIdx = -1
+    if (lyrList.isNotEmpty()) {
+        for (i in lyrList.indices) {
+            if (lyrList[i].timeMs <= targetMs) curIdx = i else break
+        }
+    }
+    val curLine = lyrList.getOrNull(curIdx)
+    val nextLine = lyrList.getOrNull(curIdx + 1)
+    val curTrans = if (curLine != null && translatedLyrics.isNotEmpty()) {
+        translatedLyrics.firstOrNull { kotlin.math.abs(it.timeMs - curLine.timeMs) <= 520L }?.text ?: ""
+    } else ""
+    com.lxlia.player.audio.SoundfieldEngine.updatePlaybackMeta(
+        playing = playing,
+        song = curSong?.let { if (duration > 0L && it.durationMs <= 0L) it.copy(durationMs = duration) else it },
+        posMs = livePositionMs,
+        lyricLine = curLine?.text ?: "",
+        lyricNext = nextLine?.text ?: "",
+        lyricTrans = curTrans,
+        audioUrl = playbackUrl,
+        forcePush = force,
+        fromBarrier = fromBarrier,
+    )
+}
+
+fun AppViewModel.recheckSoundfieldSync() {
+    com.lxlia.player.audio.SoundfieldEngine.triggerSyncBarrier("manual")
+    notify("已发起全设备智能自检对齐", 1600)
+}
+
+fun AppViewModel.inviteSoundfieldDevice(deviceId: String) {
+    val res = com.lxlia.player.audio.SoundfieldEngine.inviteDevice(deviceId)
+    res.onSuccess {
+        pushSoundfieldPlaybackMeta(force = true)
+        notify("已发送声场加入邀请", 1800)
+    }.onFailure {
+        notify("邀请失败：${it.message}", 2200)
+    }
+}
+
+fun AppViewModel.removeSoundfieldDevice(deviceId: String) {
+    com.lxlia.player.audio.SoundfieldEngine.removeDevice(deviceId)
+}
+
+fun AppViewModel.dissolveSoundfield() {
+    com.lxlia.player.audio.SoundfieldEngine.dissolve()
+    soundfieldCalStatus = ""
+    notify("已解散多设备声场", 1800)
+}
+
+fun AppViewModel.updateSoundfieldNode(
+    deviceId: String,
+    x: Float? = null,
+    y: Float? = null,
+    role: String? = null,
+    gain: Float? = null,
+    delayMs: Float? = null,
+    dragging: Boolean = false,
+) {
+    com.lxlia.player.audio.SoundfieldEngine.updateNode(deviceId, x, y, role, gain, delayMs, dragging)
+}
+
+fun AppViewModel.applySoundfieldPreset(presetId: String) {
+    com.lxlia.player.audio.SoundfieldEngine.applyPreset(presetId)
+}
+
+fun AppViewModel.chimeSoundfieldNode(deviceId: String) {
+    com.lxlia.player.audio.SoundfieldEngine.triggerChime(deviceId, "locate", 80)
+    notify("已发送定位试音", 1500)
+}
+
+fun AppViewModel.respondSoundfieldInvite(accept: Boolean) {
+    com.lxlia.player.audio.SoundfieldEngine.respondInvite(accept)
+}
+
+fun AppViewModel.leaveSoundfieldSlave() {
+    com.lxlia.player.audio.SoundfieldEngine.leaveSlave()
+    notify("已退出声场节点模式", 1800)
+}
+
+fun AppViewModel.setSoundfieldSlaveGain(gain: Float) {
+    com.lxlia.player.audio.SoundfieldEngine.setSlaveGain(gain)
+}
+
+fun AppViewModel.saveSoundfieldRoomPreset(name: String) {
+    com.lxlia.player.audio.SoundfieldEngine.saveRoomPreset(name)
+    notify("已保存房间声场方案", 1800)
+}
+
+fun AppViewModel.deleteSoundfieldRoomPreset(id: String) {
+    com.lxlia.player.audio.SoundfieldEngine.deleteRoomPreset(id)
+}
+
+fun AppViewModel.applySoundfieldRoomPreset(id: String, name: String) {
+    val invited = com.lxlia.player.audio.SoundfieldEngine.applyRoomPreset(id)
+    pushSoundfieldPlaybackMeta(force = true)
+    notify("已恢复「$name」（邀请 $invited 台在线设备）", 2000)
+}
+
+fun AppViewModel.requestSoundfieldCalibration() {
+    if (soundfieldCalibrating) return
+    val granted = androidx.core.content.ContextCompat.checkSelfPermission(
+        app,
+        android.Manifest.permission.RECORD_AUDIO,
+    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    if (!granted) {
+        pendingSoundfieldCalibration = true
+        earMonitorPermissionRequest = System.nanoTime()
+        return
+    }
+    startSoundfieldCalibration()
+}
+
+internal fun AppViewModel.startSoundfieldCalibration() {
+    if (soundfieldCalibrating) return
+    soundfieldCalibrating = true
+    soundfieldCalStatus = "准备启动麦克风声学校准…"
+    viewModelScope.launch(Dispatchers.IO) {
+        val result = com.lxlia.player.audio.SoundfieldEngine.runAcousticCalibration { msg ->
+            viewModelScope.launch { soundfieldCalStatus = msg }
+        }
+        withContext(Dispatchers.Main) {
+            soundfieldCalibrating = false
+            val text = result.fold(
+                onSuccess = { it },
+                onFailure = { "校准失败：${it.message}" },
+            )
+            soundfieldCalStatus = text
+            notify(text, 2800)
+        }
     }
 }
 
@@ -1295,37 +1609,417 @@ fun AppViewModel.isSongInUserLibrary(song: Song?): Boolean {
     return playlists.any { pl -> pl.kind == "lx" && pl.songs.any { it.key == song.key } }
 }
 
-fun AppViewModel.dislikeCurrentSong() {
-    val song = selected ?: return
-    closeSheet()
-    if (song.key !in dislikedKeys) {
-        dislikedKeys = (listOf(song.key) + dislikedKeys).take(300)
+private fun AppViewModel.replaceSongInPlaylists(oldSong: Song, replacement: Song) {
+    var changed = false
+    val updatedPlaylists = playlists.map { pl ->
+        if (pl.kind != "lx" || pl.songs.none { it.key == oldSong.key }) {
+            pl
+        } else {
+            changed = true
+            val seen = mutableSetOf<String>()
+            val nextSongs = mutableListOf<Song>()
+            for (item in pl.songs) {
+                val cand = if (item.key == oldSong.key) replacement else item
+                if (seen.add(cand.key)) nextSongs.add(cand)
+            }
+            pl.copy(
+                songs = nextSongs,
+                songIds = nextSongs.map { it.key },
+                updatedAt = System.currentTimeMillis(),
+            )
+        }
+    }
+    if (changed) {
+        playlists = updatedPlaylists
+        openedPlaylist?.let { op ->
+            updatedPlaylists.firstOrNull { it.id == op.id }?.let { openedPlaylist = it }
+        }
         save()
+        scheduleAutoPlaylistSync()
+    }
+}
+
+/** 导入歌单（汽水/咪咕等）自动匹配到可播平台版本后，静默回写到歌单、队列与最近播放，下次播放秒开。 */
+fun AppViewModel.persistAutoMatchedSong(original: Song, matched: Song) {
+    if (original.key == matched.key) return
+    val merged = matched.copy(
+        coverUrl = matched.coverUrl.ifEmpty { original.coverUrl },
+        albumName = matched.albumName.ifEmpty { original.albumName },
+        durationMs = if (matched.durationMs > 0L) matched.durationMs else original.durationMs,
+    )
+    val qIdx = queue.indexOfFirst { it.key == original.key }
+    if (qIdx >= 0) {
+        val nextQueue = queue.toMutableList()
+        nextQueue[qIdx] = merged
+        queue = nextQueue
+        PlaybackController.replaceQueueSong(qIdx, original.key, merged)
+    }
+    if (selected?.key == original.key) {
+        selected = merged
+    }
+    if (recentSongs.any { it.key == original.key }) {
+        recentSongs = recentSongs.map { if (it.key == original.key) merged else it }.distinctBy { it.key }
+        store.saveRecentSongs(Song.listToJson(recentSongs))
+    }
+    replaceSongInPlaylists(original, merged)
+    if (merged.coverUrl.isEmpty()) hydrateCoversFor(listOf(merged))
+}
+
+fun AppViewModel.dislikedSongsCount(): Int {
+    val byId = dislikedKeys.count { ':' in it }
+    val byCanonical = dislikedKeys.count { '|' in it }
+    return maxOf(byId, byCanonical)
+}
+
+private fun AppViewModel.purgeHiddenFromFeedsAndRecent() {
+    val dislikedSet = dislikedKeys.toSet()
+    val blockedNorms = blockedArtists.map { com.lxlia.player.lx.HomeFeedApi.normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
+    val keep: (Song) -> Boolean = { !com.lxlia.player.lx.HomeFeedApi.isSongHidden(it, dislikedSet, blockedNorms) }
+
+    val nextRecent = recentSongs.filter(keep)
+    if (nextRecent.size != recentSongs.size) {
+        recentSongs = nextRecent
+        store.saveRecentSongs(Song.listToJson(nextRecent))
+        if (openedPlaylist?.kind == "recent") {
+            openedPlaylist = openedPlaylist?.copy(songs = nextRecent, songIds = nextRecent.map { it.key })
+        }
     }
     homeFeed?.let { feed ->
-        val disliked = dislikedKeys.toSet()
-        homeFeed = feed.copy(
-            forYou = feed.forYou.filterNot { it.key in disliked },
-            similar = feed.similar.filterNot { it.key in disliked },
-            newSongs = feed.newSongs.filterNot { it.key in disliked },
-            dailySongs = feed.dailySongs.filterNot { it.key in disliked },
-        )
+        val filtered = com.lxlia.player.lx.HomeFeedApi.filterFeed(feed, dislikedSet, blockedArtists)
+        homeFeed = filtered
+        store.saveHomeCache("all", filtered.toJson().toString())
     }
-    notify("已减少此类推荐", 1800)
-    if (queue.size > 1) {
-        val nextQueue = queue.filterNot { it.key == song.key }
-        val idx = queue.indexOfFirst { it.key == song.key }.coerceAtLeast(0)
-        val nextSong = nextQueue[idx % nextQueue.size]
-        playSong(nextSong, nextQueue)
-    } else {
-        PlaybackController.pause()
+    pendingHomeFeed?.let { pending ->
+        pendingHomeFeed = com.lxlia.player.lx.HomeFeedApi.filterFeed(pending, dislikedSet, blockedArtists)
     }
+    openedPlaylist?.let { op ->
+        if (op.id == "daily-30" || op.id.startsWith("similar-")) {
+            val kept = op.songs.filter(keep)
+            if (kept.size != op.songs.size) {
+                openedPlaylist = op.copy(songs = kept, songIds = kept.map { it.key })
+            }
+        }
+    }
+}
+
+fun AppViewModel.dislikeSong(song: Song, closeCurrentSheet: Boolean = false) {
+    if (closeCurrentSheet) closeSheet()
+    val canonical = com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(song)
+    val additions = listOf(song.key, canonical).filter { it.isNotEmpty() && it !in dislikedKeys }
+    if (additions.isNotEmpty()) {
+        dislikedKeys = (additions + dislikedKeys).distinct().take(600)
+    }
+    recordArtistHabit(song.singer, -2.5)
+    save()
+    purgeHiddenFromFeedsAndRecent()
+    roamPool.removeAll { it.key == song.key || com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(it) == canonical }
+    roamLastSong?.let { last ->
+        if (last.key == song.key || com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(last) == canonical) {
+            roamLastSong = null
+            roamLastPositionMs = 0L
+        }
+    }
+    notify("已屏蔽「${song.name}」，将不再向你推荐", 1800)
+    val cur = selected
+    val isCurrent = cur != null && (cur.key == song.key || com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(cur) == canonical)
+    if (isCurrent) {
+        if (roamMode) {
+            advanceRoam(1, skipHistory = true)
+            return
+        }
+        val nextQueue = queue.filterNot {
+            it.key == song.key || com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(it) == canonical
+        }
+        if (nextQueue.isNotEmpty()) {
+            val idx = queue.indexOfFirst { it.key == cur.key }.coerceAtLeast(0)
+            val nextSong = nextQueue[idx % nextQueue.size]
+            playSong(nextSong, nextQueue)
+        } else {
+            PlaybackController.pause()
+        }
+    }
+}
+
+fun AppViewModel.dislikeCurrentSong() {
+    val song = selected ?: return
+    dislikeSong(song, closeCurrentSheet = true)
 }
 
 fun AppViewModel.clearDislikedSongs() {
     dislikedKeys = emptyList()
     save()
     notify("已清空不感兴趣屏蔽列表", 1800)
+}
+
+fun AppViewModel.requestBlockArtistForSong(song: Song) {
+    if (showSheet) closeSheet()
+    val artists = com.lxlia.player.lx.HomeFeedApi.splitArtists(song.singer)
+    when {
+        artists.isEmpty() -> notify("当前歌曲没有可屏蔽的歌手信息", 1800)
+        artists.size == 1 -> blockArtist(artists[0])
+        else -> pendingBlockArtistSong = song
+    }
+}
+
+fun AppViewModel.blockArtist(artistName: String) {
+    val clean = artistName.trim()
+    val norm = com.lxlia.player.lx.HomeFeedApi.normArtistToken(clean)
+    if (clean.isEmpty() || norm.isEmpty()) return
+    val exists = blockedArtists.any { com.lxlia.player.lx.HomeFeedApi.normArtistToken(it) == norm }
+    if (!exists) {
+        blockedArtists = (listOf(clean) + blockedArtists).take(200)
+    }
+    recordArtistHabit(clean, -6.0)
+    save()
+    purgeHiddenFromFeedsAndRecent()
+    val blockedNorms = setOf(norm)
+    roamPool.removeAll { com.lxlia.player.lx.HomeFeedApi.isArtistBlocked(it.singer, blockedNorms) }
+    roamLastSong?.let { last ->
+        if (com.lxlia.player.lx.HomeFeedApi.isArtistBlocked(last.singer, blockedNorms)) {
+            roamLastSong = null
+            roamLastPositionMs = 0L
+        }
+    }
+    val cur = selected
+    if (cur != null && com.lxlia.player.lx.HomeFeedApi.isArtistBlocked(cur.singer, blockedNorms)) {
+        if (roamMode) {
+            notify("已屏蔽歌手「$clean」，将不再向你推荐", 2200)
+            advanceRoam(1, skipHistory = true)
+            return
+        }
+        val nextQueue = queue.filterNot { com.lxlia.player.lx.HomeFeedApi.isArtistBlocked(it.singer, blockedNorms) }
+        if (nextQueue.isNotEmpty()) {
+            val idx = queue.indexOfFirst { it.key == cur.key }.coerceAtLeast(0)
+            playSong(nextQueue[idx % nextQueue.size], nextQueue)
+        } else {
+            PlaybackController.pause()
+        }
+    }
+    notify("已屏蔽歌手「$clean」，将不再向你推荐", 2200)
+}
+
+fun AppViewModel.unblockArtist(artistName: String) {
+    val norm = com.lxlia.player.lx.HomeFeedApi.normArtistToken(artistName)
+    blockedArtists = blockedArtists.filterNot { com.lxlia.player.lx.HomeFeedApi.normArtistToken(it) == norm }
+    save()
+    if (blockedArtists.isEmpty()) blockedArtistsDialogOpen = false
+    notify("已取消屏蔽「$artistName」", 1800)
+}
+
+fun AppViewModel.clearBlockedArtists() {
+    blockedArtists = emptyList()
+    blockedArtistsDialogOpen = false
+    save()
+    notify("已清空屏蔽歌手列表", 1800)
+}
+
+private fun AppViewModel.buildRoamSeedSongs(): List<Song> {
+    val disliked = dislikedKeys.toSet()
+    val blockedNorms = blockedArtists.map { com.lxlia.player.lx.HomeFeedApi.normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
+    val out = mutableListOf<Song>()
+    val seen = mutableSetOf<String>()
+    fun addIfValid(song: Song) {
+        if (song.source == "local") return
+        if (com.lxlia.player.lx.HomeFeedApi.isSongHidden(song, disliked, blockedNorms)) return
+        val ck = com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(song).ifEmpty { song.key }
+        if (seen.add(ck)) out.add(song)
+    }
+    // 1. 当前正在播放与最近真实听歌优先（实时响应当下听歌心情）
+    selected?.let(::addIfValid)
+    recentSongs.take(4).forEach(::addIfValid)
+    // 2. 收藏与歌单按天 + 随心听批次动态轮换采样，避免每天永远锁死前几首老收藏
+    val favSongs = playlists.firstOrNull { it.isFavorite }?.songs.orEmpty()
+        .filter { it.source != "local" && !com.lxlia.player.lx.HomeFeedApi.isSongHidden(it, disliked, blockedNorms) }
+    if (favSongs.isNotEmpty()) {
+        val daySlot = (System.currentTimeMillis() / 86_400_000L).toInt()
+        val shift = Math.floorMod(daySlot * 3 + roamBatchSeed * 5, favSongs.size)
+        for (i in 0 until minOf(6, favSongs.size)) {
+            addIfValid(favSongs[(shift + i * 2) % favSongs.size])
+        }
+    }
+    // 3. 补充非收藏歌单与其余最近播放，扩大探索覆盖面
+    val extraPl = playlists.filterNot { it.isFavorite }.flatMap { it.songs.take(12) }
+    if (extraPl.isNotEmpty()) {
+        val shift = Math.floorMod((System.currentTimeMillis() / 3_600_000L).toInt() + roamBatchSeed * 3, extraPl.size)
+        for (i in 0 until minOf(3, extraPl.size)) addIfValid(extraPl[(shift + i) % extraPl.size])
+    }
+    recentSongs.drop(4).take(6).forEach(::addIfValid)
+    return out.take(12)
+}
+
+private fun AppViewModel.roamFallbackSongs(
+    excludeSet: Set<String>,
+    disliked: Set<String>,
+    blockedNorms: Set<String>,
+): List<Song> {
+    val feed = homeFeed
+    val out = mutableListOf<Song>()
+    val seen = excludeSet.toMutableSet()
+    fun push(list: List<Song>?, reason: String) {
+        list?.forEach { s ->
+            if (com.lxlia.player.lx.HomeFeedApi.isSongHidden(s, disliked, blockedNorms)) return@forEach
+            val ck = com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(s).ifEmpty { s.key }
+            if (s.key in seen || ck in seen) return@forEach
+            seen.add(s.key)
+            seen.add(ck)
+            if (s.key !in roamReasons) roamReasons[s.key] = reason
+            out.add(s)
+        }
+    }
+    push(feed?.forYou, "猜你喜欢")
+    push(feed?.dailySongs, "每日推荐")
+    push(feed?.newSongs, "新歌探索")
+    push(playlists.firstOrNull { it.isFavorite }?.songs, "常听收藏")
+    return out
+}
+
+private suspend fun AppViewModel.fetchRoamPoolSuspended(resetSeen: Boolean) {
+    if (roamLoading) return
+    roamLoading = true
+    val token = ++roamToken
+    try {
+        if (resetSeen) {
+            roamSeenKeys.clear()
+            selected?.let { cur ->
+                val ck = com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(cur)
+                if (ck.isNotEmpty()) roamSeenKeys.add(ck)
+                roamSeenKeys.add(cur.key)
+            }
+        }
+        val disliked = dislikedKeys.toSet()
+        val blockedNorms = blockedArtists.map { com.lxlia.player.lx.HomeFeedApi.normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
+        val excludeSet = mutableSetOf<String>()
+        excludeSet.addAll(loadLiveRecExclusions(includeHomeShown = false))
+        excludeSet.addAll(roamSeenKeys)
+        roamPool.forEach { s ->
+            excludeSet.add(s.key)
+            com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(s).takeIf { it.isNotEmpty() }?.let(excludeSet::add)
+        }
+        selected?.let { cur ->
+            excludeSet.add(cur.key)
+            com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(cur).takeIf { it.isNotEmpty() }?.let(excludeSet::add)
+        }
+        val seeds = buildRoamSeedSongs()
+        val liveBatchSeed = (++roamBatchSeed) + ((System.currentTimeMillis() / 3_600_000L).toInt() and 0xFFFF)
+        val batch = runCatching {
+            com.lxlia.player.lx.HomeFeedApi.fetchRoamBatch(
+                host = host,
+                seedSongs = seeds,
+                excludeKeys = excludeSet.take(400),
+                dislikedKeys = disliked,
+                blockedArtists = blockedArtists,
+                artistHabitScores = currentArtistHabitScores(),
+                batchSeed = liveBatchSeed,
+                limit = 20,
+            )
+        }.getOrNull()
+        if (token != roamToken) return
+        val rawSongs = if (batch != null && batch.songs.isNotEmpty()) {
+            batch.reasons.forEach { (k, v) -> roamReasons[k] = v }
+            batch.songs
+        } else {
+            roamFallbackSongs(excludeSet, disliked, blockedNorms)
+        }
+        val localSeen = excludeSet.toMutableSet()
+        val additions = mutableListOf<Song>()
+        for (s in rawSongs) {
+            if (com.lxlia.player.lx.HomeFeedApi.isSongHidden(s, disliked, blockedNorms)) continue
+            val ck = com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(s)
+            if (s.key in localSeen || (ck.isNotEmpty() && ck in localSeen)) continue
+            localSeen.add(s.key)
+            if (ck.isNotEmpty()) localSeen.add(ck)
+            additions.add(s)
+        }
+        if (additions.isNotEmpty()) {
+            roamPool.addAll(additions)
+            recordRoamSeenSongs(additions)
+            while (roamPool.size > 60) roamPool.removeAt(roamPool.lastIndex)
+            hydrateCoversFor(additions.take(12))
+        }
+    } finally {
+        if (token == roamToken) roamLoading = false
+    }
+}
+
+fun AppViewModel.ensureRoamPool() {
+    if (!roamMode || roamLoading || roamPool.size >= 8) return
+    viewModelScope.launch { fetchRoamPoolSuspended(resetSeen = false) }
+}
+
+fun AppViewModel.advanceRoam(step: Int, completed: Boolean = false, skipHistory: Boolean = false) {
+    if (completed) flushListenHabit(completed = true)
+    if (step < 0) {
+        if (roamHistory.isEmpty()) {
+            notify("已经是随心听第一首了", 1600)
+            return
+        }
+        val prev = roamHistory.removeAt(roamHistory.lastIndex)
+        selected?.let { cur -> roamPool.add(0, cur) }
+        playSong(prev, listOf(prev), autoPlay = true, preserveRoam = true)
+        return
+    }
+    viewModelScope.launch {
+        val disliked = dislikedKeys.toSet()
+        val blockedNorms = blockedArtists.map { com.lxlia.player.lx.HomeFeedApi.normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
+        fun popValid(): Song? {
+            while (roamPool.isNotEmpty()) {
+                val cand = roamPool.removeAt(0)
+                if (!com.lxlia.player.lx.HomeFeedApi.isSongHidden(cand, disliked, blockedNorms)) return cand
+            }
+            return null
+        }
+        var next = popValid()
+        if (next == null) {
+            fetchRoamPoolSuspended(resetSeen = false)
+            next = popValid()
+        }
+        if (next == null) {
+            fetchRoamPoolSuspended(resetSeen = true)
+            next = popValid()
+        }
+        if (next == null) {
+            notify("暂时没有获取到新的随心听推荐，请检查网络后重试", 2200)
+            return@launch
+        }
+        if (!skipHistory) {
+            selected?.let { cur ->
+                roamHistory.add(cur)
+                while (roamHistory.size > 80) roamHistory.removeAt(0)
+            }
+        }
+        val ck = com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(next)
+        if (ck.isNotEmpty() && ck !in roamSeenKeys) roamSeenKeys.add(ck)
+        if (next.key !in roamSeenKeys) roamSeenKeys.add(next.key)
+        if (roamSeenKeys.size > 400) {
+            val drop = roamSeenKeys.size - 300
+            repeat(drop) { roamSeenKeys.removeAt(0) }
+        }
+        playSong(next, listOf(next), autoPlay = true, preserveRoam = true)
+        ensureRoamPool()
+    }
+}
+
+fun AppViewModel.startRoamMode(forceNext: Boolean = false) {
+    val wasRoam = roamMode
+    roamMode = true
+    if (wasRoam && selected != null && !forceNext) {
+        if (!playing && !resolving) togglePlayback()
+        ensureRoamPool()
+        return
+    }
+    if (!forceNext && roamLastSong != null) {
+        val resumeSong = roamLastSong!!
+        val disliked = dislikedKeys.toSet()
+        val blockedNorms = blockedArtists.map { com.lxlia.player.lx.HomeFeedApi.normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
+        if (!com.lxlia.player.lx.HomeFeedApi.isSongHidden(resumeSong, disliked, blockedNorms)) {
+            playSong(resumeSong, listOf(resumeSong), startMs = roamLastPositionMs.coerceAtLeast(0L), autoPlay = true, preserveRoam = true)
+            ensureRoamPool()
+            return
+        }
+        roamLastSong = null
+        roamLastPositionMs = 0L
+    }
+    advanceRoam(1, skipHistory = !wasRoam)
 }
 
 fun AppViewModel.setPlayPauseFadeEnabled(enabled: Boolean) {
@@ -1404,6 +2098,7 @@ fun AppViewModel.openSimilarSongs() {
     viewModelScope.launch {
         try {
             val disliked = dislikedKeys.toSet()
+            val blockedNorms = blockedArtists.map { com.lxlia.player.lx.HomeFeedApi.normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
             val found = mutableListOf<Song>()
             runCatching {
                 val raw = engine.catalogue("similar-songs", song.toJson().toString())
@@ -1411,7 +2106,7 @@ fun AppViewModel.openSimilarSongs() {
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
                         Song.fromJson(arr.optJSONObject(i))?.let { cand ->
-                            if (cand.key != song.key && cand.key !in disliked) found.add(cand)
+                            if (cand.key != song.key && !com.lxlia.player.lx.HomeFeedApi.isSongHidden(cand, disliked, blockedNorms)) found.add(cand)
                         }
                     }
                 }
@@ -1424,7 +2119,7 @@ fun AppViewModel.openSimilarSongs() {
                 val seen = found.map { it.key }.toMutableSet()
                 seen.add(song.key)
                 searchRes.forEach { cand ->
-                    if (cand.key !in disliked && seen.add(cand.key)) found.add(cand)
+                    if (!com.lxlia.player.lx.HomeFeedApi.isSongHidden(cand, disliked, blockedNorms) && seen.add(cand.key)) found.add(cand)
                 }
             }
             openedFeedLoading = false

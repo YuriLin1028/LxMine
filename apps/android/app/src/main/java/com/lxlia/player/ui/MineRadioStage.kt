@@ -204,7 +204,9 @@ fun MineRadioStage(
                 data.put("cover", app.server.coverProxy(song.coverUrl))
                 data.put("bgImage", bgImage)
                 data.put("bgOpacity", bgOpacity.coerceIn(0f, 1f).toDouble())
-                data.put("duration", duration)
+                val lastLyricMs = lines.lastOrNull()?.timeMs ?: 0L
+                val effectiveDuration = maxOf(duration, if (lastLyricMs > 0L) lastLyricMs + 5000L else 0L)
+                data.put("duration", effectiveDuration)
                 data.put("lyricOffset", lyricOffset)
                 data.put("lyricScale", lyricScale.coerceIn(0.55f, 1.50f).toDouble())
                 data.put("lyricLineSpacing", lyricLineSpacing.coerceIn(0.85f, 1.80f).toDouble())
@@ -215,14 +217,14 @@ fun MineRadioStage(
                 data.put("positionMs", clockPosMs)
                 data.put("playing", playing)
                 lastPushKey = metaSig
-                target.evaluateJavascript("window.lxmineStage?.metadata(${data})", null)
+                runCatching { target.evaluateJavascript("window.lxmineStage?.metadata(${data})", null) }
             }
         }
         if (clock) {
             val clockJson = JSONObject().put("positionMs", clockPosMs).put("playing", playing)
-            target.evaluateJavascript(stageBridgeCall("clock", clockJson), null)
+            runCatching { target.evaluateJavascript(stageBridgeCall("clock", clockJson), null) }
         }
-        target.evaluateJavascript(stageBridgeCall("presentation", JSONObject().put("visible", visible).put("detail", visible && seekable)), null)
+        runCatching { target.evaluateJavascript(stageBridgeCall("presentation", JSONObject().put("visible", visible).put("detail", visible && seekable)), null) }
     }
     // WebView callbacks outlive their factory composition. They must send the
     // current presentation/metadata when a cached page finishes loading late.
@@ -239,7 +241,7 @@ fun MineRadioStage(
         val view = webView ?: return@LaunchedEffect
         if (!ready || !visible) return@LaunchedEffect
         val insetsJson = JSONObject().put("topInset", topInset).put("bottomInset", bottomInset)
-        view.evaluateJavascript("window.lxmineStage?.setInsets?.($insetsJson)", null)
+        runCatching { view.evaluateJavascript("window.lxmineStage?.setInsets?.($insetsJson)", null) }
     }
     var lastClockAt by remember { mutableLongStateOf(0L) }
     LaunchedEffect(ready, visible, playing) {
@@ -264,10 +266,10 @@ fun MineRadioStage(
         val visibility = if (visible) android.view.View.VISIBLE else android.view.View.INVISIBLE
         if (view.visibility != visibility) view.visibility = visibility
         if (visible) {
-            view.onResume()
+            runCatching { view.onResume() }
             push(view, metadata = true, clock = true)
         } else {
-            view.evaluateJavascript("window.lxmineStage?.presentation({visible:false,detail:false})", null)
+            runCatching { view.evaluateJavascript("window.lxmineStage?.presentation({visible:false,detail:false})", null) }
             delay(180)
             if (!visibleState.value) runCatching { view.onPause() }
         }
@@ -275,8 +277,8 @@ fun MineRadioStage(
     LaunchedEffect(visible, seekable, playing, plain, webView) {
         val view = webView ?: return@LaunchedEffect
         if (android.os.Build.VERSION.SDK_INT >= 35) {
-            // 播放态请求高刷新率（120Hz），暂停或隐藏态交还系统 VRR 节能降频。
-            view.requestedFrameRate = if (visible && seekable && playing && !plain) android.view.View.REQUESTED_FRAME_RATE_CATEGORY_HIGH else 0f
+            // 让 Android WebView 交由系统按 60fps 稳帧调度，避免 WebGL 与原生 120Hz Compose UI 互相争抢 GPU 合成预算。
+            view.requestedFrameRate = if (visible && seekable && playing && !plain) 60f else 0f
         }
     }
     LaunchedEffect(backgroundBlur, webView) {
@@ -287,18 +289,24 @@ fun MineRadioStage(
         val view = webView ?: return@LaunchedEffect
         if (!ready || !visible || !seekable || !playing || plain) return@LaunchedEffect
         var lastSequence = -1L
+        val flags = android.util.Base64.NO_WRAP
         while (true) {
             val frame = PlaybackController.spectrumFrame()
             if (frame != null && frame.sequence != lastSequence) {
                 lastSequence = frame.sequence
-                val flags = android.util.Base64.NO_WRAP
-                val data = JSONObject().put("sampleRate", frame.sampleRate)
-                    .put("positionMs", frame.positionUs / 1000)
-                    .put("frequency", android.util.Base64.encodeToString(frame.frequency, flags))
-                    .put("waveform", android.util.Base64.encodeToString(frame.waveform, flags))
-                view.evaluateJavascript(stageBridgeCall("spectrum", data), null)
+                // 将 Base64 + JSON 序列化移出主线程，并按 20Hz 注入，消除主线程 JNI/V8 掉帧。
+                val script = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    val data = JSONObject().put("sampleRate", frame.sampleRate)
+                        .put("positionMs", frame.positionUs / 1000)
+                        .put("frequency", android.util.Base64.encodeToString(frame.frequency, flags))
+                        .put("waveform", android.util.Base64.encodeToString(frame.waveform, flags))
+                    stageBridgeCall("spectrum", data)
+                }
+                if (visibleState.value) {
+                    runCatching { view.evaluateJavascript(script, null) }
+                }
             }
-            delay(36)
+            delay(50)
         }
     }
 
@@ -339,7 +347,8 @@ fun MineRadioStage(
                             if (visibleState.value) {
                                 latestPush.value(view, true, true)
                             } else {
-                                view?.evaluateJavascript("window.lxmineStage?.presentation({visible:false,detail:false})", null)
+                                runCatching { view?.evaluateJavascript("window.lxmineStage?.presentation({visible:false,detail:false})", null) }
+                                runCatching { view?.onPause() }
                             }
                             // 诊断只在播放状态/进度跳变时采集，避免首页滚动时持续写盘。
                             view?.evaluateJavascript(
@@ -373,9 +382,11 @@ fun MineRadioStage(
                 }
             },
             onRelease = { view ->
-                view.stopLoading()
-                view.removeJavascriptInterface("__lxmineNative")
-                view.destroy()
+                runCatching {
+                    view.stopLoading()
+                    view.removeJavascriptInterface("__lxmineNative")
+                    view.destroy()
+                }
             },
             update = { view ->
                 val visibility = if (visible) android.view.View.VISIBLE else android.view.View.INVISIBLE

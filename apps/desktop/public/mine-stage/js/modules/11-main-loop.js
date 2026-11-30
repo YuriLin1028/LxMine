@@ -125,15 +125,16 @@ function getAdaptiveRenderFps(now) {
   if (isDeepBackgroundMode()) return 1;
   if (window.__lxmineStagePresentation && !window.__lxmineStagePresentation.detail) return 6;
   if (isLxMineDetailStageVisible()) {
+    var androidWebViewStage = typeof IS_ANDROID_NATIVE_STAGE !== 'undefined' && IS_ANDROID_NATIVE_STAGE;
     if (isParentUiOverlayAnimating(now)) return 60;
     if (playing || (typeof isRenderInteractionActive === 'function' && isRenderInteractionActive(now))) {
       stagePausedSince = 0;
-      return 0;
+      return androidWebViewStage ? 60 : 0;
     }
     if (!stagePausedSince) stagePausedSince = Number(now) || performance.now();
     // Only drop to 30fps after genuinely paused >2.5s; keep full VSync during track switch/buffering.
     if (((Number(now) || performance.now()) - stagePausedSince) > 2500) return 30;
-    return 0;
+    return androidWebViewStage ? 60 : 0;
   }
   var mode = (typeof normalizeForegroundFpsMode === 'function') ? normalizeForegroundFpsMode(fx && fx.foregroundFpsMode) : 'adaptive';
   var fixedFps = (typeof foregroundFixedFpsForMode === 'function') ? foregroundFixedFpsForMode(mode) : null;

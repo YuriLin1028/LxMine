@@ -47,6 +47,7 @@ class LxEngine(private val host: LxHost) {
     var onMessage: ((String) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
     var onPersist: (() -> Unit)? = null
+    var onTrackAutoMatched: ((Song, Song) -> Unit)? = null
 
     fun restore(sources: List<SyncSourcePayload>, activeId: String, quality: String) {
         this.sources = sources
@@ -171,7 +172,10 @@ class LxEngine(private val host: LxHost) {
         } else {
             urlCache.remove(cacheKey)
         }
-        val resolved = resolveIdentity(song)
+        // 导入的汽水/咪咕等非主流平台曲目及声场远程本地曲目/无ID曲目直接交由 race-music-url 全源并发跨平台竞速。
+        val isAutoCross = song.source == "qishui" || song.source == "mg" || song.source == "local" || song.id.startsWith("sf-")
+        val resolved = if (isAutoCross) song else runCatching { resolveIdentity(song) }.getOrDefault(song)
+        val effectivePreferCross = preferCrossPlatform || isAutoCross || resolved.source == "qishui" || resolved.source == "mg"
         val payload = JSONObject()
             .put("sources", org.json.JSONArray().apply {
                 for (src in sources) {
@@ -194,7 +198,7 @@ class LxEngine(private val host: LxHost) {
             .put("excludeUrls", org.json.JSONArray(excludeUrls))
             .put("raceAll", raceAll)
             .put("forceResolve", forceResolve)
-            .put("preferCrossPlatform", preferCrossPlatform)
+            .put("preferCrossPlatform", effectivePreferCross)
         try {
             val raw = host.catalogue("race-music-url", payload.toString())
             val obj = JSONObject(raw)
@@ -203,19 +207,30 @@ class LxEngine(private val host: LxHost) {
                 val winnerId = obj.optString("sourceId", "")
                 val winnerName = obj.optString("sourceName", "")
                 val switched = obj.optBoolean("switched", false)
+                val matchedJson = obj.optJSONObject("matchedSong")
+                val matchedSong = matchedJson?.let { Song.fromJson(it) }
                 lastWinnerSourceId = winnerId
                 urlCache[cacheKey] = Triple(url, winnerId, System.currentTimeMillis())
                 if (urlCache.size > 80) {
                     val oldest = urlCache.entries.minByOrNull { it.value.third }?.key
                     if (oldest != null) urlCache.remove(oldest)
                 }
+                if (matchedSong != null && matchedSong.key != song.key) {
+                    withContext(Dispatchers.Main) {
+                        onTrackAutoMatched?.invoke(song, matchedSong)
+                    }
+                }
                 if (!silent && winnerId.isNotEmpty() && winnerId != activeId) {
                     activeId = winnerId
-                    onSourcesChanged?.invoke()
-                    onPersist?.invoke()
+                    withContext(Dispatchers.Main) {
+                        onSourcesChanged?.invoke()
+                        onPersist?.invoke()
+                    }
                 }
                 if (!silent && switched && winnerName.isNotEmpty()) {
-                    onMessage?.invoke("已自动切换至「$winnerName」")
+                    withContext(Dispatchers.Main) {
+                        onMessage?.invoke("已自动切换至「$winnerName」")
+                    }
                 }
                 return@withContext url
             }
@@ -460,10 +475,12 @@ class LxEngine(private val host: LxHost) {
     }
 
     suspend fun resolveIdentity(song: Song): Song {
-        if (song.source != "qishui") return song
-        val input = song.toJson().put("matchSources", org.json.JSONArray(host.supportedSources("musicUrl")))
-        return Song.fromJson(JSONObject(host.catalogue("match-song", input.toString())))
-            ?: throw IllegalStateException("汽水歌曲信息不完整")
+        if (song.source != "qishui" && song.source != "mg") return song
+        val supported = host.supportedSources("musicUrl").ifEmpty { listOf("wy", "tx", "kg", "kw") }
+        val input = song.toJson().put("matchSources", org.json.JSONArray(supported))
+        return runCatching {
+            Song.fromJson(JSONObject(host.catalogue("match-song", input.toString())))
+        }.getOrNull() ?: song
     }
 
     suspend fun catalogue(operation: String, paramsJson: String): String = withContext(Dispatchers.IO) {

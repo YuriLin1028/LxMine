@@ -1,6 +1,6 @@
 import { socket } from '@kit.NetworkKit';
 import { buffer } from '@kit.ArkTS';
-import { PullSyncRequest } from './LanDiscovery';
+import { PullSyncRequest, AnnounceMessage } from './LanDiscovery';
 import { LanPushResponse, PeerSummary, IntroducedPeer } from './LanSyncClient';
 
 // 鸿蒙端局域网同步接收端：最小 HTTP 服务（TCPSocketServer）。
@@ -157,6 +157,7 @@ export class LanSyncServer {
   private verifyTrustHandler: ((peerId: string, token: string) => boolean) | null = null;
   private vouchHandler: ((voucherId: string, introduced: IntroducedPeer) => VouchHandlerReply) | null = null;
   private unpairHandler: ((peerId: string) => void) | null = null;
+  private peerAnnounceHandler: ((peer: AnnounceMessage, remoteAddress: string) => void) | null = null;
   private autoSyncEnabled: boolean = false;
   private queue: SyncIncoming[] = [];
   private connections: Map<number, socket.TCPSocketConnection> = new Map();
@@ -168,6 +169,7 @@ export class LanSyncServer {
   setVerifyTrust(handler: (peerId: string, token: string) => boolean): void { this.verifyTrustHandler = handler; }
   onAcceptVouch(handler: (voucherId: string, introduced: IntroducedPeer) => VouchHandlerReply): void { this.vouchHandler = handler; }
   onUnpair(handler: (peerId: string) => void): void { this.unpairHandler = handler; }
+  onPeerAnnounce(handler: (peer: AnnounceMessage, remoteAddress: string) => void): void { this.peerAnnounceHandler = handler; }
   onAutoPlaylists(handler: (peerId: string, peerName: string, peerDigest: string, playlistsJson: string) => AutoSyncServerReply): void { this.autoPlaylistHandler = handler; }
 
   private isTrusted(peerId: string, token: string): boolean {
@@ -261,7 +263,7 @@ export class LanSyncServer {
     for (const connection of this.connections.values()) { connection.close().catch(() => {}); }
     this.connections.clear();
     if (this.server) {
-      await this.server.close();
+      await this.server.close().catch(() => {});
       this.server = null;
     }
   }
@@ -398,6 +400,10 @@ export class LanSyncServer {
     }
     if (head.method === 'GET' && head.path === '/lxlia-sync/ping') {
       this.reply(conn, 200, JSON.stringify({ protocol: PROTOCOL, id: this.deviceId, name: this.deviceName, platform: 'harmony', port: this.port }));
+      return;
+    }
+    if (head.method === 'POST' && head.path === '/lxlia-sync/announce') {
+      this.handlePeerAnnounce(conn, body);
       return;
     }
     if (head.method === 'POST' && head.path === '/lxlia-sync/pair') {
@@ -601,6 +607,41 @@ export class LanSyncServer {
       const err: VouchReplyPayload = { accepted: false, code: 'INVALID' };
       this.reply(conn, 400, JSON.stringify(err));
     }
+  }
+
+  private handlePeerAnnounce(conn: socket.TCPSocketConnection, body: string): void {
+    let parsed: AnnounceMessage;
+    try {
+      parsed = JSON.parse(body) as AnnounceMessage;
+    } catch (_) {
+      this.reply(conn, 400, '{"ok":false}');
+      return;
+    }
+    conn.getRemoteAddress().then((addr: socket.NetAddress) => {
+      const ip = (addr?.address ?? '').replace(/^::ffff:/, '').trim();
+      if (ip && parsed.protocol === PROTOCOL && parsed.id && parsed.id !== this.deviceId && parsed.port) {
+        this.peerAnnounceHandler?.(parsed, ip);
+      }
+      this.reply(conn, 200, JSON.stringify({
+        protocol: PROTOCOL,
+        type: 'announce',
+        id: this.deviceId,
+        name: this.deviceName,
+        platform: 'harmony',
+        port: this.port,
+        autoSyncPlaylists: this.autoSyncEnabled,
+      }));
+    }).catch(() => {
+      this.reply(conn, 200, JSON.stringify({
+        protocol: PROTOCOL,
+        type: 'announce',
+        id: this.deviceId,
+        name: this.deviceName,
+        platform: 'harmony',
+        port: this.port,
+        autoSyncPlaylists: this.autoSyncEnabled,
+      }));
+    });
   }
 
   private handleUnpair(conn: socket.TCPSocketConnection, body: string): void {

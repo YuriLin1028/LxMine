@@ -46,6 +46,7 @@ class LxMineApp : Application(), ImageLoaderFactory {
 
         localMusic.initialize()
         downloads.initialize()
+        PlaybackController.attachContext(this)
 
         PlaybackController.urlResolver = { song -> engine.resolveUrl(song) }
         PlaybackController.currentResolvedSourceIdProvider = {

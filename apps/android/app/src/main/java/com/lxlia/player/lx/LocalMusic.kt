@@ -53,13 +53,25 @@ private data class LocalMetadata(
  */
 class LocalMusic(private val context: Context) {
     private val dir: File = File(context.filesDir, "LocalMusic").apply { if (!exists()) mkdirs() }
+    private val lock = Any()
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var items: MutableList<LocalTrack> = mutableListOf()
 
     var onChange: (List<Song>) -> Unit = {}
     var onError: (String) -> Unit = {}
 
+    private fun postChange(list: List<Song>) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) onChange(list)
+        else mainHandler.post { onChange(list) }
+    }
+
+    private fun postError(message: String) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) onError(message)
+        else mainHandler.post { onError(message) }
+    }
+
     fun initialize() {
-        items = try {
+        val loaded = try {
             val saved = File(dir, "index.json").takeIf { it.isFile }?.readText().orEmpty()
             if (saved.isEmpty()) mutableListOf() else {
                 val array = JSONArray(saved)
@@ -68,38 +80,44 @@ class LocalMusic(private val context: Context) {
         } catch (_: Exception) {
             mutableListOf()
         }
-        onChange(songs())
+        val snapshot = synchronized(lock) {
+            items = loaded
+            items.map { it.song }
+        }
+        postChange(snapshot)
     }
 
-    fun songs(): List<Song> = items.map { it.song }
+    fun songs(): List<Song> = synchronized(lock) { items.map { it.song } }
 
     fun pathFor(song: Song): String {
-        val item = items.firstOrNull { it.song.key == song.key } ?: return ""
+        val item = synchronized(lock) { items.firstOrNull { it.song.key == song.key } } ?: return ""
         return if (File(item.path).exists()) item.path else ""
     }
 
-    fun lyricFor(song: Song): String = items.firstOrNull { it.song.key == song.key }?.lyric.orEmpty()
+    fun lyricFor(song: Song): String = synchronized(lock) { items.firstOrNull { it.song.key == song.key }?.lyric.orEmpty() }
 
     /** 软件内下载完成的歌曲自动并入本地音乐；只登记路径，不重复复制文件。 */
     fun adoptDownloads(downloads: List<DownloadTrack>) {
         var changed = false
-        for (download in downloads) {
-            val path = download.path
-            if (path.isEmpty() || !File(path).exists()) continue
-            if (items.any { it.song.key == download.song.key }) continue
-            items.add(
-                LocalTrack(
-                    song = download.song,
-                    path = path,
-                    sourceUri = "download:${download.song.key}",
-                    addedAt = System.currentTimeMillis(),
+        synchronized(lock) {
+            for (download in downloads) {
+                val path = download.path
+                if (path.isEmpty() || !File(path).exists()) continue
+                if (items.any { it.song.key == download.song.key }) continue
+                items.add(
+                    LocalTrack(
+                        song = download.song,
+                        path = path,
+                        sourceUri = "download:${download.song.key}",
+                        addedAt = System.currentTimeMillis(),
+                    )
                 )
-            )
-            changed = true
+                changed = true
+            }
         }
         if (changed) {
             persist()
-            onChange(songs())
+            postChange(songs())
         }
     }
 
@@ -107,13 +125,16 @@ class LocalMusic(private val context: Context) {
         val targetSet = paths.filter { it.isNotEmpty() }.toSet()
         val targetKeySet = songKeys.filter { it.isNotEmpty() }.toSet()
         if (targetSet.isEmpty() && targetKeySet.isEmpty()) return
-        val before = items.size
-        items.removeAll { item ->
-            item.path in targetSet || (targetKeySet.isNotEmpty() && item.sourceUri.startsWith("download:") && item.song.key in targetKeySet)
+        val changed = synchronized(lock) {
+            val before = items.size
+            items.removeAll { item ->
+                item.path in targetSet || (targetKeySet.isNotEmpty() && item.sourceUri.startsWith("download:") && item.song.key in targetKeySet)
+            }
+            items.size != before
         }
-        if (items.size != before) {
+        if (changed) {
             persist()
-            onChange(songs())
+            postChange(songs())
         }
     }
 
@@ -122,7 +143,8 @@ class LocalMusic(private val context: Context) {
         var added = 0
         uris.forEachIndexed { index, uri ->
             val uriText = uri.toString()
-            if (items.any { it.sourceUri == uriText }) return@forEachIndexed
+            val exists = synchronized(lock) { items.any { it.sourceUri == uriText } }
+            if (exists) return@forEachIndexed
             val rawName = resolveDisplayName(uri) ?: "本地音频 ${index + 1}"
             val extension = Regex("\\.([a-z0-9]{2,5})$", RegexOption.IGNORE_CASE).find(rawName)?.groupValues?.get(1)?.lowercase() ?: "mp3"
             val id = "local-${System.currentTimeMillis()}-$index-${(0..1_000_000).random().toString(36)}"
@@ -132,7 +154,7 @@ class LocalMusic(private val context: Context) {
                     FileOutputStream(destination).use { output -> input.copyTo(output) }
                 } ?: throw IllegalStateException("无法读取所选文件")
             } catch (error: Throwable) {
-                onError("添加「${rawName}」失败：${error.message}")
+                postError("添加「${rawName}」失败：${error.message}")
                 destination.delete()
                 return@forEachIndexed
             }
@@ -150,11 +172,14 @@ class LocalMusic(private val context: Context) {
                 qualitys = listOf("local"),
                 coverUrl = metadata.coverUrl,
             )
-            items.add(LocalTrack(song, destination.absolutePath, uriText, System.currentTimeMillis(), lyric))
+            synchronized(lock) {
+                items.add(LocalTrack(song, destination.absolutePath, uriText, System.currentTimeMillis(), lyric))
+            }
             added++
         }
         if (added > 0) persist()
-        withContext(Dispatchers.Main) { onChange(songs()) }
+        val snapshot = songs()
+        withContext(Dispatchers.Main) { onChange(snapshot) }
         added
     }
 
@@ -177,7 +202,7 @@ class LocalMusic(private val context: Context) {
                     uris.add(Uri.withAppendedPath(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id.toString()))
                 }
             }
-        }.onFailure { onError("识别本地音频失败：${it.message}") }
+        }.onFailure { postError("识别本地音频失败：${it.message}") }
         return uris
     }
 
@@ -220,11 +245,12 @@ class LocalMusic(private val context: Context) {
 
     private fun persist() {
         try {
+            val snapshot = synchronized(lock) { items.toList() }
             val temporary = File(dir, "index.json.tmp")
-            temporary.writeText(JSONArray().apply { items.forEach { put(it.toJson()) } }.toString())
+            temporary.writeText(JSONArray().apply { snapshot.forEach { put(it.toJson()) } }.toString())
             temporary.renameTo(File(dir, "index.json"))
         } catch (error: Throwable) {
-            onError("本地音乐索引保存失败：${error.message}")
+            postError("本地音乐索引保存失败：${error.message}")
         }
     }
 

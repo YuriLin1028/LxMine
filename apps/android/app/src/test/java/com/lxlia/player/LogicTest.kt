@@ -229,7 +229,8 @@ class LogicTest {
             song("6", "纯伴奏", "未知歌手"),
         )
         val topArtists = HomeFeedApi.extractTopTasteArtists(listOf(fav), recent, maxArtists = 3)
-        assertEquals(listOf("周杰伦", "邓紫棋", "林俊杰"), topArtists)
+        // 新版实时权重：最近实听 + 收藏的歌手权重高于纯静态历史收藏，且自动过滤「未知歌手」
+        assertEquals(listOf("邓紫棋", "周杰伦", "林俊杰"), topArtists)
 
         val base = (1..25).map { song("b-$it", "新歌$it", "歌手$it") }
         val personal = (1..15).map { song("p-$it", "定制$it", "周杰伦") }
@@ -238,8 +239,62 @@ class LogicTest {
         assertTrue(blended.any { it.id.startsWith("p-") })
         assertTrue(blended.any { it.id.startsWith("b-") })
 
-        val rotated = HomeFeedApi.extractTopTasteArtists(listOf(fav), recent, maxArtists = 2, seedOffset = 1)
-        assertEquals(listOf("邓紫棋", "林俊杰"), rotated)
+        val slotA = HomeFeedApi.extractTopTasteArtists(listOf(fav), recent, maxArtists = 2, seedOffset = 0)
+        val slotB = HomeFeedApi.extractTopTasteArtists(listOf(fav), recent, maxArtists = 2, seedOffset = 1)
+        assertEquals(2, slotA.size)
+        assertEquals(2, slotB.size)
+        assertTrue(slotA != slotB)
+        assertTrue(slotA.all { it in setOf("邓紫棋", "周杰伦", "林俊杰") })
+        assertTrue(slotB.all { it in setOf("邓紫棋", "周杰伦", "林俊杰") })
+    }
+
+    @Test
+    fun soundfieldMathSpatialWeightsAndPacketRoundTrip() {
+        val left = com.lxlia.player.audio.SoundfieldMath.resolveSpatialWeights("auto", -0.7f, -0.2f, 1.0f)
+        assertEquals("L", left.badge)
+        assertTrue(left.ll > left.rr)
+
+        val sub = com.lxlia.player.audio.SoundfieldMath.resolveSpatialWeights("sub", 0f, 0.5f, 1.0f)
+        assertTrue(sub.subLowPass)
+        assertEquals("Sub", sub.badge)
+
+        val packet = ByteArray(com.lxlia.player.audio.SoundfieldMath.PCM_HEADER_BYTES + 1024)
+        com.lxlia.player.audio.SoundfieldMath.writePcmHeader(
+            packet = packet,
+            sessionHash = 0x12345678,
+            seq = 42,
+            playAtMasterMs = 1700000000123.0,
+            sampleRate = 48000,
+            channels = 2,
+            flags = 1,
+        )
+        assertTrue(packet.size < 1400)
+        val decoded = com.lxlia.player.audio.SoundfieldMath.decodePcm(packet, packet.size)
+        assertNotNull(decoded)
+        assertEquals(42, decoded!!.seq)
+        assertEquals(1700000000123.0, decoded.playAtMasterMs, 0.001)
+        assertEquals(1024, decoded.pcm.size)
+
+        val chirp = com.lxlia.player.audio.SoundfieldMath.generateChirpFloat(48000, "calibrate")
+        val rec = FloatArray(48000 / 2)
+        val insertAt = 9600 // 200ms
+        System.arraycopy(chirp, 0, rec, insertAt, chirp.size)
+        val det = com.lxlia.player.audio.SoundfieldMath.detectChirpArrival(rec, 48000, step = 4)
+        assertTrue(kotlin.math.abs(det.offsetMs - 200.0) <= 2.0)
+        assertTrue(det.snr > 3.0)
+
+        // v1.3.4 48kHz quadrature audio-quality probe verification
+        val probe = com.lxlia.player.audio.SoundfieldMath.generateProbePcmInt16(
+            com.lxlia.player.audio.SoundfieldMath.PCM_PACKET_FRAMES,
+            com.lxlia.player.audio.SoundfieldMath.DEFAULT_SAMPLE_RATE,
+            seq = 3,
+        )
+        val okCheck = com.lxlia.player.audio.SoundfieldMath.verifyProbePcmInt16(probe, 48000, 2, seq = 3)
+        assertTrue(okCheck.ok)
+        assertTrue(okCheck.correlation > 0.999)
+        assertTrue(okCheck.snrDb > 60.0)
+        assertFalse(com.lxlia.player.audio.SoundfieldMath.verifyProbePcmInt16(probe, 44100, 2, seq = 3).ok)
+        assertFalse(com.lxlia.player.audio.SoundfieldMath.verifyProbePcmInt16(ByteArray(probe.size), 48000, 2, seq = 3).ok)
     }
 
     @Test

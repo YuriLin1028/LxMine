@@ -203,6 +203,20 @@ fun PlayerMoreSheet(
                 chevron = true,
                 onClick = { vm.moreSubSheet = "音效" },
             )
+            // 7.5 自组声场（多设备空间声场）
+            MoreSheetItem(
+                icon = "ic_roam.svg",
+                title = "自组声场 Beta",
+                subtitle = "多台设备协同 2.0 / 2.1 / 环绕声场与校准",
+                trailing = vm.soundfieldSummary(),
+                accent = vm.soundfieldState.mode != "idle",
+                chevron = true,
+                onClick = {
+                    vm.openSubSheetFromSheet("更多") {
+                        vm.openSheet("自组声场")
+                    }
+                },
+            )
             // 8. 查看艺人
             MoreSheetItem(
                 icon = "ic_search.svg",
@@ -305,8 +319,17 @@ fun PlayerMoreSheet(
                 MoreSheetItem(
                     icon = "ic_close.svg",
                     title = "不感兴趣",
-                    subtitle = "减少相似推荐并立即切至下一首",
+                    subtitle = "永久隐藏此曲、减少相似推荐并立即切歌",
                     onClick = { vm.dislikeCurrentSong() },
+                )
+            }
+            // 12.5 屏蔽歌手
+            if (song != null && com.lxlia.player.lx.HomeFeedApi.splitArtists(song.singer).isNotEmpty()) {
+                MoreSheetItem(
+                    icon = "ic_close.svg",
+                    title = "屏蔽歌手",
+                    subtitle = "不再推荐 ${song.singer} 的歌曲，可在设置中恢复",
+                    onClick = { vm.requestBlockArtistForSong(song) },
                 )
             }
             // 13. 相似歌曲

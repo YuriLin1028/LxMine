@@ -21,7 +21,20 @@ async function read(key: string, fallback: string): Promise<string> {
 }
 export async function loadAppData(): Promise<AppData> {
   const snapshot = await read('appData', '');
-  if (snapshot) return JSON.parse(snapshot) as AppData;
+  if (snapshot) {
+    try {
+      const parsed = JSON.parse(snapshot) as AppData;
+      if (parsed && typeof parsed === 'object') {
+        return {
+          sourceScript: typeof parsed.sourceScript === 'string' ? parsed.sourceScript : '',
+          sourcesJson: typeof parsed.sourcesJson === 'string' ? parsed.sourcesJson : '[]',
+          activeSourceId: typeof parsed.activeSourceId === 'string' ? parsed.activeSourceId : '',
+          settingsJson: typeof parsed.settingsJson === 'string' ? parsed.settingsJson : '{}',
+          playlistsJson: typeof parsed.playlistsJson === 'string' ? parsed.playlistsJson : '[]',
+        };
+      }
+    } catch (_) {}
+  }
   return { sourceScript: await read('sourceScript', ''), sourcesJson: await read('sourcesJson', '[]'), activeSourceId: await read('activeSourceId', ''), settingsJson: await read('settingsJson', '{}'), playlistsJson: await read('playlistsJson', '[]') };
 }
 export async function saveAppData(data: AppData): Promise<void> {

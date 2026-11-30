@@ -89,6 +89,7 @@ fun DockLayer(
     searchOpen: Boolean,
     secondary: Boolean,
     detail: Boolean,
+    chromeVisible: Boolean = true,
     compact: Boolean,
     mode: String,
     positionMsProvider: () -> Long,
@@ -139,7 +140,7 @@ fun DockLayer(
         !detail && !collapsed && barHeight == 44f -> 32f
         else -> 38f
     }
-    val navWidth = if (split && !centered) 240f else dockWidth
+    val navWidth = if (split && !centered) 264f else dockWidth
     val navX = when {
         split && !centered -> 16f
         collapsed -> dockLeft
@@ -235,7 +236,7 @@ fun DockLayer(
                 ) {
                     DockCover(
                         song = song,
-                        playing = playing,
+                        playing = playing && chromeVisible,
                         size = coverSize,
                         positionMsProvider = positionMsProvider,
                         duration = duration,
@@ -389,7 +390,6 @@ private fun DockTimeline(
     stageDark: Boolean,
     onSeek: (Long) -> Unit,
 ) {
-    val positionMs = positionMsProvider()
     var scrubbing by remember(songKey) { mutableStateOf(false) }
     var seekValue by remember(songKey) { mutableStateOf(0f) }
     var holdTarget by remember(songKey) { mutableStateOf<Long?>(null) }
@@ -400,10 +400,16 @@ private fun DockTimeline(
             holdTarget = null
         }
     }
-    val displayPos: Long = when {
-        scrubbing -> seekValue.toLong()
-        holdTarget != null && kotlin.math.abs(positionMs - holdTarget!!) > 2000L -> holdTarget!!
-        else -> positionMs
+    val displayPosProvider: () -> Long = {
+        when {
+            scrubbing -> seekValue.toLong()
+            holdTarget != null && kotlin.math.abs(positionMsProvider() - holdTarget!!) > 2000L -> holdTarget!!
+            else -> positionMsProvider()
+        }
+    }
+    // 仅在秒数文本真正变化时触发一次轻量重组（1Hz），进度条绘制下沉到 Canvas DrawScope 零重组。
+    val displayTimeText by remember(songKey) {
+        androidx.compose.runtime.derivedStateOf { formatTime(displayPosProvider()) }
     }
     val adaptedFirst = remember(colorFirst, stageDark) { adaptProgressColor(colorFirst, stageDark) }
     val adaptedLast = remember(colorLast, stageDark) { adaptProgressColor(colorLast, stageDark) }
@@ -427,7 +433,7 @@ private fun DockTimeline(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(
-            formatTime(displayPos),
+            displayTimeText,
             fontSize = 11.sp,
             fontWeight = FontWeight.Medium,
             color = timeColor,
@@ -439,7 +445,7 @@ private fun DockTimeline(
         TimelineSlider(
             modifier = Modifier.weight(1f).height(34.dp),
             songKey = songKey,
-            value = displayPos,
+            valueProvider = displayPosProvider,
             duration = duration,
             enabled = enabled,
             colorFirst = adaptedFirst,
@@ -482,7 +488,7 @@ private fun DockTimeline(
 private fun TimelineSlider(
     modifier: Modifier = Modifier,
     songKey: String?,
-    value: Long,
+    valueProvider: () -> Long,
     duration: Long,
     enabled: Boolean,
     colorFirst: Color,
@@ -497,7 +503,6 @@ private fun TimelineSlider(
 ) {
     val density = androidx.compose.ui.platform.LocalDensity.current
     val total = maxOf(1L, duration)
-    val progress = (value.toFloat() / total).coerceIn(0f, 1f)
     val progressBrush = remember(colorFirst, colorLast) { Brush.horizontalGradient(listOf(colorFirst, colorLast)) }
     val currentOnScrubStart = androidx.compose.runtime.rememberUpdatedState(onScrubStart)
     val currentOnScrub = androidx.compose.runtime.rememberUpdatedState(onScrub)
@@ -533,6 +538,7 @@ private fun TimelineSlider(
                 }
             },
     ) {
+        val progress = (valueProvider().toFloat() / total).coerceIn(0f, 1f)
         val centerY = size.height / 2f
         val track = 4.dp.toPx()
         val radius = track / 2f

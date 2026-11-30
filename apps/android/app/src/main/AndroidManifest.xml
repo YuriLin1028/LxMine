@@ -21,6 +21,7 @@
     <application
         android:name=".LxMineApp"
         android:allowBackup="true"
+        android:appCategory="audio"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher"
@@ -41,6 +42,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.APP_MUSIC" />
             </intent-filter>
             <!-- 分享歌曲回来唤起：lxmine://play?song... 与 PC / 鸿蒙同一套参数。 -->
             <intent-filter>
@@ -60,13 +62,10 @@
         </activity>
 
         <receiver
-            android:name=".audio.MediaActionReceiver"
-            android:exported="false">
+            android:name="androidx.media3.session.MediaButtonReceiver"
+            android:exported="true">
             <intent-filter>
-                <action android:name="com.lxlia.player.media.TOGGLE" />
-                <action android:name="com.lxlia.player.media.NEXT" />
-                <action android:name="com.lxlia.player.media.PREVIOUS" />
-                <action android:name="com.lxlia.player.media.STOP" />
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
             </intent-filter>
         </receiver>
 
@@ -85,6 +84,7 @@
             android:exported="true"
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
+                <action android:name="androidx.media3.session.MediaLibraryService" />
                 <action android:name="androidx.media3.session.MediaSessionService" />
                 <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>

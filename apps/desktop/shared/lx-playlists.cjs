@@ -18,7 +18,9 @@
     let singer = Array.isArray(artists) ? artists.map(a => a.name).join('、') : str(artists || raw.artist || raw.ARTIST || raw.SingerName || ref.singer);
     const albumInfo = raw.al || (typeof album === 'object' ? album : {});
     const hash = raw.hash || meta.hash || raw.FileHash;
-    const id = str((source === 'kg' && hash) || raw.songmid || meta.songId || raw.mid || hash || raw.rid || raw.musicrid || raw.MUSICRID || raw.id).replace(/^MUSIC_/, '');
+    const txMid = source === 'tx' ? (raw.songmid || raw.mid || meta.songmid || meta.songId || raw.strMediaMid || meta.strMediaMid || raw.file?.media_mid) : '';
+    const rawId = (source === 'kg' && hash) || txMid || raw.songmid || meta.songId || raw.mid || hash || raw.rid || raw.musicrid || raw.MUSICRID || raw.id;
+    const id = str(rawId).replace(/^MUSIC_/, '').replace(/^(?:wy|tx|kg|kw|mg)_/i, '');
     if (!id) throw new Error('歌曲缺少平台标识');
     const duration = raw.durationMs != null ? number(raw.durationMs) : raw.dt != null ? number(raw.dt) : source === 'wy' && raw.duration != null ? number(raw.duration) : seconds(raw.duration || raw.interval || raw.DURATION || raw.Duration) * 1000;
     const albumId = str(raw.albumId || raw.albumid || raw.AlbumID || raw.ALBUMID || meta.albumMid || meta.albumId || albumInfo.mid || albumInfo.id);
@@ -27,12 +29,14 @@
     if (raw.SQFileHash) hashes.flac = raw.SQFileHash;
     const qualityTypes = raw._types || meta._qualitys || {};
     for (const quality of Object.keys(qualityTypes)) if (qualityTypes[quality]?.hash) hashes[quality] = qualityTypes[quality].hash;
+    const resolvedMediaMid = str(raw.strMediaMid || meta.strMediaMid || raw.file?.media_mid || (source === 'tx' ? txMid : ''));
+    const resolvedSongId = str(raw.songId || meta.id || (source === 'tx' && /^\d+$/.test(str(raw.id)) ? raw.id : ''));
     return { id, source, hash: source === 'kg' ? id : undefined, hashes,
       name: clean(raw.name || raw.title || raw.songname || raw.SONGNAME || raw.SongName), singer: clean(singer).replace(/&/g, '、'),
       albumName: clean(raw.albumName || raw.albumname || raw.AlbumName || raw.ALBUM || meta.albumName || albumInfo.name || (typeof album === 'string' ? album : '')),
       albumId, durationMs: duration, qualitys: raw.qualitys || (raw.types || meta.qualitys)?.map(t => t.type) || ['128k', '320k'],
-      ...(raw.strMediaMid || meta.strMediaMid ? { strMediaMid: str(raw.strMediaMid || meta.strMediaMid) } : {}),
-      ...(raw.songId || meta.id ? { songId: str(raw.songId || meta.id) } : {}),
+      ...(resolvedMediaMid ? { strMediaMid: resolvedMediaMid } : {}),
+      ...(resolvedSongId ? { songId: resolvedSongId } : {}),
       coverUrl: clean(
         raw.coverUrl || raw.img || raw.pic || raw.picUrl || raw.Image ||
         raw.trans_param?.union_cover || raw.album_img || raw.imgUrl || raw.sizable_cover ||
@@ -237,74 +241,18 @@
     return clean(value).normalize('NFKC').toLowerCase().replace(/[\s·・]/g, '').replace(/[（]/g, '(').replace(/[）]/g, ')');
   }
   async function matchSong(original, io) {
-    if (original.source !== 'qishui') return original;
-    return findMatchingSong(original, io, original.matchSources || ['wy', 'kg', 'kw', 'tx']);
+    if (original.source !== 'qishui' && original.source !== 'mg') return original;
+    const pref = Array.isArray(original.matchSources) && original.matchSources.length ? original.matchSources : ['wy', 'tx', 'kg', 'kw'];
+    return findMatchingSong(original, io, pref);
   }
-  async function findMatchingSong(original, io, preferred = ['wy', 'kg', 'kw', 'tx']) {
-    const key = [original.source, original.id, original.name, original.singer, original.durationMs, original.albumName, preferred.join(',')].join(':');
+  async function findMatchingSong(original, io, preferred = ['wy', 'tx', 'kg', 'kw']) {
+    const targetPlatforms = Array.isArray(preferred) && preferred.length ? preferred : ['wy', 'tx', 'kg', 'kw'];
+    const key = [original.source, original.id, original.name, original.singer, original.durationMs, original.albumName, targetPlatforms.join(',')].join(':');
     if (matchedSongs.has(key)) return matchedSongs.get(key);
     const pending = (async () => {
-      const deadline = Date.now() + 12000;
-      const query = [original.name, original.singer].filter(Boolean).join(' ');
-      const artists = matchingText(original.singer).split(/[、,&/]/).filter(Boolean).sort().join('|');
-      if (!original.name || !artists) throw new Error('歌曲名称或歌手信息不完整');
-      for (const source of preferred) {
-        if (Date.now() >= deadline) break;
-        try {
-          const encoded = encodeURIComponent(query);
-          let result, items;
-          if (source === 'wy') {
-            result = await io.json('https://music.163.com/api/search/get/web?' + new URLSearchParams({ s: query, type: '1', limit: '30', offset: '0' }), { headers: { Referer: 'https://music.163.com/' } });
-            items = result.result?.songs || [];
-          } else if (source === 'kg') {
-            result = await io.json('https://songsearch.kugou.com/song_search_v2?platform=AndroidFilter&iscorrection=1&keyword=' + encoded + '&pagesize=30&PrivilegeFilter=0&page=1');
-            items = result.data?.lists || [];
-          } else if (source === 'kw') {
-            result = await io.json('https://search.kuwo.cn/r.s?client=kt&all=' + encoded + '&pn=0&rn=30&ft=music&encoding=utf8&rformat=json&vermerge=1&mobi=1');
-            items = result.abslist || [];
-          } else if (source === 'tx') {
-            result = await io.json('https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=' + encoded + '&format=json&n=30&p=1&new_json=1&g_tk=5381', { headers: { Referer: 'https://y.qq.com/' } });
-            items = result.data?.song?.list || [];
-          } else continue;
-          const candidates = items.map(raw => song(raw, source));
-          const exact = candidates.find(candidate => candidate.source === original.source && candidate.id.toLowerCase() === String(original.id).toLowerCase());
-          if (exact) return exact;
-          const matches = candidates.filter(candidate => {
-            if (hasConflictingVersionTag(original.name, candidate.name, original.albumName, candidate.albumName)) return false;
-            const titleSame = matchingText(candidate.name) === matchingText(original.name) || coreTitle(candidate.name) === coreTitle(original.name);
-            if (!titleSame) return false;
-            const origToks = artistTokens(original.singer);
-            const candToks = artistTokens(candidate.singer);
-            if (!origToks.length || !candToks.length || !hasArtistOverlap(origToks, candToks)) return false;
-            if (hasConflictingArtistPersona(original.singer, candidate.singer)) return false;
-            if (original.durationMs > 0 && candidate.durationMs > 0 && Math.abs(original.durationMs - candidate.durationMs) > 5000) return false;
-            return true;
-          });
-          if (matches.length) {
-            const origDur = Number(original.durationMs) || 0;
-            const origAlb = coreTitle(original.albumName || '');
-            const filtered = origDur > 0 && matches.some(c => c.durationMs > 0)
-              ? matches.filter(c => c.durationMs > 0 && Math.abs(c.durationMs - origDur) <= 5000)
-              : matches;
-            const pool = filtered.length ? filtered : matches;
-            pool.sort((a, b) => {
-              const albA = origAlb && coreTitle(a.albumName || '') === origAlb ? 1 : 0;
-              const albB = origAlb && coreTitle(b.albumName || '') === origAlb ? 1 : 0;
-              if (albA !== albB) return albB - albA;
-              const exactA = matchingText(a.name) === matchingText(original.name) ? 1 : 0;
-              const exactB = matchingText(b.name) === matchingText(original.name) ? 1 : 0;
-              if (exactA !== exactB) return exactB - exactA;
-              if (origDur > 0) {
-                const diffA = a.durationMs > 0 ? Math.abs(a.durationMs - origDur) : 999999;
-                const diffB = b.durationMs > 0 ? Math.abs(b.durationMs - origDur) : 999999;
-                if (diffA !== diffB) return diffA - diffB;
-              }
-              return 0;
-            });
-            return pool[0];
-          }
-        } catch (_) {}
-      }
+      if (!original.name) throw new Error('歌曲名称信息不完整');
+      const candidates = await searchPlatformCandidates(original, io, targetPlatforms, 6);
+      if (candidates.length) return candidates[0];
       throw new Error('暂未找到「' + original.name + '」的同名同歌手版本');
     })();
     matchedSongs.set(key, pending);
@@ -745,42 +693,117 @@
     if (candidate.coverUrl) score += 4;
     return score;
   }
+  function safeMapSongs(items, source) {
+    const out = [];
+    for (const raw of (Array.isArray(items) ? items : [])) {
+      try { out.push(song(raw, source)); } catch (_) {}
+    }
+    return out;
+  }
+  function canonicalSongKey(item) {
+    if (!item) return '';
+    const title = coreTitle(item.name || item.title || '');
+    const artists = artistTokens(item.singer || item.artist || '');
+    return title + '|' + (artists[0] || '');
+  }
+  function relaxedCandidateScore(original, candidate) {
+    const origCore = coreTitle(original.name);
+    const candCore = coreTitle(candidate.name);
+    if (!candCore || !origCore) return -1;
+    if (hasConflictingVersionTag(original.name, candidate.name, original.albumName, candidate.albumName)) return -1;
+    if (hasConflictingArtistPersona(original.singer, candidate.singer)) return -1;
+    const titleExact = candCore === origCore;
+    const titleContains = !titleExact && Math.min(candCore.length, origCore.length) >= 2 && (candCore.includes(origCore) || origCore.includes(candCore));
+    if (!titleExact && !titleContains) return -1;
+    const origArtists = artistTokens(original.singer);
+    const candArtists = artistTokens(candidate.singer);
+    const artistOverlap = origArtists.length && candArtists.length && hasArtistOverlap(origArtists, candArtists);
+    if (origArtists.length && !artistOverlap) {
+      // 仅允许跨语种艺名容错（如 周杰伦 vs Jay Chou：一侧纯拉丁字母、另一侧含非拉丁字符），绝不把两位不同的中文歌手误匹配为同一人。
+      const hasNonLatin = list => list.some(t => /[^\x00-\x7f]/.test(t));
+      const bilingualPair = candArtists.length > 0 && (hasNonLatin(origArtists) !== hasNonLatin(candArtists));
+      const durTight = original.durationMs > 0 && candidate.durationMs > 0 && Math.abs(original.durationMs - candidate.durationMs) <= 2500;
+      const origAlb = coreTitle(original.albumName || '');
+      const candAlb = coreTitle(candidate.albumName || '');
+      const albSame = origAlb && candAlb && origAlb === candAlb;
+      if (!bilingualPair || !titleExact || (!durTight && !albSame)) return -1;
+    }
+    let score = titleExact ? 58 : 42;
+    if (artistOverlap) score += 36;
+    if (original.durationMs > 0 && candidate.durationMs > 0) {
+      const diff = Math.abs(original.durationMs - candidate.durationMs);
+      if (diff > 12000) return -1;
+      if (diff <= 3000) score += 16;
+      else if (diff <= 6500) score += 8;
+    }
+    const origAlb = coreTitle(original.albumName || '');
+    const candAlb = coreTitle(candidate.albumName || '');
+    if (origAlb && candAlb && origAlb === candAlb) score += 10;
+    if (candidate.coverUrl) score += 4;
+    return score;
+  }
   async function searchSourceSongs(source, query, io, limit = 15) {
     const encoded = encodeURIComponent(query);
     if (source === 'wy') {
-      const result = await io.json('https://music.163.com/api/cloudsearch/pc?' + new URLSearchParams({ s: query, type: '1', limit: String(limit), offset: '0' }), { headers: { Referer: 'https://music.163.com/' } })
-        .catch(() => io.json('https://music.163.com/api/search/get/web?' + new URLSearchParams({ s: query, type: '1', limit: String(limit), offset: '0' }), { headers: { Referer: 'https://music.163.com/' } }));
-      return (result.result?.songs || []).map(raw => song(raw, 'wy'));
+      const formBody = new URLSearchParams({ s: query, type: '1', limit: String(limit), offset: '0' }).toString();
+      let result = await io.json('https://music.163.com/api/cloudsearch/pc', {
+        method: 'POST',
+        body: formBody,
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Referer: 'https://music.163.com/',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        },
+      }).catch(() => null);
+      let list = result && result.code === 200 && Array.isArray(result.result?.songs) ? result.result.songs : [];
+      if (!list.length) {
+        result = await io.json('https://music.163.com/api/search/get/web?' + formBody, {
+          headers: {
+            Referer: 'https://music.163.com/',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          },
+        }).catch(() => null);
+        list = Array.isArray(result?.result?.songs) ? result.result.songs : [];
+      }
+      return safeMapSongs(list, 'wy');
     }
     if (source === 'tx') {
       const result = await io.json('https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=' + encoded + '&format=json&n=' + limit + '&p=1&new_json=1&g_tk=5381', { headers: { Referer: 'https://y.qq.com/' } });
-      return (result.data?.song?.list || []).map(raw => song(raw, 'tx'));
+      return safeMapSongs(result.data?.song?.list, 'tx');
     }
     if (source === 'kg') {
       const result = await io.json('https://songsearch.kugou.com/song_search_v2?platform=AndroidFilter&iscorrection=1&keyword=' + encoded + '&pagesize=' + limit + '&PrivilegeFilter=0&page=1');
-      return (result.data?.lists || []).map(raw => song(raw, 'kg'));
+      return safeMapSongs(result.data?.lists, 'kg');
     }
     if (source === 'kw') {
       const result = await io.json('https://search.kuwo.cn/r.s?client=kt&all=' + encoded + '&pn=0&rn=' + limit + '&ft=music&encoding=utf8&rformat=json&vermerge=1&mobi=1');
-      return (result.abslist || []).map(raw => song(raw, 'kw'));
+      return safeMapSongs(result.abslist, 'kw');
     }
     return [];
   }
   async function searchPlatformCandidates(original, io, preferred = ['wy', 'tx', 'kg', 'kw'], limitPerSource = 8) {
+    const targetPlatforms = Array.isArray(preferred) && preferred.length ? preferred : ['wy', 'tx', 'kg', 'kw'];
     const cleanSinger = str(original.singer).replace(/未知歌手|本地文件/g, '').trim();
     const query = [original.name, cleanSinger.split(/[、,&/;，]/)[0] || ''].filter(Boolean).join(' ').trim();
     if (!query) return [];
     const hasKnownArtist = artistTokens(original.singer).length > 0;
     const minAcceptedScore = hasKnownArtist ? 96 : 88;
-    const settled = await Promise.all(preferred.map(source => searchSourceSongs(source, query, io, 16).catch(() => [])));
+    const settled = await Promise.all(targetPlatforms.map(source => searchSourceSongs(source, query, io, 20).catch(() => [])));
     const scored = [];
     const seen = new Set();
     for (let i = 0; i < settled.length; i++) {
       let count = 0;
-      const list = settled[i]
+      const strictList = settled[i]
         .map(cand => ({ cand, score: candidateScore(original, cand) }))
         .filter(entry => entry.score >= minAcceptedScore)
         .sort((a, b) => b.score - a.score);
+      const list = strictList.length
+        ? strictList
+        : settled[i]
+            .map(cand => ({ cand, score: relaxedCandidateScore(original, cand) }))
+            .filter(entry => entry.score >= 70)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, 2);
       for (const entry of list) {
         const key = entry.cand.source + ':' + entry.cand.id;
         if (seen.has(key)) continue;
@@ -792,7 +815,7 @@
     scored.sort((a, b) => b.score - a.score);
     return scored.map(entry => entry.cand);
   }
-  const api = { normalizeSong: song, fromJson, parseLink, importPlaylist, matchSong, findMatchingSong, searchPlatformCandidates, coreTitle, artistTokens, hasArtistOverlap, candidateScore };
+  const api = { normalizeSong: song, fromJson, parseLink, importPlaylist, matchSong, findMatchingSong, searchPlatformCandidates, coreTitle, artistTokens, hasArtistOverlap, candidateScore, canonicalSongKey };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.LxPlaylists = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -90,6 +90,8 @@ function createLanSyncTransport(options) {
   const pending = new Map();
   const outgoingPull = new Map();
   const rejectedPairAt = new Map();
+  const lastUdpReplyAt = new Map();
+  const lastHttpAnnounceAt = new Map();
   let autoSyncPlaylists = Boolean(options.autoSyncPlaylists);
   let udp = null;
   let server = null;
@@ -122,13 +124,12 @@ function createLanSyncTransport(options) {
     }
   };
 
-  const announce = (directAddress) => {
-    if (!udp) return;
+  const buildAnnouncePayload = () => {
     let syncDigest = '';
     try {
       syncDigest = typeof options.getSyncDigest === 'function' ? String(options.getSyncDigest() || '') : '';
     } catch {}
-    const message = Buffer.from(JSON.stringify({
+    return {
       protocol: PROTOCOL,
       type: 'announce',
       id: deviceId,
@@ -139,13 +140,68 @@ function createLanSyncTransport(options) {
       syncDigest,
       pullRequests: Array.from(outgoingPull, ([id, entry]) => ({ id, receiverId: entry.receiverId, kind: entry.kind || 'push' })),
       ts: Date.now(),
-    }));
+    };
+  };
+
+  const postHttpAnnounce = (targetHost, targetPort) => {
+    if (!targetHost || !targetPort || !port) return;
+    try {
+      const payload = JSON.stringify(buildAnnouncePayload());
+      const req = http.request({
+        host: targetHost,
+        port: Number(targetPort),
+        path: '/lxlia-sync/announce',
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'content-length': Buffer.byteLength(payload),
+        },
+        timeout: 1800,
+      }, res => {
+        res.resume();
+      });
+      req.on('timeout', () => req.destroy());
+      req.on('error', () => {});
+      req.end(payload);
+    } catch {}
+  };
+
+  const announce = (directAddress) => {
+    if (!udp) return;
+    const message = Buffer.from(JSON.stringify(buildAnnouncePayload()));
     try {
       const addresses = new Set(directAddress ? [directAddress] : ['255.255.255.255']);
-      if (!directAddress) for (const entries of Object.values(os.networkInterfaces())) for (const entry of entries || []) {
-        if (entry.internal || entry.family !== 'IPv4') continue;
-        const address = entry.address.split('.').map(Number), mask = entry.netmask.split('.').map(Number);
-        addresses.add(address.map((part, index) => part | (255 ^ mask[index])).join('.'));
+      if (!directAddress) {
+        const selfIps = new Set();
+        for (const entries of Object.values(os.networkInterfaces())) {
+          for (const entry of entries || []) {
+            if (entry.internal || entry.family !== 'IPv4' || !entry.address) continue;
+            selfIps.add(entry.address);
+          }
+        }
+        for (const entries of Object.values(os.networkInterfaces())) {
+          for (const entry of entries || []) {
+            if (entry.internal || entry.family !== 'IPv4' || !entry.address || !entry.netmask) continue;
+            if (entry.address.startsWith('169.254.')) continue;
+            const address = entry.address.split('.').map(Number);
+            const mask = entry.netmask.split('.').map(Number);
+            if (address.length !== 4 || mask.length !== 4) continue;
+            addresses.add(address.map((part, index) => part | (255 ^ mask[index])).join('.'));
+            // 热点场景：手机作为 SoftAP 网关往往位于子网 .1（如 192.168.43.1 / 192.168.137.1 / 172.20.10.1），
+            // 向网关单播可绕过 SoftAP 丢弃局域网广播的问题，实现 PC 与手机双向发现。
+            const gw = [
+              address[0] & mask[0],
+              address[1] & mask[1],
+              address[2] & mask[2],
+              (address[3] & mask[3]) | 1,
+            ].join('.');
+            if (gw !== entry.address && !selfIps.has(gw)) addresses.add(gw);
+          }
+        }
+        // 持续向所有已发现设备单播保活，防止热点环境下手机因收不到广播而 10 秒后误判 PC 离线。
+        for (const dev of devices.values()) {
+          if (dev.address) addresses.add(dev.address);
+        }
       }
       for (const address of addresses) udp.send(message, discoveryPort, address, () => {});
     } catch {
@@ -153,24 +209,35 @@ function createLanSyncTransport(options) {
     }
   };
 
-  const upsertDevice = (message, rinfo) => {
+  const upsertDevice = (message, rinfo, fromHttp = false) => {
     if (!message || message.protocol !== PROTOCOL || message.id === deviceId) return;
     if (!message.port || !message.id) return;
-    const firstSeen = !devices.has(String(message.id));
+    const peerId = String(message.id);
+    const peerAddr = String(rinfo?.address || '').replace(/^::ffff:/, '');
+    if (!peerAddr) return;
+    const now = Date.now();
+    const previous = devices.get(peerId);
+    const firstSeen = !previous;
     const next = {
-      id: String(message.id),
+      id: peerId,
       name: String(message.name || 'LxMine'),
       platform: String(message.platform || 'unknown'),
-      address: rinfo.address,
+      address: peerAddr,
       port: Number(message.port),
       receiveMode: message.receiveMode === 'pull' ? 'pull' : 'direct',
       autoSyncPlaylists: message.autoSyncPlaylists === true,
       syncDigest: typeof message.syncDigest === 'string' ? message.syncDigest : '',
-      lastSeen: Date.now(),
+      lastSeen: now,
     };
-    if (firstSeen) announce(rinfo.address);
-    const previous = devices.get(next.id);
     devices.set(next.id, next);
+    if (firstSeen || now - (lastUdpReplyAt.get(peerId) || 0) >= 2000) {
+      lastUdpReplyAt.set(peerId, now);
+      announce(peerAddr);
+    }
+    if (!fromHttp && (firstSeen || now - (lastHttpAnnounceAt.get(peerId) || 0) >= 5000)) {
+      lastHttpAnnounceAt.set(peerId, now);
+      postHttpAnnounce(peerAddr, next.port);
+    }
     if (!previous || previous.name !== next.name || previous.address !== next.address ||
         previous.port !== next.port || previous.receiveMode !== next.receiveMode ||
         previous.autoSyncPlaylists !== next.autoSyncPlaylists ||
@@ -421,6 +488,17 @@ function createLanSyncTransport(options) {
         jsonResponse(res, 200, { protocol: PROTOCOL, id: deviceId, name: deviceName, platform, port });
         return;
       }
+      if (req.method === 'POST' && url === '/lxlia-sync/announce') {
+        void readBody(req).then(raw => {
+          const msg = JSON.parse(raw);
+          const remoteIp = req.socket.remoteAddress?.replace(/^::ffff:/, '') || '';
+          if (msg && msg.protocol === PROTOCOL && msg.id && msg.id !== deviceId && msg.port) {
+            upsertDevice(msg, { address: remoteIp }, true);
+          }
+          jsonResponse(res, 200, buildAnnouncePayload());
+        }).catch(() => jsonResponse(res, 400, { ok: false }));
+        return;
+      }
       if (req.method === 'POST' && url === '/lxlia-sync/pair') {
         void handlePair(req, res);
         return;
@@ -574,7 +652,10 @@ function createLanSyncTransport(options) {
       outgoingPull.clear();
       if (udp) {
         try {
-          udp.send(Buffer.from(JSON.stringify({ protocol: PROTOCOL, type: 'bye', id: deviceId })), discoveryPort, '255.255.255.255');
+          const byeBuf = Buffer.from(JSON.stringify({ protocol: PROTOCOL, type: 'bye', id: deviceId }));
+          const targets = new Set(['255.255.255.255']);
+          for (const dev of devices.values()) if (dev.address) targets.add(dev.address);
+          for (const addr of targets) udp.send(byeBuf, discoveryPort, addr, () => {});
         } catch {
           // 尽力广播离开消息。
         }
@@ -675,6 +756,7 @@ function createLanSyncTransport(options) {
             reject(new Error('信任确认超时'));
           }, PENDING_TTL_MS);
           outgoingPull.set(id, { receiverId: device.id, kind: 'pair', payload, timer, resolve, reject });
+          announce(device.address);
           announce();
         });
       }
@@ -719,6 +801,7 @@ function createLanSyncTransport(options) {
           }, Math.max(timeoutMs, 15000));
           if (typeof timer.unref === 'function') timer.unref();
           outgoingPull.set(id, { receiverId: device.id, kind: 'vouch', payload, timer, resolve, reject });
+          announce(device.address);
           announce();
         });
       }
@@ -788,6 +871,7 @@ function createLanSyncTransport(options) {
             reject(new Error('sync confirmation timeout'));
           }, PENDING_TTL_MS);
           outgoingPull.set(id, { receiverId: device.id, kind: 'push', payload, timer, resolve, reject });
+          announce(device.address);
           announce();
         });
       }

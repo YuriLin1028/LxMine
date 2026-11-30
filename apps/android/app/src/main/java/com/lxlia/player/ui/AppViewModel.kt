@@ -2,6 +2,7 @@ package com.lxlia.player.ui
 
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -119,7 +120,7 @@ data class SongListInput(val songs: List<Song>, val kind: String)
  */
 class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     internal val appDataMutex = Mutex()
-    val tabs = listOf("发现", "资料库", "设置")
+    val tabs = listOf("发现", "随心听", "资料库", "设置")
     val platforms = SearchSource.entries.toList()
     val searchKinds = listOf("歌曲", "歌单", "歌手", "专辑", "歌词", "播客")
     val searchKindIds = listOf("music", "songlist", "artist", "album", "lyric", "podcast")
@@ -159,6 +160,8 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     var homeFeed by mutableStateOf<HomeFeed?>(null)
     var homePlatform by mutableStateOf("wy")
     var homeChipAnchor by mutableStateOf("banner")
+    var homeScrollOffsetDp by mutableStateOf(0f)
+    var hiddenHomeSections by mutableStateOf<List<String>>(emptyList())
     var feedSection by mutableStateOf("")
     var feedSectionLoading by mutableStateOf(false)
     var feedSectionToken = 0
@@ -217,6 +220,10 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     var playlistCoverPickRequest by mutableStateOf(0L)
     var colorPickerTarget by mutableStateOf("") // "" | "primary" | "secondary"
     var libraryMosaicSeed by mutableStateOf(0)
+    var libraryViewMode by mutableStateOf("mosaic")
+    var libraryOrder by mutableStateOf<List<String>>(emptyList())
+    var libraryShapes by mutableStateOf<Map<String, String>>(emptyMap())
+    var libraryDiyOpen by mutableStateOf(false)
     var libraryRestoreOffset by mutableStateOf(0)
     var playlistReturnTab = "资料库"
     var playlistReturnFeed = ""
@@ -239,6 +246,16 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     // ---- 播放 ----
     var selected by mutableStateOf<Song?>(null)
     var queue by mutableStateOf<List<Song>>(emptyList())
+    var roamMode by mutableStateOf(false)
+    var roamLoading by mutableStateOf(false)
+    internal val roamPool = mutableListOf<Song>()
+    internal val roamHistory = mutableListOf<Song>()
+    internal val roamSeenKeys = mutableListOf<String>()
+    val roamReasons = androidx.compose.runtime.mutableStateMapOf<String, String>()
+    internal var roamBatchSeed = 0
+    internal var roamToken = 0
+    internal var roamLastSong: Song? = null
+    internal var roamLastPositionMs: Long = 0L
     var playing by mutableStateOf(false)
     var stageFadingOut by mutableStateOf(false)
     var foreground by mutableStateOf(true)
@@ -496,6 +513,109 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     var earMonitorPermissionRequest by mutableStateOf(0L)
     internal var pendingEarMonitorMode: String = ""
     internal val earMonitor = com.lxlia.player.audio.EarMonitorEngine()
+    var soundfieldState by mutableStateOf(com.lxlia.player.audio.SoundfieldSnapshot())
+    internal var soundfieldCalibrating by mutableStateOf(false)
+    var soundfieldCalStatus by mutableStateOf("")
+    internal var pendingSoundfieldCalibration: Boolean = false
+    internal var lastSoundfieldMetaAt: Long = 0L
+    internal var sfBarrierHoldActive: Boolean = false
+    internal var sfBarrierCommitJob: kotlinx.coroutines.Job? = null
+    internal var sfPeerSongKey: String = ""
+    internal var sfPeerTickJob: kotlinx.coroutines.Job? = null
+    internal var homeFeedFetchedAt: Long = 0L
+    internal var homeFeedDayKey: Int = 0
+    internal var lastLiveHomeReenrichAt: Long = 0L
+    internal var habitDirtyEvents: Int = 0
+
+    internal fun liveRecPrefs(): android.content.SharedPreferences =
+        app.getSharedPreferences("lxmine_rec_live", android.content.Context.MODE_PRIVATE)
+
+    internal fun loadLiveRecExclusions(includeHomeShown: Boolean): Set<String> {
+        val prefs = liveRecPrefs()
+        val now = System.currentTimeMillis()
+        val out = linkedSetOf<String>()
+        fun readList(key: String, ttlMs: Long) {
+            val raw = prefs.getString(key, null) ?: return
+            runCatching {
+                val arr = org.json.JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val k = o.optString("k")
+                    val ts = o.optLong("t", 0L)
+                    if (k.isNotEmpty() && now - ts <= ttlMs) out.add(k)
+                }
+            }
+        }
+        readList("skipped", 48L * 3_600_000L)
+        if (includeHomeShown) {
+            readList("home_shown", 48L * 3_600_000L)
+        } else {
+            readList("roam_seen", 5L * 86_400_000L)
+        }
+        return out
+    }
+
+    internal fun appendLiveRecKeys(prefKey: String, keys: List<String>, maxItems: Int, ttlMs: Long) {
+        if (keys.isEmpty()) return
+        val prefs = liveRecPrefs()
+        val now = System.currentTimeMillis()
+        val map = linkedMapOf<String, Long>()
+        runCatching {
+            val arr = org.json.JSONArray(prefs.getString(prefKey, "[]") ?: "[]")
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val k = o.optString("k")
+                val ts = o.optLong("t", 0L)
+                if (k.isNotEmpty() && now - ts <= ttlMs) map[k] = ts
+            }
+        }
+        keys.forEach { k -> if (k.isNotEmpty()) map[k] = now }
+        val trimmed = map.entries.toList().takeLast(maxItems)
+        val arr = org.json.JSONArray()
+        trimmed.forEach { (k, ts) -> arr.put(org.json.JSONObject().put("k", k).put("t", ts)) }
+        prefs.edit().putString(prefKey, arr.toString()).apply()
+    }
+
+    internal fun recordRoamSeenSongs(songs: List<Song>) {
+        val ks = buildList {
+            songs.forEach { s ->
+                add(s.key)
+                com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(s).takeIf { it.isNotEmpty() }?.let(::add)
+            }
+        }
+        appendLiveRecKeys("roam_seen", ks, 260, 5L * 86_400_000L)
+    }
+
+    internal fun recordSkippedSong48h(song: Song) {
+        val ks = buildList {
+            add(song.key)
+            com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(song).takeIf { it.isNotEmpty() }?.let(::add)
+        }
+        appendLiveRecKeys("skipped", ks, 120, 48L * 3_600_000L)
+    }
+
+    internal fun recordHomeShownSongs(songs: List<Song>) {
+        val ks = buildList {
+            songs.forEach { s ->
+                add(s.key)
+                com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(s).takeIf { it.isNotEmpty() }?.let(::add)
+            }
+        }
+        appendLiveRecKeys("home_shown", ks, 120, 48L * 3_600_000L)
+    }
+
+    internal fun pruneRoamPoolForArtist(singer: String) {
+        if (roamPool.isEmpty() || singer.isBlank()) return
+        val skippedArts = com.lxlia.player.lx.HomeFeedApi.splitArtists(singer)
+            .map { com.lxlia.player.lx.HomeFeedApi.normArtistToken(it) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        if (skippedArts.isEmpty()) return
+        roamPool.removeAll { candidate ->
+            com.lxlia.player.lx.HomeFeedApi.splitArtists(candidate.singer)
+                .any { com.lxlia.player.lx.HomeFeedApi.normArtistToken(it) in skippedArts }
+        }
+    }
     internal var preResolveJob: Job? = null
     var autoMixEnabled by mutableStateOf(false)
     var autoMixPreview by mutableStateOf("")
@@ -516,6 +636,14 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     internal var autoMixTriggeredKey: String = ""
     internal var autoMixPreloadJob: Job? = null
     var dislikedKeys by mutableStateOf<List<String>>(emptyList())
+    var blockedArtists by mutableStateOf<List<String>>(emptyList())
+    var blockedArtistsDialogOpen by mutableStateOf(false)
+    var pendingBlockArtistSong by mutableStateOf<Song?>(null)
+    internal val artistHabitScores = mutableMapOf<String, Pair<Double, Long>>()
+    internal var listenTrackSong: Song? = null
+    internal var listenTrackAccumMs: Long = 0L
+    internal var listenTrackLastTickAt: Long = 0L
+    internal var listenTrackCommitted: Boolean = false
     var sleepMode by mutableStateOf("off")
     var sleepEndAt by mutableStateOf(0L)
     var sleepFinishSong by mutableStateOf(false)
@@ -611,9 +739,10 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         PlaybackController.fallbackUrlResolver = { song ->
             engine.resolveUrl(
                 song,
-                excludeSourceIds = if (activeId.isNotEmpty()) listOf(activeId) else emptyList(),
+                excludeSourceIds = if (engine.sources.size > 1 && activeId.isNotEmpty()) listOf(activeId) else emptyList(),
                 raceAll = true,
                 forceResolve = true,
+                preferCrossPlatform = true,
             )
         }
         PlaybackController.currentResolvedSourceIdProvider = {
@@ -641,6 +770,15 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         }
         PlaybackController.onPreviewRecovered = { tip ->
             viewModelScope.launch(Dispatchers.Main.immediate) { notify(tip, 2800) }
+        }
+        PlaybackController.onRemotePlayRequest = {
+            viewModelScope.launch(Dispatchers.Main.immediate) {
+                val song = selected ?: pendingPlayback?.song
+                if (song != null) {
+                    val rawPos = maxOf(livePositionMs, positionMs, pendingPlayback?.positionMs ?: 0L)
+                    playSong(song, queue.ifEmpty { listOf(song) }, rawPos, true, playingFromSearch)
+                }
+            }
         }
         PlaybackController.onError = { _ ->
             resolving = false
@@ -716,6 +854,18 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
                 true
             } else false
         }
+        PlaybackController.onRoamAdvance = { step, completed ->
+            if (roamMode) {
+                if (completed && mode == "单曲循环") {
+                    false
+                } else {
+                    advanceRoam(step, completed = completed)
+                    true
+                }
+            } else {
+                false
+            }
+        }
         PlaybackController.onAutoMixCommit = { nextSong, nextUrl ->
             selected = nextSong
             playbackUrl = nextUrl
@@ -743,7 +893,12 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         }
         PlaybackController.onSongChanged = { song ->
             if (song.key != selected?.key) {
+                flushListenHabit(completed = false)
                 selected = song
+                listenTrackSong = song
+                listenTrackAccumMs = 0L
+                listenTrackLastTickAt = 0L
+                listenTrackCommitted = false
                 playbackUrl = ""
                 resolving = true
                 // 切歌瞬间同步控制器当前起播位置并清空上一首歌词，同时并发拉取新歌词（#5）
@@ -775,15 +930,22 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             }
         }
         localMusic.onError = { error = sanitizeUiError(it) }
+        downloads.urlResolver = { song, _ ->
+            val info = engine.songInfo(engine.resolveIdentity(song))
+            val url = engine.resolveUrl(song)
+            url to info.type
+        }
         downloads.onError = { detail ->
             val clean = sanitizeUiError(detail)
             error = clean
             notify(clean, 3000)
         }
         downloads.onChange = { items ->
+            val prevById = HashMap<String, com.lxlia.player.lx.MusicDownload>(downloadItems.size * 2)
+            for (old in downloadItems) prevById[old.id] = old
             var stateChanged = items.size != downloadItems.size
             for (item in items) {
-                val previous = downloadItems.firstOrNull { it.id == item.id }
+                val previous = prevById[item.id]
                 if (previous == null || previous.state != item.state || previous.publicUri != item.publicUri) {
                     stateChanged = true
                 }
@@ -792,16 +954,18 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
                 }
             }
             val now = System.currentTimeMillis()
-            if (stateChanged || now - lastDownloadUiAt >= 450L) {
+            if (stateChanged || now - lastDownloadUiAt >= 500L) {
                 lastDownloadUiAt = now
                 downloadItems = items
             }
-            val completed = items.filter { it.state == "complete" }.map { com.lxlia.player.lx.DownloadTrack(it.song, it.path) }
-            val signature = completed.map { it.path }
-            if (completed.isNotEmpty() && signature != adoptedDownloads) {
-                adoptedDownloads = signature
-                localMusic.adoptDownloads(completed)
-                localTracks = localMusic.songs()
+            if (stateChanged) {
+                val completed = items.filter { it.state == "complete" }.map { com.lxlia.player.lx.DownloadTrack(it.song, it.path) }
+                val signature = completed.map { it.path }
+                if (completed.isNotEmpty() && signature != adoptedDownloads) {
+                    adoptedDownloads = signature
+                    localMusic.adoptDownloads(completed)
+                    localTracks = localMusic.songs()
+                }
             }
         }
         downloadItems = downloads.items()
@@ -815,14 +979,100 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         playing = state == "playing"
         duration = PlaybackController.durationMs
         if (state == "playing") {
+            listenTrackLastTickAt = System.currentTimeMillis()
             selected?.let { song ->
-                recentSongs = listOf(song) + recentSongs.filter { it.key != song.key }
-                store.saveRecentSongs(Song.listToJson(recentSongs))
+                if (listenTrackSong?.key != song.key) {
+                    flushListenHabit(completed = false)
+                    listenTrackSong = song
+                    listenTrackAccumMs = 0L
+                    listenTrackCommitted = false
+                }
+                val dislikedSet = dislikedKeys.toSet()
+                val blockedNorms = blockedArtists.map { com.lxlia.player.lx.HomeFeedApi.normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
+                if (!com.lxlia.player.lx.HomeFeedApi.isSongHidden(song, dislikedSet, blockedNorms)) {
+                    recentSongs = listOf(song) + recentSongs.filter { it.key != song.key }
+                    store.saveRecentSongs(Song.listToJson(recentSongs))
+                }
                 refreshPersonalizationIfNeeded()
+            }
+        } else {
+            val now = System.currentTimeMillis()
+            if (listenTrackLastTickAt > 0L) {
+                listenTrackAccumMs += (now - listenTrackLastTickAt).coerceIn(0L, 10_000L)
+                listenTrackLastTickAt = 0L
+            }
+            if (state == "completed") {
+                flushListenHabit(completed = true)
             }
         }
         if (state == "playing" || state == "paused") savePlayback(true)
         syncPlaybackState()
+    }
+
+    internal fun recordArtistHabit(singer: String, delta: Double) {
+        if (singer.isBlank() || delta == 0.0) return
+        val now = System.currentTimeMillis()
+        for (name in com.lxlia.player.lx.HomeFeedApi.splitArtists(singer)) {
+            val prev = artistHabitScores[name]
+            val decayed = if (prev != null) {
+                val ageMs = (now - prev.second).coerceAtLeast(0L).toDouble()
+                prev.first * kotlin.math.exp(-ageMs / (21.0 * 86_400_000.0))
+            } else 0.0
+            artistHabitScores[name] = (decayed + delta).coerceIn(-25.0, 60.0) to now
+        }
+        if (artistHabitScores.size > 200) {
+            val keep = artistHabitScores.entries
+                .sortedByDescending { kotlin.math.abs(it.value.first) + (it.value.second / 1e13) }
+                .take(160)
+            artistHabitScores.clear()
+            keep.forEach { artistHabitScores[it.key] = it.value }
+        }
+    }
+
+    internal fun currentArtistHabitScores(): Map<String, Double> {
+        if (artistHabitScores.isEmpty()) return emptyMap()
+        val now = System.currentTimeMillis()
+        val out = linkedMapOf<String, Double>()
+        artistHabitScores.forEach { (artist, pair) ->
+            val ageMs = (now - pair.second).coerceAtLeast(0L).toDouble()
+            val v = pair.first * kotlin.math.exp(-ageMs / (21.0 * 86_400_000.0))
+            if (kotlin.math.abs(v) >= 0.08) out[artist] = v
+        }
+        return out
+    }
+
+    internal fun flushListenHabit(completed: Boolean) {
+        val song = listenTrackSong ?: return
+        if (listenTrackCommitted) return
+        val now = System.currentTimeMillis()
+        if (listenTrackLastTickAt > 0L) {
+            listenTrackAccumMs += (now - listenTrackLastTickAt).coerceIn(0L, 10_000L)
+            listenTrackLastTickAt = 0L
+        }
+        val dur = maxOf(duration, song.durationMs)
+        val listened = listenTrackAccumMs
+        val ratio = if (dur > 0L) listened.toDouble() / dur.toDouble() else 0.0
+        val isComplete = completed || ratio >= 0.65 || listened >= 90_000L
+        val isEarlySkip = !isComplete && listened in 1_500L..19_999L && dur > 45_000L && ratio < 0.22
+        val delta = when {
+            isComplete -> 3.6
+            isEarlySkip -> -1.8
+            listened >= 30_000L -> 1.2
+            else -> 0.0
+        }
+        if (delta != 0.0) {
+            listenTrackCommitted = true
+            recordArtistHabit(song.singer, delta)
+            if (isEarlySkip) {
+                recordSkippedSong48h(song)
+                pruneRoamPoolForArtist(song.singer)
+            }
+            habitDirtyEvents++
+            if (habitDirtyEvents >= 3 && hostReady && storeReady) {
+                refreshPersonalizationIfNeeded(force = true)
+            }
+            if (storeReady) scheduleSave(1200L)
+        }
     }
 
     private fun handlePlaybackTime(time: Long) {
@@ -830,10 +1080,21 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         if (resolving) return
         livePositionMs = time
         val now = System.currentTimeMillis()
+        if (playing) {
+            if (listenTrackLastTickAt > 0L) {
+                listenTrackAccumMs += (now - listenTrackLastTickAt).coerceIn(0L, 2_500L)
+            }
+            listenTrackLastTickAt = now
+            val dur = maxOf(duration, selected?.durationMs ?: 0L)
+            if (!listenTrackCommitted && (listenTrackAccumMs >= 90_000L || (dur > 30_000L && listenTrackAccumMs >= (dur * 0.65).toLong()))) {
+                flushListenHabit(completed = true)
+            }
+        }
         if (now - lastPositionUiAt >= if (showPlayer) 200 else 1000) {
             lastPositionUiAt = now
             positionMs = time
         }
+        pushSoundfieldPlaybackMeta(force = false)
         val current = PlaybackController.durationMs
         if (current != duration) duration = current
         tickAutoMix(time, current)
@@ -841,12 +1102,17 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     }
 
     internal fun syncPlaybackState() {
+        if (soundfieldState.mode == "slave") return
         queue = PlaybackController.queue
-        playing = PlaybackController.playing
         mode = PlaybackController.mode
-        selected = PlaybackController.current ?: selected
+        val ctrlCur = PlaybackController.current
+        if (ctrlCur != null && (PlaybackController.playing || PlaybackController.isResolving || selected == null || ctrlCur.key == selected?.key)) {
+            selected = ctrlCur
+        }
+        playing = PlaybackController.playing && ctrlCur?.key == selected?.key
         playbackUrl = PlaybackController.currentUrl
-        if (playbackUrl.isNotEmpty()) resolving = false
+        if (playbackUrl.isNotEmpty() || !PlaybackController.isResolving) resolving = false
+        pushSoundfieldPlaybackMeta(force = true)
     }
 
     // ---- 初始化 ----
@@ -869,6 +1135,9 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         }
         val pullReceiver = com.lxlia.player.lx.LanPullReceiver(deviceId, server)
         lanDiscovery = com.lxlia.player.lx.LanDiscovery(deviceId, deviceName)
+        server.onPeerAnnounce = { parsed, remoteIp ->
+            lanDiscovery?.injectPeer(parsed, remoteIp, replyUdp = true)
+        }
         lanDiscovery?.pullRequests = { lanSyncServer?.pullRequests() ?: org.json.JSONArray() }
         lanDiscovery?.autoSyncProvider = { lanAutoSync }
         lanDiscovery?.syncDigestProvider = { com.lxlia.player.lx.computeSyncDigest(playlists) }
@@ -898,6 +1167,77 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             lanPort = startedPort
             localLanIp = withContext(Dispatchers.IO) { com.lxlia.player.lx.LanDiscovery.localIpv4() }
         }.onFailure { message = "局域网同步启动失败：${it.message}" }
+        com.lxlia.player.audio.SoundfieldEngine.init(
+            context = app,
+            deviceId = { deviceId },
+            deviceName = { deviceName },
+            devices = { devices },
+            trustTokenFor = { peerId -> trustedMap[peerId]?.token ?: "" },
+            verifyTrust = { peerId, token -> verifyTrustedPeer(peerId, token) },
+            onState = { snap ->
+                viewModelScope.launch {
+                    val prevMode = soundfieldState.mode
+                    soundfieldState = snap
+                    if (snap.mode == "slave") {
+                        if (prevMode != "slave") {
+                            notify("已加入多设备声场 · 点击播放页右上角可随时调节", 2600)
+                        }
+                        syncPeerPlayerFromSoundfield(snap)
+                    } else if (prevMode == "slave") {
+                        exitPeerPlayerFromSoundfield()
+                    }
+                }
+            },
+            onPauseLocal = { viewModelScope.launch { if (playing) PlaybackController.pause() } },
+            onBarrierHold = { wantPlaying, _ ->
+                viewModelScope.launch {
+                    sfBarrierCommitJob?.cancel()
+                    if (wantPlaying && playing) {
+                        sfBarrierHoldActive = true
+                        PlaybackController.pause()
+                    }
+                }
+            },
+            onBarrierCommit = { wantPlaying, targetPosMs, startAtMasterMs ->
+                viewModelScope.launch {
+                    sfBarrierCommitJob?.cancel()
+                    if (!wantPlaying) {
+                        sfBarrierHoldActive = false
+                        return@launch
+                    }
+                    val releaseAt = startAtMasterMs - com.lxlia.player.audio.SoundfieldMath.TARGET_LEAD_MS
+                    val waitMs = (releaseAt - System.currentTimeMillis()).coerceAtLeast(0L)
+                    sfBarrierCommitJob = viewModelScope.launch {
+                        if (waitMs > 0L) kotlinx.coroutines.delay(waitMs)
+                        sfBarrierHoldActive = false
+                        if (kotlin.math.abs(PlaybackController.positionMs - targetPosMs) > 90L) {
+                            PlaybackController.seek(targetPosMs)
+                        }
+                        if (!PlaybackController.playing) {
+                            PlaybackController.resume()
+                        }
+                        syncPlaybackState()
+                        pushSoundfieldPlaybackMeta(force = true, fromBarrier = true)
+                    }
+                }
+            },
+            onRemoteCmd = { action, op, posMs, song ->
+                viewModelScope.launch {
+                    if (action == "playback") {
+                        when (op) {
+                            "toggle" -> togglePlayback()
+                            "play" -> if (!playing) togglePlayback()
+                            "pause" -> if (playing) togglePlayback()
+                            "seek" -> seek(posMs)
+                            "next" -> advance(1)
+                            "prev" -> advance(-1)
+                        }
+                    } else if (action == "play-song" && song != null) {
+                        playSong(song, queue.ifEmpty { listOf(song) }, preserveQueue = true, fromSoundfieldRemote = true)
+                    }
+                }
+            },
+        )
         lanSsid = lanDiscovery?.ssid ?: ""
         lanSyncServer?.onIncomingChanged = {
             viewModelScope.launch {
@@ -923,6 +1263,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
                     positionMs = snapshot.positionMs
                     livePositionMs = snapshot.positionMs
                     duration = snapshot.song.durationMs
+                    PlaybackController.restoreSnapshot(snapshot.song, snapshot.queue, snapshot.positionMs)
                     loadCoverColors(snapshot.song)
                 }
             }
@@ -942,7 +1283,9 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         // 先渲染上次的首页快照，网络刷新在后台替换，避免冷启动长时间空白。
         store.loadHomeCache("all").takeIf { it.isNotEmpty() }?.let { cached ->
             val parsed = HomeFeed.fromJson(cached)
-            if (parsed != null && parsed.charts.firstOrNull()?.parts?.isNotEmpty() == true) homeFeed = parsed
+            if (parsed != null && parsed.charts.firstOrNull()?.parts?.isNotEmpty() == true) {
+                homeFeed = com.lxlia.player.lx.HomeFeedApi.filterFeed(parsed, dislikedKeys.toSet(), blockedArtists)
+            }
         }
         val loadedPlaylists = parsePlaylists(data.playlistsJson)
         playlists = if (loadedPlaylists.none { it.isFavorite }) {
@@ -978,6 +1321,11 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         engine.onPersist = { save() }
         engine.onMessage = { notify(it, 2500) }
         engine.onError = { _ -> }
+        engine.onTrackAutoMatched = { original, matched ->
+            viewModelScope.launch(Dispatchers.Main.immediate) {
+                persistAutoMatchedSong(original, matched)
+            }
+        }
         sourceReady = engine.ready
         activeId = engine.activeId
         storeReady = true
@@ -1113,6 +1461,32 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotEmpty() }?.let(list::add)
             dislikedKeys = list.distinct()
         }
+        (settings["lxmine_blocked_artists"] as? JSONArray)?.let { arr ->
+            val list = mutableListOf<String>()
+            val seen = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                val raw = arr.optString(i).trim()
+                val norm = com.lxlia.player.lx.HomeFeedApi.normArtistToken(raw)
+                if (raw.isNotEmpty() && norm.isNotEmpty() && seen.add(norm)) list.add(raw)
+            }
+            blockedArtists = list
+        }
+        val rawHabits = settings["lxmine_artist_habits"] as? String
+            ?: (settings["lxmine_artist_habits"] as? JSONObject)?.toString()
+        if (!rawHabits.isNullOrBlank()) {
+            runCatching {
+                val obj = JSONObject(rawHabits)
+                artistHabitScores.clear()
+                obj.keys().forEach { artist ->
+                    val entry = obj.optJSONObject(artist)
+                    if (entry != null) {
+                        val s = entry.optDouble("s", Double.NaN)
+                        val t = entry.optLong("t", System.currentTimeMillis())
+                        if (s.isFinite()) artistHabitScores[artist] = s to t
+                    }
+                }
+            }
+        }
         val rawFx = settings["lxmine_audio_fx"] as? String ?: (settings["lxmine_audio_fx"] as? JSONObject)?.toString()
         if (!rawFx.isNullOrBlank()) {
             runCatching {
@@ -1145,6 +1519,29 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             settings["lxmine_mosaic_seed"] = libraryMosaicSeed
             if (storeReady) save()
         }
+        libraryViewMode = if (settings["lxmine_library_view_mode"] == "list") "list" else "mosaic"
+        (settings["lxmine_library_order"] as? JSONArray)?.let { arr ->
+            val list = mutableListOf<String>()
+            for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotEmpty() }?.let(list::add)
+            libraryOrder = list.distinct()
+        }
+        (settings["lxmine_hidden_home_sections"] as? JSONArray)?.let { arr ->
+            val list = mutableListOf<String>()
+            for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotEmpty() }?.let(list::add)
+            hiddenHomeSections = list.distinct()
+        }
+        val rawShapes = settings["lxmine_library_shapes"] as? String
+            ?: (settings["lxmine_library_shapes"] as? JSONObject)?.toString()
+        if (!rawShapes.isNullOrBlank()) {
+            runCatching {
+                val obj = JSONObject(rawShapes)
+                val map = linkedMapOf<String, String>()
+                obj.keys().forEach { k ->
+                    obj.optString(k).takeIf { it.isNotEmpty() }?.let { v -> map[k] = v }
+                }
+                libraryShapes = map
+            }
+        }
         PlaybackController.setLyricOffset(lyricOffset)
     }
 
@@ -1174,21 +1571,10 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val raw = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@launch
-                val decoded = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return@launch
-                val maxDim = 1920
-                val scale = minOf(1f, maxDim.toFloat() / maxOf(decoded.width, decoded.height).coerceAtLeast(1))
-                val bmp = if (scale < 0.99f) {
-                    android.graphics.Bitmap.createScaledBitmap(
-                        decoded,
-                        (decoded.width * scale).toInt().coerceAtLeast(1),
-                        (decoded.height * scale).toInt().coerceAtLeast(1),
-                        true,
-                    )
-                } else decoded
+                val bmp = com.lxlia.player.audio.OkHttpArtworkBitmapLoader.decodeSampledBitmap(raw, 1920) ?: return@launch
                 val out = java.io.ByteArrayOutputStream()
                 bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 86, out)
-                if (bmp !== decoded) bmp.recycle()
-                decoded.recycle()
+                bmp.recycle()
                 val jpegBytes = out.toByteArray()
                 val file = stageBgFile()
                 file.writeBytes(jpegBytes)
@@ -1230,21 +1616,10 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val raw = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@launch
-                val decoded = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return@launch
-                val maxDim = 1920
-                val scale = minOf(1f, maxDim.toFloat() / maxOf(decoded.width, decoded.height).coerceAtLeast(1))
-                val bmp = if (scale < 0.99f) {
-                    android.graphics.Bitmap.createScaledBitmap(
-                        decoded,
-                        (decoded.width * scale).toInt().coerceAtLeast(1),
-                        (decoded.height * scale).toInt().coerceAtLeast(1),
-                        true,
-                    )
-                } else decoded
+                val bmp = com.lxlia.player.audio.OkHttpArtworkBitmapLoader.decodeSampledBitmap(raw, 1920) ?: return@launch
                 val out = java.io.ByteArrayOutputStream()
                 bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 86, out)
-                if (bmp !== decoded) bmp.recycle()
-                decoded.recycle()
+                bmp.recycle()
                 val file = pageBgFile()
                 file.writeBytes(out.toByteArray())
                 withContext(Dispatchers.Main) {
@@ -1337,6 +1712,12 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         settings["lxmine_mobile_desktop_lyric_w"] = Math.round(mobileDesktopLyricWidth * 1000.0) / 1000.0
         settings["lxmine_sleep_finish_song"] = sleepFinishSong
         settings["lxmine_disliked_keys"] = JSONArray(dislikedKeys)
+        settings["lxmine_blocked_artists"] = JSONArray(blockedArtists)
+        val habitsJson = JSONObject()
+        artistHabitScores.forEach { (artist, pair) ->
+            habitsJson.put(artist, JSONObject().put("s", Math.round(pair.first * 100.0) / 100.0).put("t", pair.second))
+        }
+        settings["lxmine_artist_habits"] = habitsJson.toString()
         settings["lxmine_audio_fx"] = JSONObject()
             .put("preset", audioFx.preset)
             .put("customBands", JSONArray(audioFx.customBands))
@@ -1351,6 +1732,12 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             .put("choices", cacheObj)
             .toString()
         settings["lxmine_appearance"] = appearance
+        settings["lxmine_library_view_mode"] = libraryViewMode
+        settings["lxmine_library_order"] = JSONArray(libraryOrder)
+        settings["lxmine_hidden_home_sections"] = JSONArray(hiddenHomeSections)
+        val shapesObj = JSONObject()
+        libraryShapes.forEach { (k, v) -> shapesObj.put(k, v) }
+        settings["lxmine_library_shapes"] = shapesObj.toString()
         settings["lxlia_play_mode"] = mode
         settings["lxlia_lyric_offset"] = lyricOffset
         val sourcesSnapshot = sources.toList()
@@ -1421,15 +1808,21 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         return base + statusInset
     }
 
+    fun homeExpandedHeaderHeight(): Float = 148f + statusInset
+
     fun compactHeader(): Boolean = discoveryCompact || viewportHeight < 500
 
     fun primaryTitle(): String = when (tab) {
         "发现" -> "LxMine"
+        "随心听" -> "随心听"
         "资料库" -> "曲库"
         else -> "设置"
     }
 
-    fun headerSubtitle(): String = if (tab == "资料库") "${playlists.size} 个歌单" else ""
+    fun headerSubtitle(): String = when (tab) {
+        "资料库" -> "${playlists.size} 个歌单"
+        else -> ""
+    }
 
     fun secondaryHeader(): Boolean = openedPlaylist != null || downloadsOpen || settingsPanel != "main" || sourcesOpen || (tab == "发现" && searchOpen)
 
@@ -1499,13 +1892,19 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         searchOpen = false
         feedSection = ""
         error = ""
-        discoveryCompact = (primaryScrollOffsets[target] ?: 0f) > 56f
+        discoveryCompact = if (target == "发现") (primaryScrollOffsets["发现"] ?: 0f) > 56f else false
         searchMorph = if (discoveryCompact || viewportHeight < 500) 1f else 0f
+        if (target == "发现") maybeRefreshHomeOnResumeOrTab()
         lastScrollOffset = -1f
         scrollTravel = 0f
+        dockCollapsed = false
+        if (target == "随心听") {
+            startRoamMode(forceNext = false)
+        }
     }
 
-    // 底部播控一栏/两栏：由滑动方向累计决定（与鸿蒙 homeScroll 一致）。
+    // 底部播控一栏/两栏统一由主容器手指上下滑方向切换（对齐随心听），
+    // homeScroll 仅维护首页顶栏搜索胶囊几何与滚动偏移，绝不在触底回弹时误翻底栏。
     private var lastScrollOffset = -1f
     private val primaryScrollOffsets = mutableMapOf<String, Float>()
     private var scrollTravel = 0f
@@ -1518,52 +1917,15 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         ) {
             primaryScrollOffsets[tab] = offset
         }
-        if (tab == "发现" && !searchOpen && feedSection.isEmpty() && openedPlaylist == null) lastHomeScrollAt = System.currentTimeMillis()
-        if (searchOpen) return
-        // Header geometry follows the current scroll position even when dock
-        // direction tracking is suppressed or the final frame has stopped moving.
-        var headerChanged = false
-        if (tab == "发现" && feedSection.isEmpty() && openedPlaylist == null) {
+        if (tab == "发现" && !searchOpen && feedSection.isEmpty() && openedPlaylist == null) {
+            lastHomeScrollAt = System.currentTimeMillis()
             val next = offset > 56f || (offset > 4f && discoveryCompact)
-            headerChanged = next != discoveryCompact
             discoveryCompact = next
             searchMorph = if (next || viewportHeight < 500) 1f else 0f
         }
-        if (System.currentTimeMillis() < suppressScrollUntil) {
-            lastScrollOffset = offset
-            return
-        }
         if (offset > maxScrollSeen + 2) maxScrollSeen = offset
         if (offset < maxScrollSeen - 90) homeAtBottom = false
-        if (!canTrackDock) {
-            lastScrollOffset = offset
-            scrollTravel = 0f
-            return
-        }
-        val atBottom = homeAtBottom && tab == "发现"
-        val previous = lastScrollOffset
         lastScrollOffset = offset
-        if (previous < 0) return
-        val delta = (offset - previous).coerceIn(-60f, 60f)
-        if (kotlin.math.abs(delta) < 0.5f) return
-        if (scrollTravel != 0f && (delta > 0) != (scrollTravel > 0)) scrollTravel = 0f
-        scrollTravel += delta
-        var dock = dockCollapsed
-        if (offset <= 4) {
-            dock = false
-            scrollTravel = 0f
-        } else if (scrollTravel > 44) dock = true
-        else if (scrollTravel < -44 && !atBottom) dock = false
-        if (atBottom) scrollTravel = minOf(scrollTravel, 0f)
-        if (dock != dockCollapsed) {
-            dockCollapsed = dock
-            chipAnchorHoldUntil = System.currentTimeMillis() + 700
-        }
-        if (headerChanged) {
-            suppressScrollUntil = System.currentTimeMillis() + 400
-            lastScrollOffset = offset
-            scrollTravel = 0f
-        }
     }
 
     var chipAnchorHoldUntil = 0L
@@ -1575,6 +1937,16 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         suppressScrollUntil = System.currentTimeMillis() + 600
     }
 
+    /** 全一级页面统一：手指上滑收起一栏、下滑展开两栏（与随心听手感完全对齐）。 */
+    fun setDockCollapsedFromSwipe(collapsed: Boolean) {
+        if (dockCollapsed != collapsed) {
+            dockCollapsed = collapsed
+            scrollTravel = 0f
+            lastScrollOffset = -1f
+            chipAnchorHoldUntil = System.currentTimeMillis() + 700
+        }
+    }
+
     fun onHomeChip(anchor: String) {
         homeChipAnchor = anchor
         chipAnchorHoldUntil = System.currentTimeMillis() + 800
@@ -1582,30 +1954,58 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
 
     /** 首页板块锚点偏移（首页列表记录）与胶囊点击后的滚动请求。 */
     internal val anchorOffsets = mutableMapOf<String, Float>()
+    var homeChipsRestYDp by mutableFloatStateOf(-1f)
     var scrollRequest by mutableStateOf<String?>(null)
 
     fun storeAnchorOffset(anchor: String, y: Float) {
         anchorOffsets[anchor] = y
+        if (anchor == "chipsSlot" && kotlin.math.abs(homeChipsRestYDp - y) > 0.5f) {
+            homeChipsRestYDp = y
+        }
     }
 
     fun requestScrollToAnchor(anchor: String) {
         scrollRequest = anchor
     }
 
+    fun hideHomeSection(sectionId: String, label: String) {
+        if (sectionId !in hiddenHomeSections) {
+            hiddenHomeSections = hiddenHomeSections + sectionId
+            save()
+        }
+        notify("已关闭「$label」，可在「设置 → 通用与交互」中重新开启", 2200)
+    }
+
+    fun setHomeSectionVisible(sectionId: String, visible: Boolean) {
+        hiddenHomeSections = if (visible) {
+            hiddenHomeSections.filterNot { it == sectionId }
+        } else {
+            (hiddenHomeSections + sectionId).distinct()
+        }
+        save()
+    }
+
+    private val orderedHomeAnchors = arrayOf("banner", "forYou", "newSongs", "playlists", "charts", "hot", "category")
+
     /**
-     * 胶囊高亮：取最后一个滚过胶囊栏下沿的板块；页底强制“分类”
-     * （与鸿蒙 300ms 几何轮询等价的实现）。
+     * 胶囊高亮：取最后一个滚过胶囊栏下沿的可见板块；页底高亮最后一个可见板块。
+     * 全程零临时 List 分配，防止首页滚动高频 GC。
      */
     fun updateChipAnchorFromScroll(offset: Float) {
         if (System.currentTimeMillis() < chipAnchorHoldUntil) return
-        val line = headerHeight() + 150f
-        val ordered = listOf("banner", "newSongs", "playlists", "charts", "hot", "category")
+        val line = statusInset + 180f
+        val hidden = hiddenHomeSections
         var active = "banner"
-        for (anchor in ordered) {
+        var lastVisible = ""
+        for (anchor in orderedHomeAnchors) {
+            if (anchor != "banner" && anchor in hidden) continue
+            if (anchor != "banner") lastVisible = anchor
             val y = anchorOffsets[anchor] ?: continue
             if (y - offset <= line) active = anchor else break
         }
-        if (homeAtBottom) active = "category"
+        if (homeAtBottom && lastVisible.isNotEmpty()) {
+            active = lastVisible
+        }
         if (active != homeChipAnchor) homeChipAnchor = active
     }
 
@@ -1683,6 +2083,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         PlaybackController.onSourceReady = null
         PlaybackController.onBluetoothAudioChanged = null
         PlaybackController.onBeforeCompleted = null
+        PlaybackController.onRoamAdvance = null
         PlaybackController.onAutoMixCommit = null
         PlaybackController.onSongChanged = null
         lanSyncServer?.onIncomingChanged = null

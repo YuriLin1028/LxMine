@@ -21,9 +21,13 @@ export struct LaunchScene {
     if (this.finished) return;
     this.finished = true;
     clearTimeout(this.timeout);
-    this.getUIContext().animateTo({ duration: 280, curve: curves.cubicBezierCurve(0.22, 1, 0.36, 1) }, () => {
+    try {
+      this.getUIContext().animateTo({ duration: 280, curve: curves.cubicBezierCurve(0.22, 1, 0.36, 1) }, () => {
+        this.revealOpacity = 0;
+      });
+    } catch (_) {
       this.revealOpacity = 0;
-    });
+    }
     setTimeout(() => {
       this.stopHighRefresh();
       this.onFinish();
@@ -65,6 +69,7 @@ export struct LaunchScene {
       .javaScriptAccess(true).backgroundColor('#05070B').width('100%').height('100%')
       .opacity(this.revealOpacity)
       .javaScriptProxy({ object: this.host, name: '__lxStartup', methodList: ['done'], controller: this.controller })
+      .onRenderExited(() => { this.complete(); })
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
 }

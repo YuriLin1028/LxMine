@@ -69,6 +69,8 @@ export struct PlayerMoreSheet {
   @Prop desktopLyricsLocked: boolean = false;
   @Prop mobileDesktopLyricsSupported: boolean = false;
   @Prop wallpaperMode: boolean = false;
+  @Prop soundfieldSummary: string = '多设备协同 · 拖拽摆位与声学校准';
+  @Prop soundfieldActive: boolean = false;
 
   onAddToPlaylist: () => void = () => {};
   onSwitchPlatform: () => void = () => {};
@@ -77,11 +79,13 @@ export struct PlayerMoreSheet {
   onDownload: () => void = () => {};
   onSelectQuality: (value: string) => void = () => {};
   onOpenAudioFx: () => void = () => {};
+  onOpenSoundfield: () => void = () => {};
   onViewArtist: () => void = () => {};
   onViewAlbum: () => void = () => {};
   onToggleAutoMix: (enabled: boolean) => void = () => {};
   onTogglePlayPauseFade: (enabled: boolean) => void = () => {};
   onDislike: () => void = () => {};
+  onBlockArtist: () => void = () => {};
   onSimilarSongs: () => void = () => {};
   onOpenSleepTimer: () => void = () => {};
   onVolume: (value: number) => void = () => {};
@@ -271,6 +275,17 @@ export struct PlayerMoreSheet {
           action: () => this.onOpenAudioFx()
         })
 
+        // 6.5 自组声场（多设备协同空间声场）
+        this.itemRow({
+          icon: $r('app.media.ic_roam'),
+          title: '自组声场 Beta',
+          subtitle: '将局域网多台设备组成 2.0 / 2.1 / 环绕声场与声学校准',
+          trailing: this.soundfieldSummary,
+          accent: this.soundfieldActive,
+          chevron: true,
+          action: () => this.onOpenSoundfield()
+        })
+
         // 7. 查看艺人：xxx
         this.itemRow({
           icon: $r('app.media.ic_search'),
@@ -361,6 +376,16 @@ export struct PlayerMoreSheet {
             title: '不感兴趣',
             subtitle: '减少相似推荐并立即切至下一首',
             action: () => this.onDislike()
+          })
+        }
+
+        // 10b. 屏蔽歌手
+        if (this.song.singer && this.song.singer.trim() && this.song.singer.trim() !== '未知歌手') {
+          this.itemRow({
+            icon: $r('app.media.ic_close'),
+            title: `屏蔽歌手：${this.artistDisplay()}`,
+            subtitle: '推荐与随心听不再出现该歌手的作品',
+            action: () => this.onBlockArtist()
           })
         }
 

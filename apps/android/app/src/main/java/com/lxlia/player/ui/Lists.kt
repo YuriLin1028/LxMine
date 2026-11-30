@@ -94,6 +94,8 @@ fun SongRow(
     onSwitchPlatform: (() -> Unit)? = null,
     onRemove: (() -> Unit)? = null,
     removeLabel: String = "从歌单移除",
+    onDislike: (() -> Unit)? = null,
+    onBlockArtist: (() -> Unit)? = null,
 ) {
     var expanded by remember { mutableStateOf(false) }
     val canSwitch = onSwitchPlatform != null && song.source != "local"
@@ -109,6 +111,12 @@ fun SongRow(
             }
             if (showDownload && song.source != "local") {
                 add(GlassMenuItem("下载歌曲") { onDownload() })
+            }
+            if (onDislike != null && song.source != "local") {
+                add(GlassMenuItem("不感兴趣") { onDislike() })
+            }
+            if (onBlockArtist != null && song.singer.isNotBlank() && song.singer != "未知歌手" && song.singer != "本地文件") {
+                add(GlassMenuItem("屏蔽歌手") { onBlockArtist() })
             }
             if (onRemove != null) {
                 add(GlassMenuItem(removeLabel) { onRemove() })

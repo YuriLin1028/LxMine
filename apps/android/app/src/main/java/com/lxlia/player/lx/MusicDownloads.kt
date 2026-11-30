@@ -1,7 +1,7 @@
 package com.lxlia.player.lx
 
-import android.content.Context
 import android.content.ContentValues
+import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -11,16 +11,21 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 data class DownloadRemoveResult(
     val removedPaths: List<String> = emptyList(),
@@ -29,15 +34,25 @@ data class DownloadRemoveResult(
     val failedFileCount: Int = 0,
 )
 
+data class DownloadEnqueueSpec(
+    val song: Song,
+    val quality: String,
+    val url: String = "",
+    val targetTreeUri: Uri? = null,
+)
+
 data class MusicDownload(
     val id: String,
     val song: Song,
     val quality: String,
-    val state: String = "downloading",
+    val state: String = "queued",
     val received: Long = 0,
     val total: Long = 0,
+    val speedBytesPerSec: Long = 0,
     val path: String = "",
     val error: String = "",
+    val sourceUrl: String = "",
+    val targetTreeUri: String = "",
     val publicUri: String = "",
     val exportError: String = "",
     val publicLocation: String = "",
@@ -52,6 +67,8 @@ data class MusicDownload(
         .put("total", total)
         .put("path", path)
         .put("error", error)
+        .put("sourceUrl", sourceUrl)
+        .put("targetTreeUri", targetTreeUri)
         .put("publicUri", publicUri)
         .put("exportError", exportError)
         .put("publicLocation", publicLocation)
@@ -75,8 +92,11 @@ data class MusicDownload(
                 state = json.optString("state", "failed"),
                 received = json.optLong("received"),
                 total = json.optLong("total"),
+                speedBytesPerSec = 0L,
                 path = json.optString("path"),
                 error = json.optString("error"),
+                sourceUrl = json.optString("sourceUrl"),
+                targetTreeUri = json.optString("targetTreeUri"),
                 publicUri = json.optString("publicUri"),
                 exportError = json.optString("exportError"),
                 publicLocation = json.optString("publicLocation"),
@@ -87,19 +107,36 @@ data class MusicDownload(
 }
 
 /**
- * 下载：系统下载器在部分音乐主机上会被拒，这里统一用流式 HTTP，
- * 校验响应与音频文件头后再落盘；取消和失败不产生成功记录。
+ * 限流队列式断点下载引擎：
+ * - 全局严格限制最大并发数（2 路），杜绝批量下载打满 I/O 与线程导致 UI 掉帧；
+ * - 复用单一 OkHttpClient 与全局合并节流（>=550ms），避免每路任务频繁刷新 Compose；
+ * - 原生支持暂停（保留 .part 分片）、HTTP Range 断点续传、失败自动重解析直链与优先插队。
  */
-class MusicDownloads(private val context: Context, private val http: OkHttpClient) {
+class MusicDownloads(private val context: Context, http: OkHttpClient) {
+    private val downloadHttp: OkHttpClient = http.newBuilder()
+        .readTimeout(120, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .build()
     private val dir = File(context.filesDir, "Downloads").apply { if (!exists()) mkdirs() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val items: MutableList<MusicDownload> = java.util.Collections.synchronizedList(mutableListOf())
     private val jobs = ConcurrentHashMap<String, Job>()
+    private val activeCalls = ConcurrentHashMap<String, Call>()
+    private val stopReasons = ConcurrentHashMap<String, String>() // "pause" | "cancel"
     private val persistenceLock = Any()
     private val exportLock = Mutex()
+    private val lastProgressEmitAt = AtomicLong(0L)
+    @Volatile private var pendingProgressJob: Job? = null
+    @Volatile private var pendingPersistJob: Job? = null
 
     var onChange: (List<MusicDownload>) -> Unit = {}
     var onError: (String) -> Unit = {}
+    var urlResolver: (suspend (Song, String) -> Pair<String, String>)? = null
+
+    companion object {
+        private const val MAX_CONCURRENT = 2
+        private const val PROGRESS_EMIT_INTERVAL_MS = 550L
+    }
 
     fun initialize() {
         try {
@@ -108,29 +145,79 @@ class MusicDownloads(private val context: Context, private val http: OkHttpClien
                 val array = JSONArray(saved)
                 for (index in 0 until array.length()) {
                     val item = MusicDownload.fromJson(array.optJSONObject(index) ?: continue) ?: continue
-                    // 进程被杀后残留的下载状态：标为中断，让用户重试。
-                    items.add(if (item.state == "downloading") item.copy(state = "interrupted", error = "下载被中断，请重试") else item)
+                    val normalized = if (item.state == "downloading" || item.state == "queued") {
+                        item.copy(state = "paused", speedBytesPerSec = 0L, error = "上次下载已暂停，可点击继续")
+                    } else {
+                        item.copy(speedBytesPerSec = 0L)
+                    }
+                    items.add(normalized)
                 }
             }
         } catch (_: Exception) {
             items.clear()
         }
-        publish()
+        emitNow()
         if (Build.VERSION.SDK_INT >= 29) scope.launch {
-            items().filter { it.state == "complete" }.forEach { exportPublic(it.id) }
+            items().filter { it.state == "complete" && it.publicUri.isEmpty() }.forEach { exportPublic(it.id) }
         }
     }
 
-    private fun publish(persist: Boolean = false) {
-        if (persist) {
-            runCatching { synchronized(persistenceLock) {
+    private fun notifyError(message: String) {
+        scope.launch(Dispatchers.Main) { onError(message) }
+    }
+
+    private fun emitNow() {
+        pendingProgressJob?.cancel()
+        pendingProgressJob = null
+        lastProgressEmitAt.set(System.currentTimeMillis())
+        val snap = items()
+        scope.launch(Dispatchers.Main) { onChange(snap) }
+    }
+
+    private fun emitProgressCoalesced() {
+        val now = System.currentTimeMillis()
+        val elapsed = now - lastProgressEmitAt.get()
+        if (elapsed >= PROGRESS_EMIT_INTERVAL_MS) {
+            emitNow()
+            return
+        }
+        if (pendingProgressJob?.isActive == true) return
+        pendingProgressJob = scope.launch {
+            delay((PROGRESS_EMIT_INTERVAL_MS - elapsed).coerceAtLeast(80L))
+            emitNow()
+        }
+    }
+
+    private fun schedulePersist(immediate: Boolean = false) {
+        if (immediate) {
+            pendingPersistJob?.cancel()
+            pendingPersistJob = null
+            persistNow()
+            return
+        }
+        if (pendingPersistJob?.isActive == true) return
+        pendingPersistJob = scope.launch {
+            delay(260L)
+            persistNow()
+        }
+    }
+
+    private fun persistNow() {
+        runCatching {
+            synchronized(persistenceLock) {
                 val temporary = File(dir, "index.json.tmp")
                 temporary.writeText(JSONArray().apply { items().forEach { put(it.toJson()) } }.toString())
                 check(temporary.renameTo(File(dir, "index.json"))) { "无法更新下载记录" }
-            } }.onFailure { onError("下载记录保存失败：${it.message}") }
-        }
-        scope.launch(Dispatchers.Main) { onChange(items()) }
+            }
+        }.onFailure { notifyError("下载记录保存失败：${it.message}") }
     }
+
+    private fun publish(persist: Boolean = false, immediatePersist: Boolean = false) {
+        if (persist) schedulePersist(immediatePersist)
+        emitNow()
+    }
+
+    private fun tempFileFor(id: String): File = File(context.cacheDir, "lxmine-download-$id.part")
 
     fun offline(song: Song): String {
         val item = items().firstOrNull { it.song.key == song.key && it.state == "complete" } ?: return ""
@@ -140,57 +227,314 @@ class MusicDownloads(private val context: Context, private val http: OkHttpClien
 
     fun isDownloadedOrActive(song: Song): Boolean {
         if (offline(song).isNotEmpty()) return true
-        return items().any { it.song.key == song.key && it.state == "downloading" }
+        return items().any { it.song.key == song.key && (it.state == "downloading" || it.state == "queued") }
     }
 
     fun items(): List<MusicDownload> = synchronized(items) { items.toList() }
 
     fun start(song: Song, quality: String, url: String, targetTreeUri: Uri? = null) {
-        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) throw IllegalStateException("无法开始下载")
-        val id = "${System.currentTimeMillis()}-${(0..1_000_000).random().toString(36)}"
-        val extension = if (quality.contains("flac")) "flac" else "mp3"
-        val temp = File(context.cacheDir, "lxmine-download-$id.part")
-        var item = MusicDownload(
-            id = id,
-            song = song,
-            quality = quality,
-            state = "downloading",
-            path = File(dir, "$id.$extension").absolutePath,
-        )
-        synchronized(items) {
-            if (items.any { it.song.key == song.key && it.state == "downloading" }) throw IllegalStateException("这首歌曲正在下载")
-            items.add(0, item)
+        if (url.isNotEmpty() && !url.startsWith("http://", true) && !url.startsWith("https://", true)) {
+            throw IllegalStateException("无法开始下载")
         }
-        publish(true)
-        jobs[id] = scope.launch {
-            try {
-                download(item, temp, url) { update -> item = update; replace(update) }
-                val finalItem = items().firstOrNull { it.id == id } ?: return@launch
-                if (finalItem.state == "downloading") {
-                    val updated = finalItem.copy(
-                        state = "complete",
-                        received = temp.length(),
-                        total = temp.length(),
+        val already = synchronized(items) {
+            items.any { it.song.key == song.key && (it.state == "downloading" || it.state == "queued") }
+        }
+        if (already) throw IllegalStateException("这首歌曲已在下载队列中")
+        enqueueBatch(listOf(DownloadEnqueueSpec(song = song, quality = quality, url = url, targetTreeUri = targetTreeUri)))
+    }
+
+    fun enqueueBatch(specs: List<DownloadEnqueueSpec>): Int {
+        if (specs.isEmpty()) return 0
+        var added = 0
+        synchronized(items) {
+            val newEntries = mutableListOf<MusicDownload>()
+            for (spec in specs) {
+                val key = spec.song.key
+                if (items.any { it.song.key == key && (it.state == "downloading" || it.state == "queued") }) continue
+                if (newEntries.any { it.song.key == key }) continue
+                val existingIdx = items.indexOfFirst {
+                    it.song.key == key && it.state in setOf("paused", "failed", "interrupted", "cancelled")
+                }
+                if (existingIdx >= 0) {
+                    val old = items[existingIdx]
+                    items[existingIdx] = old.copy(
+                        state = "queued",
+                        error = "",
+                        speedBytesPerSec = 0L,
+                        quality = spec.quality.ifEmpty { old.quality },
+                        sourceUrl = spec.url.ifEmpty { old.sourceUrl },
+                        targetTreeUri = spec.targetTreeUri?.toString() ?: old.targetTreeUri,
                     )
-                    if (!temp.renameTo(File(finalItem.path))) throw IllegalStateException("保存文件失败")
+                    added++
+                    continue
+                }
+                val id = "${System.currentTimeMillis()}-${(0..1_000_000).random().toString(36)}"
+                val q = spec.quality.ifEmpty { "128k" }
+                val extension = if (q.contains("flac", true)) "flac" else "mp3"
+                newEntries.add(
+                    MusicDownload(
+                        id = id,
+                        song = spec.song,
+                        quality = q,
+                        state = "queued",
+                        path = File(dir, "$id.$extension").absolutePath,
+                        sourceUrl = spec.url,
+                        targetTreeUri = spec.targetTreeUri?.toString().orEmpty(),
+                    )
+                )
+                added++
+            }
+            if (newEntries.isNotEmpty()) {
+                items.addAll(0, newEntries)
+            }
+        }
+        if (added > 0) {
+            publish(persist = true, immediatePersist = false)
+            pumpQueue()
+        }
+        return added
+    }
+
+    private fun pumpQueue() {
+        while (true) {
+            val next = synchronized(items) {
+                if (jobs.size >= MAX_CONCURRENT) null
+                else items.firstOrNull { it.state == "queued" && !jobs.containsKey(it.id) }
+            } ?: break
+            launchTask(next.id)
+        }
+    }
+
+    private fun launchTask(id: String) {
+        val started = synchronized(items) {
+            if (jobs.containsKey(id)) return
+            val idx = items.indexOfFirst { it.id == id }
+            if (idx < 0) return
+            val cur = items[idx]
+            if (cur.state != "queued") return
+            val next = cur.copy(state = "downloading", error = "", speedBytesPerSec = 0L)
+            items[idx] = next
+            next
+        }
+        stopReasons.remove(id)
+        publish(persist = true, immediatePersist = false)
+        jobs[id] = scope.launch {
+            var current = started
+            val temp = tempFileFor(id)
+            try {
+                var resolvedUrl = current.sourceUrl.trim()
+                if (resolvedUrl.isEmpty() || (!resolvedUrl.startsWith("http://", true) && !resolvedUrl.startsWith("https://", true))) {
+                    val resolver = urlResolver ?: throw IllegalStateException("暂未获取到有效下载地址")
+                    val (freshUrl, freshQuality) = resolver(current.song, current.quality)
+                    if (stopReasons.containsKey(id)) return@launch
+                    resolvedUrl = freshUrl.trim()
+                    if (resolvedUrl.isEmpty()) throw IllegalStateException("暂未获取到有效下载地址")
+                    val ext = if (freshQuality.contains("flac", true)) "flac" else "mp3"
+                    val updatedPath = if (current.path.endsWith(".$ext", true)) current.path else File(dir, "${current.id}.$ext").absolutePath
+                    current = current.copy(
+                        sourceUrl = resolvedUrl,
+                        quality = freshQuality.ifEmpty { current.quality },
+                        path = updatedPath,
+                    )
+                    replaceInMemory(current)
+                }
+                download(current, temp, resolvedUrl) { update ->
+                    current = update
+                    replaceProgress(update)
+                }
+                val latest = items().firstOrNull { it.id == id } ?: return@launch
+                if (latest.state == "downloading") {
+                    val size = temp.length()
+                    val updated = latest.copy(
+                        state = "complete",
+                        received = size,
+                        total = size,
+                        speedBytesPerSec = 0L,
+                        error = "",
+                    )
+                    if (!temp.renameTo(File(latest.path))) throw IllegalStateException("保存文件失败")
                     replace(updated, persist = true)
-                    if (targetTreeUri != null) {
-                        runCatching { exportToTree(id, targetTreeUri) }
+                    val tree = latest.targetTreeUri.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                    if (tree != null) {
+                        runCatching { exportToTree(id, tree) }
                             .onFailure { if (Build.VERSION.SDK_INT >= 29) exportPublic(id) }
                     } else if (Build.VERSION.SDK_INT >= 29) {
                         exportPublic(id)
                     }
                 }
             } catch (error: Throwable) {
-                val current = items().firstOrNull { it.id == id }
-                if (current != null && current.state == "downloading") {
-                    temp.delete()
-                    replace(current.copy(state = "failed", error = error.message ?: "下载失败"), persist = true)
-                    onError("下载失败：${error.message}")
+                val reason = stopReasons.remove(id)
+                val latest = items().firstOrNull { it.id == id }
+                if (latest != null) {
+                    when {
+                        reason == "pause" || latest.state == "paused" -> {
+                            replace(latest.copy(state = "paused", error = "", speedBytesPerSec = 0L), persist = true)
+                        }
+                        reason == "cancel" || latest.state == "cancelled" -> {
+                            temp.delete()
+                            replace(latest.copy(state = "cancelled", error = "已取消", speedBytesPerSec = 0L), persist = true)
+                        }
+                        latest.state == "downloading" -> {
+                            replace(
+                                latest.copy(
+                                    state = "failed",
+                                    sourceUrl = "",
+                                    speedBytesPerSec = 0L,
+                                    error = error.message ?: "下载失败",
+                                ),
+                                persist = true,
+                            )
+                            notifyError("下载失败（${latest.song.name}）：${error.message}")
+                        }
+                    }
                 }
             } finally {
+                activeCalls.remove(id)
                 jobs.remove(id)
+                pumpQueue()
             }
+        }
+    }
+
+    fun pause(id: String) {
+        var wasActive = false
+        var changed = false
+        synchronized(items) {
+            val idx = items.indexOfFirst { it.id == id }
+            if (idx >= 0) {
+                val cur = items[idx]
+                if (cur.state == "queued") {
+                    items[idx] = cur.copy(state = "paused", error = "", speedBytesPerSec = 0L)
+                    changed = true
+                } else if (cur.state == "downloading") {
+                    items[idx] = cur.copy(state = "paused", error = "", speedBytesPerSec = 0L)
+                    wasActive = true
+                    changed = true
+                }
+            }
+        }
+        if (wasActive) {
+            stopReasons[id] = "pause"
+            activeCalls.remove(id)?.cancel()
+            jobs[id]?.cancel()
+        }
+        if (changed) {
+            publish(persist = true, immediatePersist = false)
+            pumpQueue()
+        }
+    }
+
+    fun resume(id: String) {
+        var changed = false
+        synchronized(items) {
+            val idx = items.indexOfFirst { it.id == id }
+            if (idx >= 0) {
+                val cur = items[idx]
+                if (cur.state in setOf("paused", "failed", "interrupted", "cancelled")) {
+                    val resetPartial = cur.state == "failed" || cur.state == "cancelled"
+                    if (resetPartial) tempFileFor(id).delete()
+                    items[idx] = cur.copy(
+                        state = "queued",
+                        error = "",
+                        speedBytesPerSec = 0L,
+                        sourceUrl = if (resetPartial) "" else cur.sourceUrl,
+                        received = if (resetPartial) 0L else cur.received,
+                        total = if (resetPartial) 0L else cur.total,
+                    )
+                    changed = true
+                }
+            }
+        }
+        if (changed) {
+            stopReasons.remove(id)
+            publish(persist = true, immediatePersist = false)
+            pumpQueue()
+        }
+    }
+
+    fun prioritize(id: String) {
+        var changed = false
+        synchronized(items) {
+            val idx = items.indexOfFirst { it.id == id }
+            if (idx > 0) {
+                val cur = items[idx]
+                if (cur.state == "queued" || cur.state == "paused") {
+                    val moved = cur.copy(state = "queued", error = "", speedBytesPerSec = 0L)
+                    items.removeAt(idx)
+                    val insertAt = items.indexOfFirst { it.state != "downloading" }.let { if (it < 0) items.size else it }
+                    items.add(insertAt, moved)
+                    changed = true
+                }
+            }
+        }
+        if (changed) {
+            publish(persist = true, immediatePersist = false)
+            pumpQueue()
+        }
+    }
+
+    fun pauseAll() {
+        val activeToStop = mutableListOf<String>()
+        var changed = false
+        synchronized(items) {
+            for (i in items.indices) {
+                val cur = items[i]
+                if (cur.state == "queued" || cur.state == "downloading") {
+                    if (cur.state == "downloading") activeToStop.add(cur.id)
+                    items[i] = cur.copy(state = "paused", error = "", speedBytesPerSec = 0L)
+                    changed = true
+                }
+            }
+        }
+        for (id in activeToStop) {
+            stopReasons[id] = "pause"
+            activeCalls.remove(id)?.cancel()
+            jobs[id]?.cancel()
+        }
+        if (changed) publish(persist = true, immediatePersist = false)
+    }
+
+    fun resumeAll() {
+        var changed = false
+        synchronized(items) {
+            for (i in items.indices) {
+                val cur = items[i]
+                if (cur.state == "paused" || cur.state == "interrupted") {
+                    items[i] = cur.copy(state = "queued", error = "", speedBytesPerSec = 0L)
+                    stopReasons.remove(cur.id)
+                    changed = true
+                }
+            }
+        }
+        if (changed) {
+            publish(persist = true, immediatePersist = false)
+            pumpQueue()
+        }
+    }
+
+    fun retryFailed() {
+        var changed = false
+        synchronized(items) {
+            for (i in items.indices) {
+                val cur = items[i]
+                if (cur.state in setOf("failed", "interrupted", "cancelled")) {
+                    tempFileFor(cur.id).delete()
+                    items[i] = cur.copy(
+                        state = "queued",
+                        sourceUrl = "",
+                        received = 0L,
+                        total = 0L,
+                        speedBytesPerSec = 0L,
+                        error = "",
+                    )
+                    stopReasons.remove(cur.id)
+                    changed = true
+                }
+            }
+        }
+        if (changed) {
+            publish(persist = true, immediatePersist = false)
+            pumpQueue()
         }
     }
 
@@ -266,7 +610,7 @@ class MusicDownloads(private val context: Context, private val http: OkHttpClien
             } catch (error: Exception) {
                 uri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
                 replace(item.copy(exportError = error.message ?: "保存到系统失败"), true)
-                onError("音乐已下载，保存到系统失败：${error.message}")
+                notifyError("音乐已下载，保存到系统失败：${error.message}")
             }
         }
     }
@@ -276,6 +620,7 @@ class MusicDownloads(private val context: Context, private val http: OkHttpClien
             .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").take(160).ifBlank { "LxMine" }
         return "$name.${audioFormat(item).first}"
     }
+
     private fun audioFormat(item: MusicDownload): Pair<String, String> {
         val prefix = runCatching {
             File(item.path).inputStream().use { input ->
@@ -305,12 +650,21 @@ class MusicDownloads(private val context: Context, private val http: OkHttpClien
         }
     }
 
-    private fun replace(item: MusicDownload, persist: Boolean = false) {
+    private fun replaceInMemory(item: MusicDownload) {
         synchronized(items) {
             val index = items.indexOfFirst { it.id == item.id }
             if (index >= 0) items[index] = item
         }
-        publish(persist)
+    }
+
+    private fun replaceProgress(item: MusicDownload) {
+        replaceInMemory(item)
+        emitProgressCoalesced()
+    }
+
+    private fun replace(item: MusicDownload, persist: Boolean = false) {
+        replaceInMemory(item)
+        publish(persist = persist, immediatePersist = false)
     }
 
     private suspend fun download(
@@ -319,60 +673,107 @@ class MusicDownloads(private val context: Context, private val http: OkHttpClien
         url: String,
         update: (MusicDownload) -> Unit,
     ) = withContext(Dispatchers.IO) {
-        val request = Request.Builder()
+        var resumeOffset = if (temp.isFile && temp.length() > 0L) temp.length() else 0L
+        val reqBuilder = Request.Builder()
             .url(url)
-            .header("User-Agent", "Mozilla/5.0 LxMine/1.0")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
             .header("Accept-Encoding", "identity")
-            .build()
-        http.newBuilder().readTimeout(120, java.util.concurrent.TimeUnit.SECONDS).build()
-            .newCall(request).execute().use { response ->
-                if (!response.isSuccessful) throw IllegalStateException("音源服务器返回 HTTP ${response.code}")
-                val body = response.body ?: throw IllegalStateException("下载响应为空")
-                val total = body.contentLength()
-                var received = 0L
-                var lastPublish = 0L
+        if (resumeOffset > 0L) {
+            reqBuilder.header("Range", "bytes=$resumeOffset-")
+        }
+        val call = downloadHttp.newCall(reqBuilder.build())
+        activeCalls[item.id] = call
+        call.execute().use { response ->
+            if (response.code == 416 && resumeOffset > 0L) {
                 temp.delete()
-                temp.outputStream().use { output ->
-                    body.byteStream().use { input ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            if (items.firstOrNull { it.id == item.id }?.state != "downloading") {
-                                throw IllegalStateException("已取消")
-                            }
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            output.write(buffer, 0, read)
-                            received += read
-                            val now = System.currentTimeMillis()
-                            if (now - lastPublish > 450) {
-                                lastPublish = now
-                                update(item.copy(received = received, total = if (total > 0) total else received))
-                            }
+                throw IllegalStateException("断点位置失效，请重试")
+            }
+            if (!response.isSuccessful) throw IllegalStateException("音源服务器返回 HTTP ${response.code}")
+            val body = response.body ?: throw IllegalStateException("下载响应为空")
+            val contentType = response.header("Content-Type").orEmpty()
+            if (contentType.contains("text/html", true) || contentType.contains("application/json", true)) {
+                throw IllegalStateException("音源返回了错误页面，未保存为歌曲")
+            }
+            val isPartial = response.code == 206 && resumeOffset > 0L
+            if (!isPartial) {
+                resumeOffset = 0L
+                temp.delete()
+            }
+            val contentLen = body.contentLength()
+            val contentRange = response.header("Content-Range").orEmpty()
+            val total = if (isPartial && contentRange.contains('/')) {
+                contentRange.substringAfterLast('/').toLongOrNull()
+                    ?: if (contentLen > 0L) resumeOffset + contentLen else item.total
+            } else if (contentLen > 0L) {
+                resumeOffset + contentLen
+            } else {
+                0L
+            }
+            var received = resumeOffset
+            var lastSpeedAt = System.currentTimeMillis()
+            var lastSpeedBytes = received
+            var smoothRate = 0.0
+            var lastLocalUpdate = 0L
+            FileOutputStream(temp, isPartial).use { output ->
+                body.byteStream().use { input ->
+                    val buffer = ByteArray(128 * 1024)
+                    while (true) {
+                        if (stopReasons.containsKey(item.id)) {
+                            throw IllegalStateException(stopReasons[item.id] ?: "已取消")
+                        }
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        output.write(buffer, 0, read)
+                        received += read
+                        val now = System.currentTimeMillis()
+                        if (now - lastSpeedAt >= 450L) {
+                            val dt = (now - lastSpeedAt) / 1000.0
+                            val instant = if (dt > 0) (received - lastSpeedBytes) / dt else 0.0
+                            smoothRate = if (smoothRate > 0) smoothRate * 0.45 + instant * 0.55 else instant
+                            lastSpeedAt = now
+                            lastSpeedBytes = received
+                        }
+                        if (now - lastLocalUpdate >= 450L) {
+                            lastLocalUpdate = now
+                            update(
+                                item.copy(
+                                    received = received,
+                                    total = if (total > 0L) total else received,
+                                    speedBytesPerSec = smoothRate.toLong().coerceAtLeast(0L),
+                                )
+                            )
                         }
                     }
-                    output.flush()
                 }
-                if (received <= 0) throw IllegalStateException("下载文件为空")
-                if (total > 0 && received != total) throw IllegalStateException("下载文件不完整")
-                // 音源返回错误页/JSON 时不能当作歌曲保存。
-                val prefix = temp.inputStream().use { input ->
-                    val bytes = ByteArray(minOf(64L, temp.length()).toInt())
-                    val read = input.read(bytes)
-                    String(bytes, 0, maxOf(read, 0), Charsets.ISO_8859_1).trim().lowercase()
-                }
-                if (prefix.startsWith("<!doctype") || prefix.startsWith("<html") || prefix.startsWith("{") || prefix.startsWith("[")) {
-                    throw IllegalStateException("音源返回了错误页面，未保存为歌曲")
-                }
-                update(item.copy(received = received, total = if (total > 0) total else received))
+                output.flush()
             }
+            if (received <= 0L) throw IllegalStateException("下载文件为空")
+            if (total > 0L && received != total) throw IllegalStateException("下载文件不完整")
+            val prefix = temp.inputStream().use { input ->
+                val bytes = ByteArray(minOf(64L, temp.length()).toInt())
+                val read = input.read(bytes)
+                String(bytes, 0, maxOf(read, 0), Charsets.ISO_8859_1).trim().lowercase()
+            }
+            if (prefix.startsWith("<!doctype") || prefix.startsWith("<html") || prefix.startsWith("{") || prefix.startsWith("[")) {
+                temp.delete()
+                throw IllegalStateException("音源返回了错误页面，未保存为歌曲")
+            }
+            update(item.copy(received = received, total = if (total > 0L) total else received, speedBytesPerSec = 0L))
+        }
     }
 
     fun cancel(id: String) {
         val item = items().firstOrNull { it.id == id } ?: return
-        if (item.state != "downloading") return
-        replace(item.copy(state = "cancelled", error = "已取消"), persist = true)
-        jobs.remove(id)?.cancel()
-        File(context.cacheDir, "lxmine-download-$id.part").delete()
+        if (item.state !in setOf("downloading", "queued", "paused")) return
+        val wasActive = item.state == "downloading"
+        stopReasons[id] = "cancel"
+        replace(item.copy(state = "cancelled", error = "已取消", speedBytesPerSec = 0L), persist = true)
+        if (wasActive) {
+            activeCalls.remove(id)?.cancel()
+            jobs.remove(id)?.cancel()
+        }
+        tempFileFor(id).delete()
+        pumpQueue()
     }
 
     fun updateCovers(covers: Map<String, String>) {
@@ -389,7 +790,7 @@ class MusicDownloads(private val context: Context, private val http: OkHttpClien
                 }
             }
         }
-        if (changed) publish(true)
+        if (changed) publish(persist = true, immediatePersist = false)
     }
 
     private fun isUriAccessible(uri: Uri): Boolean {
@@ -465,7 +866,8 @@ class MusicDownloads(private val context: Context, private val http: OkHttpClien
         var deletedFileCount = 0
         var failedFileCount = 0
         for (item in snapshot) {
-            if (item.state == "downloading") cancel(item.id)
+            if (item.state in setOf("downloading", "queued", "paused")) cancel(item.id)
+            tempFileFor(item.id).delete()
             removedSongKeys.add(item.song.key)
             if (deleteSourceFile) {
                 if (item.path.startsWith(dir.absolutePath + File.separator)) {
@@ -490,7 +892,8 @@ class MusicDownloads(private val context: Context, private val http: OkHttpClien
             }
         }
         synchronized(items) { items.removeAll { it.id in targetSet } }
-        publish(true)
+        publish(persist = true, immediatePersist = true)
+        pumpQueue()
         return DownloadRemoveResult(
             removedPaths = removedPaths,
             removedSongKeys = removedSongKeys,

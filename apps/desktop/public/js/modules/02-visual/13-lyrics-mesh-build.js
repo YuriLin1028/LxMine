@@ -461,6 +461,9 @@ function setLyricTrackTarget(mesh, payload) {
       var previousPending = data.trackPendingPayload;
       if (!previousPending || Number(previousPending.trackIndex) !== targetLineIndex || previousPending.key !== payload.key) {
         data.trackPendingProgress = null;
+        data.trackPendingSince = (typeof stageLyricNowMs === 'function' ? stageLyricNowMs() : Date.now());
+      } else if (!data.trackPendingSince) {
+        data.trackPendingSince = (typeof stageLyricNowMs === 'function' ? stageLyricNowMs() : Date.now());
       }
       data.trackPendingPayload = payload;
       ensureStageLyricPersistentTrackRows(mesh, targetLineIndex, { reason: 'persistent-track-demand', urgent: true });
@@ -471,6 +474,7 @@ function setLyricTrackTarget(mesh, payload) {
   var pendingProgress = data.trackPendingProgress;
   data.trackPendingPayload = null;
   data.trackPendingProgress = null;
+  data.trackPendingSince = 0;
   data.trackTargetIndex = targetIndex;
   data.trackTargetLineIndex = targetLineIndex;
   data.trackTargetVirtualIndex = targetIndex;

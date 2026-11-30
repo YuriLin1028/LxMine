@@ -144,13 +144,18 @@ export class LxHost {
   requestMusicUrl(info: LxSongInfo): Promise<string> { return this.request('musicUrl', info); }
   async requestLyricBundle(info: LxSongInfo): Promise<LyricResult> {
     const raw = await this.request('lyric', info);
-    return raw.trim().startsWith('{') ? JSON.parse(raw) as LyricResult : { lyric: raw };
+    if (raw.trim().startsWith('{')) {
+      try { return JSON.parse(raw) as LyricResult; } catch (_) {}
+    }
+    return { lyric: raw };
   }
   async requestLyric(info: LxSongInfo): Promise<string> {
     const raw = await this.request('lyric', info);
     if (raw.trim().startsWith('{')) {
-      const lyrics = JSON.parse(raw) as LyricResult;
-      return lyrics.lxlyric || lyrics.lyric || '';
+      try {
+        const lyrics = JSON.parse(raw) as LyricResult;
+        return lyrics.lxlyric || lyrics.lyric || '';
+      } catch (_) {}
     }
     return raw;
   }

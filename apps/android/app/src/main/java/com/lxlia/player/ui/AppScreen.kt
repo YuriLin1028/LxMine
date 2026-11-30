@@ -13,6 +13,8 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -26,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -42,6 +45,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,6 +61,8 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -94,23 +100,7 @@ fun AppScreen(
 
     val context = LocalContext.current
     val stagePlaceholder = remember { com.lxlia.player.model.Song(source = "local", id = "", name = "") }
-    LaunchedEffect(viewModel.foreground) {
-        if (viewModel.foreground) {
-            kotlinx.coroutines.delay(350)
-            val eff = viewModel.effectiveStyleName()
-            if (eff != "off") {
-                if (eff.startsWith("folia-")) viewModel.lastFoliaStyle = eff
-                else viewModel.lastMineStyle = eff
-            }
-            viewModel.stageMounted = true
-            when {
-                eff == "off" || viewModel.dynamicStageFailed -> viewModel.plainStageMounted = true
-                eff.startsWith("folia-") -> viewModel.foliaStageMounted = true
-                else -> viewModel.mineStageMounted = true
-            }
-            viewModel.syncDynamicStageReady()
-        }
-    }
+    // 舞台 WebView 改为仅在真正进入播放页时按需挂载（见下方 LaunchedEffect），避免首页启动期抢占主线程与 GPU。
     // 音源脚本 / 歌单文件 / 本地音频：系统文件选择器（对应鸿蒙 Document/Audio Picker）。
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -187,7 +177,8 @@ fun AppScreen(
     LaunchedEffect(viewModel.downloadExportRequest) {
         if (viewModel.downloadExportRequest == 0L) return@LaunchedEffect
         val item = viewModel.downloadItems.firstOrNull { it.id == viewModel.pendingDownloadExportId } ?: return@LaunchedEffect
-        downloadExportPicker.launch(viewModel.app.downloads.exportName(item))
+        runCatching { downloadExportPicker.launch(viewModel.app.downloads.exportName(item)) }
+            .onFailure { viewModel.error = "无法打开系统保存对话框：${it.message}" }
     }
     LaunchedEffect(viewModel.batchFolderPickRequest) {
         if (viewModel.batchFolderPickRequest == 0L) return@LaunchedEffect
@@ -485,9 +476,33 @@ fun AppScreen(
                                 }
                                 if (!showPlayer && viewModel.pageBgImagePath.isEmpty()) Box(Modifier.fillMaxSize().background(INK))
                             }
+                            val homeScrollState = androidx.compose.foundation.rememberScrollState()
+                            val homeRubberTarget = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+                            val homeRubberOffset = androidx.compose.animation.core.animateFloatAsState(
+                                targetValue = homeRubberTarget.floatValue,
+                                animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f),
+                                label = "home-rubber-band",
+                            )
+                            val densityPx = density.density.coerceAtLeast(1f)
                             val hasHomeChips = chromeVisible && viewModel.tab == "发现" && !viewModel.showPlayer && !viewModel.searchOpen &&
-                                (viewModel.feedSection.isEmpty() || viewModel.feedClosing) && viewModel.openedPlaylist == null && viewModel.homeFeed != null
-                            val topBlurHeight = viewModel.headerHeight() + if (hasHomeChips) 60f else 20f
+                                viewModel.feedSection.isEmpty() && viewModel.openedPlaylist == null && viewModel.homeFeed != null &&
+                                HOME_CHIP_ITEMS.any { it.anchor !in viewModel.hiddenHomeSections }
+                            val homeStickyTop = viewModel.statusInset + 74f
+                            val homeHasBanners = viewModel.homeFeed?.let {
+                                it.daily != null || it.bannerCharts.isNotEmpty() || it.charts.isNotEmpty()
+                            } == true
+                            val homeSlotRestY = viewModel.homeExpandedHeaderHeight() + 12f + if (homeHasBanners) (238f + 24f) else 0f
+                            val chipsDockedAtTop by remember(hasHomeChips, homeSlotRestY, homeStickyTop, densityPx) {
+                                derivedStateOf {
+                                    hasHomeChips && (homeSlotRestY - (homeScrollState.value / densityPx)) <= homeStickyTop + 4f
+                                }
+                            }
+                            val topBlurHeight = if (chipsDockedAtTop) viewModel.statusInset + 122f else viewModel.headerHeight() + 20f
+                            val allowDockSwipe by rememberUpdatedState(
+                                !showPlayer && !viewModel.secondaryDock() && !viewModel.searchOpen &&
+                                    !viewModel.commentsOpen && !viewModel.showSheet &&
+                                    glassOverlay.modals.isEmpty() && glassOverlay.menu == null
+                            )
                             // 鸿蒙在播放详情展开时保留页面树，返回后恢复同一滚动位置、输入和排列状态。
                             // 隐藏期间跳过离线测量与放置，旋转时零主界面重排且 WebView 可接收手势。
                             Box(Modifier.fillMaxSize().zIndex(if (showPlayer) -1f else 0f)
@@ -508,6 +523,34 @@ fun AppScreen(
                                     Box(
                                         modifier = Modifier
                                             .fillMaxSize()
+                                            .pointerInput(densityPx) {
+                                                var travelDp = 0f
+                                                awaitEachGesture {
+                                                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                                    travelDp = 0f
+                                                    while (true) {
+                                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                                        val change = event.changes.firstOrNull() ?: break
+                                                        if (!change.pressed) break
+                                                        if (!allowDockSwipe) continue
+                                                        val dyPx = change.position.y - change.previousPosition.y
+                                                        val dxPx = change.position.x - change.previousPosition.x
+                                                        val dyDp = dyPx / densityPx
+                                                        if (kotlin.math.abs(dyPx) > kotlin.math.abs(dxPx) && kotlin.math.abs(dyDp) >= 0.4f) {
+                                                            val travelDelta = -dyDp
+                                                            if (travelDp != 0f && (travelDelta > 0f) != (travelDp > 0f)) travelDp = 0f
+                                                            travelDp += travelDelta
+                                                            if (travelDp > 36f) {
+                                                                travelDp = 0f
+                                                                viewModel.setDockCollapsedFromSwipe(true)
+                                                            } else if (travelDp < -36f) {
+                                                                travelDp = 0f
+                                                                viewModel.setDockCollapsedFromSwipe(false)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             .layout { measurable, constraints ->
                                             val placeable = measurable.measure(constraints)
                                             layout(placeable.width, placeable.height) {
@@ -534,7 +577,8 @@ fun AppScreen(
                                             Box(Modifier.fillMaxSize().padding(horizontal = sidePad)) {
                                                 pageStates.SaveableStateProvider(currentTab) {
                                                     when (currentTab) {
-                                                        "发现" -> DiscoverTab(viewModel)
+                                                        "发现" -> DiscoverTab(viewModel, homeScrollState, homeRubberTarget, homeRubberOffset)
+                                                        "随心听" -> RoamTab(viewModel)
                                                         "资料库" -> LibraryTab(viewModel)
                                                         else -> SettingsTab(viewModel)
                                                     }
@@ -555,16 +599,24 @@ fun AppScreen(
                             }
                             // 顶栏
                             if (chromeVisible && viewModel.feedSection.isEmpty()) AppHeader(viewModel)
-                            // 快捷胶囊（首页、非搜索、非播放页）
+                            // 快捷胶囊（同步直读 homeScrollState + 橡皮筋位移，与首页内容同一帧合成 0 延迟无跳动）
                             if (hasHomeChips) {
                                 Box(
                                     Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = if (viewModel.wide) 32.dp else 20.dp)
-                                        .padding(top = (viewModel.headerHeight() + 8).dp),
+                                        .graphicsLayer {
+                                            val liveScrollDp = homeScrollState.value / density.density
+                                            val liveRubberDp = homeRubberOffset.value
+                                            val visualTop = maxOf(homeStickyTop, homeSlotRestY - liveScrollDp + liveRubberDp)
+                                            val hostTopDp = visualTop - HOME_CHIPS_VERTICAL_PAD.value
+                                            translationY = hostTopDp * density.density
+                                        },
                                 ) {
                                     HomeChips(
                                         active = viewModel.homeChipAnchor,
+                                        hiddenSections = viewModel.hiddenHomeSections,
+                                        horizontalPadding = if (viewModel.wide) 32.dp else 20.dp,
+                                        initialWidthDp = viewModel.viewportWidth.toFloat(),
                                         onChip = { anchor -> viewModel.onHomeChip(anchor); viewModel.requestScrollToAnchor(anchor) },
                                     )
                                 }
@@ -605,6 +657,7 @@ fun AppScreen(
                                     searchOpen = viewModel.searchOpen,
                                     secondary = viewModel.secondaryDock(),
                                     detail = viewModel.showPlayer,
+                                    chromeVisible = playerControlsVisible,
                                     compact = viewModel.dockCollapsed || liveHeight < 500,
                                     mode = viewModel.mode,
                                     positionMsProvider = { viewModel.positionMs },
@@ -787,6 +840,7 @@ fun AppScreen(
                                 viewModel.earMonitorOpen = false
                                 viewModel.openSheet("耳返监听")
                             }
+                            SoundfieldInviteDialog(viewModel)
                             viewModel.switchPlatformTarget?.let { target ->
                                 SwitchPlatformDialog(
                                     vm = viewModel,
@@ -800,6 +854,97 @@ fun AppScreen(
                                     },
                                     onSelect = { candidate -> viewModel.confirmSwitchPlatform(candidate) },
                                 )
+                            }
+                            if (viewModel.libraryDiyOpen) {
+                                LibraryDiyDialog(
+                                    vm = viewModel,
+                                    wide = viewModel.wide,
+                                    statusInset = statusInsetDp,
+                                    bottomInset = bottomInsetDp,
+                                    onDismiss = { viewModel.libraryDiyOpen = false },
+                                )
+                            }
+                            viewModel.pendingBlockArtistSong?.let { targetSong ->
+                                val candidates = com.lxlia.player.lx.HomeFeedApi.splitArtists(targetSong.singer)
+                                GlassDialog(onDismiss = { viewModel.pendingBlockArtistSong = null }) {
+                                    Text("选择要屏蔽的歌手", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TEXT)
+                                    Text(
+                                        "屏蔽后，首页推荐与随心听将不再出现该歌手的作品；可随时在设置中取消屏蔽。",
+                                        fontSize = 13.sp,
+                                        color = MUTED,
+                                        lineHeight = 19.sp,
+                                    )
+                                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        candidates.forEach { artist ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clickable {
+                                                        viewModel.pendingBlockArtistSong = null
+                                                        viewModel.blockArtist(artist)
+                                                    }
+                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(artist, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = TEXT, modifier = Modifier.weight(1f))
+                                                Text("屏蔽", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = Color(0xFFFF7A7A))
+                                            }
+                                        }
+                                    }
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+                                    ) {
+                                        SheetHeaderTextAction("取消", color = MUTED) { viewModel.pendingBlockArtistSong = null }
+                                        if (candidates.size > 1) {
+                                            SheetHeaderTextAction("全部屏蔽", color = Color(0xFFFF7A7A)) {
+                                                viewModel.pendingBlockArtistSong = null
+                                                candidates.forEach { viewModel.blockArtist(it) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (viewModel.blockedArtistsDialogOpen) {
+                                GlassDialog(onDismiss = { viewModel.blockedArtistsDialogOpen = false }) {
+                                    Text("已屏蔽歌手（${viewModel.blockedArtists.size}）", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TEXT)
+                                    if (viewModel.blockedArtists.isEmpty()) {
+                                        Text("暂无已屏蔽的歌手", fontSize = 14.sp, color = MUTED)
+                                    } else {
+                                        androidx.compose.foundation.lazy.LazyColumn(
+                                            modifier = Modifier.fillMaxWidth().height(minOf(320, viewModel.blockedArtists.size * 52 + 8).dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            items(viewModel.blockedArtists.size) { idx ->
+                                                val artist = viewModel.blockedArtists[idx]
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 6.dp, vertical = 10.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Text(artist, fontSize = 15.sp, color = TEXT, modifier = Modifier.weight(1f))
+                                                    SheetHeaderTextAction("取消屏蔽", color = ACCENT) {
+                                                        viewModel.unblockArtist(artist)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+                                    ) {
+                                        if (viewModel.blockedArtists.isNotEmpty()) {
+                                            SheetHeaderTextAction("清空全部", color = Color(0xFFFF7A7A)) {
+                                                viewModel.clearBlockedArtists()
+                                            }
+                                        }
+                                        SheetHeaderTextAction("完成", color = ACCENT) {
+                                            viewModel.blockedArtistsDialogOpen = false
+                                        }
+                                    }
+                                }
                             }
                             AppSheets(viewModel)
                             IncomingSyncDialog(viewModel)
@@ -853,30 +998,60 @@ private fun ErrorToast(text: String, bottomPadding: androidx.compose.ui.unit.Dp,
 }
 
 @Composable
-private fun DiscoverTab(viewModel: AppViewModel) {
+private fun DiscoverTab(
+    viewModel: AppViewModel,
+    homeScrollState: androidx.compose.foundation.ScrollState,
+    homeRubberTarget: androidx.compose.runtime.MutableFloatState,
+    homeRubberOffset: androidx.compose.runtime.State<Float>,
+) {
     val states = rememberSaveableStateHolder()
-    val page = when {
+    val depth = when {
+        !viewModel.searchOpen -> 0
+        viewModel.openedEntity != null -> 2
+        else -> 1
+    }
+    val routeKey = when {
         !viewModel.searchOpen -> "home"
         viewModel.openedEntity != null -> "entity-${viewModel.openedEntity!!.source}-${viewModel.openedEntity!!.id}"
-        else -> "search-${viewModel.submitted}-${viewModel.platform.id}-${viewModel.searchKind}"
+        else -> "search"
     }
-    states.SaveableStateProvider(page) {
-    when {
-        !viewModel.searchOpen -> HomePage(
-            vm = viewModel,
-            contentTop = viewModel.headerHeight(),
-            wide = viewModel.wide,
-            onAnchorOffset = { anchor, y -> viewModel.storeAnchorOffset(anchor, y) },
-            onScrollOffset = { offset, moving -> viewModel.homeScroll(offset, canTrackDock = moving) },
-            onEdgeBottom = { atBottom -> viewModel.homeAtBottom = atBottom },
-        )
-        viewModel.openedEntity != null -> EntitySongList(viewModel)
-        viewModel.entities.isNotEmpty() -> CatalogueResults(viewModel)
-        viewModel.results.isNotEmpty() -> SearchSongList(viewModel)
-        viewModel.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            androidx.compose.material3.CircularProgressIndicator(color = ACCENT, strokeWidth = 2.5.dp, modifier = Modifier.size(32.dp))
+    AnimatedContent(
+        targetState = depth to routeKey,
+        transitionSpec = {
+            val forward = targetState.first > initialState.first
+            val backward = targetState.first < initialState.first
+            val slideSpec = spring<androidx.compose.ui.unit.IntOffset>(dampingRatio = 0.92f, stiffness = 480f)
+            when {
+                forward -> (androidx.compose.animation.slideInHorizontally(slideSpec) { it / 6 } + fadeIn(tween(200)))
+                    .togetherWith(androidx.compose.animation.slideOutHorizontally(slideSpec) { -it / 10 } + fadeOut(tween(150)))
+                backward -> (androidx.compose.animation.slideInHorizontally(slideSpec) { -it / 10 } + fadeIn(tween(200)))
+                    .togetherWith(androidx.compose.animation.slideOutHorizontally(slideSpec) { it / 6 } + fadeOut(tween(150)))
+                else -> fadeIn(tween(180)).togetherWith(fadeOut(tween(140)))
+            }
+        },
+        label = "discover-route",
+    ) { (_, currentRoute) ->
+        states.SaveableStateProvider(currentRoute) {
+            when {
+                currentRoute == "home" -> HomePage(
+                    vm = viewModel,
+                    contentTop = viewModel.homeExpandedHeaderHeight(),
+                    wide = viewModel.wide,
+                    scroll = homeScrollState,
+                    rubberTarget = homeRubberTarget,
+                    rubberOffset = homeRubberOffset,
+                    onAnchorOffset = { anchor, y -> viewModel.storeAnchorOffset(anchor, y) },
+                    onScrollOffset = { offset, moving -> viewModel.homeScroll(offset, canTrackDock = moving) },
+                    onEdgeBottom = { atBottom -> viewModel.homeAtBottom = atBottom },
+                )
+                currentRoute.startsWith("entity-") && viewModel.openedEntity != null -> EntitySongList(viewModel)
+                viewModel.entities.isNotEmpty() -> CatalogueResults(viewModel)
+                viewModel.results.isNotEmpty() -> SearchSongList(viewModel)
+                viewModel.loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    androidx.compose.material3.CircularProgressIndicator(color = ACCENT, strokeWidth = 2.5.dp, modifier = Modifier.size(32.dp))
+                }
+                else -> SearchLanding(viewModel)
+            }
         }
-        else -> SearchLanding(viewModel)
-    }
     }
 }

@@ -263,21 +263,10 @@ fun AppViewModel.importPlaylistCoverImage(uri: Uri) {
     viewModelScope.launch(Dispatchers.IO) {
         try {
             val raw = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@launch
-            val decoded = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return@launch
-            val maxDim = 1024
-            val scale = minOf(1f, maxDim.toFloat() / maxOf(decoded.width, decoded.height).coerceAtLeast(1))
-            val bmp = if (scale < 0.99f) {
-                android.graphics.Bitmap.createScaledBitmap(
-                    decoded,
-                    (decoded.width * scale).toInt().coerceAtLeast(1),
-                    (decoded.height * scale).toInt().coerceAtLeast(1),
-                    true,
-                )
-            } else decoded
+            val bmp = com.lxlia.player.audio.OkHttpArtworkBitmapLoader.decodeSampledBitmap(raw, 1024) ?: return@launch
             val out = java.io.ByteArrayOutputStream()
             bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, out)
-            if (bmp !== decoded) bmp.recycle()
-            decoded.recycle()
+            bmp.recycle()
             val safeId = targetId.replace(Regex("[^a-zA-Z0-9_-]"), "_")
             val file = java.io.File(app.filesDir, "playlist_cover_$safeId.jpg")
             file.writeBytes(out.toByteArray())

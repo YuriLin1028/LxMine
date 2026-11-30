@@ -1,6 +1,7 @@
 package com.lxlia.player
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
@@ -25,6 +26,9 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
 import com.lxlia.player.lx.LxHost
 import com.lxlia.player.audio.PlaybackService
 import com.lxlia.player.audio.PlaybackController
@@ -49,9 +53,11 @@ class MainActivity : ComponentActivity() {
     private val viewModel: AppViewModel by viewModels { AppViewModelProvider(LxMineApp.instance) }
     private var hostView: WebView? = null
     private var hostGeneration by mutableIntStateOf(0)
+    private var mediaControllerFuture: ListenableFuture<MediaController>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        volumeControlStream = android.media.AudioManager.STREAM_MUSIC
         com.lxlia.player.data.AppUpdater.attachActivity(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             // 直接衔接应用内启动动画或首页，避免系统图标再播放一次。
@@ -151,13 +157,39 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        connectMediaSession()
+    }
+
+    override fun onStop() {
+        disconnectMediaSession()
+        super.onStop()
+    }
+
+    private fun connectMediaSession() {
+        // 先以 started Service 形态拉起 PlaybackService，避免 Activity.onStop 解绑 MediaController 时顺带销毁后台播放服务与系统播控/灵动岛。
+        runCatching { startService(Intent(this, PlaybackService::class.java)) }
+        if (mediaControllerFuture != null) return
+        runCatching {
+            val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
+            mediaControllerFuture = MediaController.Builder(this, token).buildAsync()
+        }
+    }
+
+    private fun disconnectMediaSession() {
+        mediaControllerFuture?.let { future ->
+            runCatching { MediaController.releaseFuture(future) }
+        }
+        mediaControllerFuture = null
+    }
+
     override fun onResume() {
         super.onResume()
         com.lxlia.player.data.AppUpdater.attachActivity(this)
         applyHighRefreshRate()
-        // 文件选择期间空闲服务可能被系统停止，回到前台时重新连接播放器。
-        runCatching { startService(Intent(this, PlaybackService::class.java)) }
-            .onFailure { viewModel.error = "播放器服务启动失败：${it.message}" }
+        // 绑定标准 Media3 MediaSessionService，确保系统播控与厂商灵动岛持续激活。
+        connectMediaSession()
         viewModel.onForeground()
         PlaybackController.foregroundActive = true
         viewModel.onOverlayPermissionReturn()

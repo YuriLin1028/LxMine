@@ -319,12 +319,15 @@ function invalidateStageLyricPayloadForNewLyrics(reason) {
 
 function stageLyricWarmupPending() {
   if (stageLyricPrewarm.mesh) return false;
+  var now = stageLyricNowMs();
+  var until = Number(stageLyricWarmup.until) || 0;
+  if (until > 0 && now > until + 900) return false;
   if (stageLyricPrewarm.timer || stageLyricPrewarm.workTimer || stageLyricPrewarm.workRaf || stageLyricPrewarm.build) return true;
   if (normalizeLyricDisplayMode(fx && fx.lyricDisplayMode) === 'single') {
     var singleLineIndex = stageLyricSingleLineBootstrapIndex();
     if (singleLineIndex >= 0 && stageLyricSingleLineIndexPrewarmReady(singleLineIndex)) return false;
   }
-  return (Number(stageLyricWarmup.until) || 0) > stageLyricNowMs();
+  return until > now;
 }
 
 function stageLyricPayloadIsSingleLine(payload) {
@@ -1161,7 +1164,7 @@ function stageLyricPersistentTargetRowsReady(mesh, targetIndex, options) {
     var entry = stageLyricTrackBaseEntry(lineIndex);
     if (!entry) continue;
     required[lineIndex + '|primary'] = true;
-    if (normalizeLyricTranslationMode(fx && fx.lyricTranslationMode) !== 'off' && makeStageLyricTranslationEntry(entry, lineIndex === targetIndex)) {
+    if (normalizeLyricTranslationMode(fx && fx.lyricTranslationMode) !== 'off' && makeStageLyricTranslationEntry(entry, false)) {
       required[lineIndex + '|translation'] = true;
     }
   }
@@ -1359,8 +1362,8 @@ function trimStageLyricPersistentTrackRows(mesh, targetIndex, options) {
   var keepEnd = Math.min(lyricsLines.length - 1, targetIndex + maxOffset + (interactive ? 5 : 24));
   if (window.__LXMINE_NATIVE_STAGE) {
     var viewportWindow = lyricMeshTrackWindow(targetIndex, data.displayMode || (fx && fx.lyricDisplayMode));
-    keepStart = viewportWindow.start;
-    keepEnd = viewportWindow.end;
+    keepStart = Math.min(viewportWindow.start, Math.max(0, targetIndex + minOffset));
+    keepEnd = Math.max(viewportWindow.end, Math.min(lyricsLines.length - 1, targetIndex + maxOffset));
   }
   var preserveTargetIndex = Number(options.preserveTargetIndex);
   var preserveStart = Infinity;
@@ -2326,8 +2329,28 @@ function updateStageLyrics3D(dt) {
       }
     }
     var previewMotionBlend = previewMotionLock ? 0 : clampRange(Number(mesh.userData.progressPreviewMotionBlend), 0, 1);
-    if (isCurrent && data.trackPersistent && data.trackPendingPayload && stageLyricPersistentTargetRowsReady(mesh, data.trackPendingPayload.trackIndex)) {
-      commitStageLyricPersistentPendingTarget(mesh);
+    if (isCurrent && data.trackPersistent && data.trackPendingPayload) {
+      var pendingReady = stageLyricPersistentTargetRowsReady(mesh, data.trackPendingPayload.trackIndex);
+      if (!pendingReady && data.trackPendingSince > 0 && (stageLyricNowMs() - data.trackPendingSince) > 450) {
+        var pRows = data.rowLayers || [];
+        for (var pri = 0; pri < pRows.length; pri++) {
+          if (pRows[pri] && pRows[pri].mesh && !pRows[pri].renderLineUploaded) pRows[pri].renderLineUploaded = true;
+        }
+        pendingReady = stageLyricPersistentTargetRowsReady(mesh, data.trackPendingPayload.trackIndex);
+        if (!pendingReady) {
+          var stalledPayload = data.trackPendingPayload;
+          data.trackPendingPayload = null;
+          data.trackPendingSince = 0;
+          var recoverIdx = Number(stalledPayload.trackIndex);
+          if (isFinite(recoverIdx)) {
+            var recoverPayload = buildStageLyricDisplayPayload(recoverIdx, { lightweightTrack: true }) || stalledPayload;
+            if (showStageLine(recoverPayload, true, { noSyncBuild: false })) stageLyrics.currentIdx = recoverIdx;
+          }
+        }
+      }
+      if (pendingReady) {
+        commitStageLyricPersistentPendingTarget(mesh);
+      }
     }
     var lineStepWorld = clampRange(Number(data.lineWorldStep) || lyricMotion.slide, 0.36, 1.85);
     var singleLineSwap = stageLyricUsesSingleLineSwap(mesh);
@@ -2881,7 +2904,7 @@ function lyricMeshTrackWindow(index, mode, options) {
   var hasTranslations = translationMode !== 'off';
   var total = last + 1;
   var lightweightTrack = !!options.lightweightTrack;
-  if (window.__LXMINE_NATIVE_STAGE && mode === 'cinema') {
+  if (window.__LXMINE_NATIVE_STAGE && (mode === 'cinema' || mode === 'custom')) {
     var nativePageSize = Math.min(total, lineCount + 8);
     var nativePageStep = 4;
     var nativeStart = Math.floor((idx - Math.floor(nativePageSize / 2)) / nativePageStep) * nativePageStep;
@@ -3143,7 +3166,7 @@ function tickLyricsParticles() {
   var nativeTrack = typeof window.lxmineNativeTime === 'function';
   var pausedWithTrack = !!(holdLyricsOnPause && !isAnalysisPlaybackActive() && lyricsLines && lyricsLines.length &&
     (nativeTrack || (audio && audio.src && !audio.ended)));
-  if (!audio || !lyricsLines.length || (audio && audio.ended)) {
+  if (!lyricsLines.length || (!nativeTrack && (!audio || audio.ended))) {
     retireCurrentStageLyricForIdle();
     return;
   }
@@ -3205,7 +3228,7 @@ function tickLyricsParticles() {
     displayPayload = buildStageLyricPlaybackPayload(newIdx);
   }
   if (!displayPayload) {
-    clearStageLyrics();
+    // Blank or placeholder interlude line: preserve current 3D lyrics instead of wiping the stage blank!
     return;
   }
   var displayedNewLine = false;
@@ -3214,9 +3237,10 @@ function tickLyricsParticles() {
       ? clampRange(newIdx - stageLyrics.currentIdx, -2, 2)
       : 0;
     var displayed = showStageLine(displayPayload, false, { noSyncBuild: true });
+    var lightweightFallback = null;
     if (!displayed && displayPayload && !displayPayload.trackLightweight && stageLyricMultiLineWarmupLoad()) {
       requestStageLyricDemandPrewarm(displayPayload);
-      var lightweightFallback = buildStageLyricDisplayPayload(newIdx, { lightweightTrack: true });
+      lightweightFallback = buildStageLyricDisplayPayload(newIdx, { lightweightTrack: true });
       if (lightweightFallback) {
         displayed = showStageLine(lightweightFallback, false, { noSyncBuild: true });
         if (displayed) {
@@ -3226,8 +3250,15 @@ function tickLyricsParticles() {
       }
     }
     if (!displayed) {
-      requestStageLyricDemandPrewarm(displayPayload);
-      return;
+      if (!stageLyrics.current) {
+        var syncFallback = lightweightFallback || buildStageLyricDisplayPayload(newIdx, { lightweightTrack: true }) || displayPayload;
+        displayed = showStageLine(syncFallback, false, { noSyncBuild: false });
+        if (displayed) displayPayload = syncFallback;
+      }
+      if (!displayed) {
+        requestStageLyricDemandPrewarm(displayPayload);
+        return;
+      }
     }
     if (displayPayload.trackLightweight && typeof scheduleStageLyricFullTrackWarmup === 'function') {
       scheduleStageLyricFullTrackWarmup('lightweight-upgrade', 96);

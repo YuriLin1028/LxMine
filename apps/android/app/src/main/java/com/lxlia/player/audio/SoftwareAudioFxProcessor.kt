@@ -167,6 +167,14 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
     private val vcSideNotchEq = Biquad()
     private var vcSyncedGain = -1f
 
+    // Multi-Device Spatial Soundfield Master PCM tap + local alignment delay + role DSP
+    private var sfDelayBufL = FloatArray(1)
+    private var sfDelayBufR = FloatArray(1)
+    private var sfDelayCap = 1
+    private var sfDelayWriteIdx = 0
+    private val sfSubFilter = SoundfieldMath.SubFilterState(44100, 130.0)
+    private var sfTapScratch = ShortArray(2048)
+
     private fun softClip(x: Float, knee: Float = 0.72f, ceiling: Float = 0.94f): Float {
         val ax = kotlin.math.abs(x)
         if (ax <= knee) return x
@@ -248,6 +256,13 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
         combsR = Array(4) { CombFilter((baseR[it] * scale).toInt()) }
         allpassL = arrayOf(AllpassFilter((556 * scale).toInt()), AllpassFilter((441 * scale).toInt()))
         allpassR = arrayOf(AllpassFilter((579 * scale).toInt()), AllpassFilter((464 * scale).toInt()))
+
+        sfDelayCap = ((fs * 0.55).toInt()).coerceAtLeast(2048)
+        sfDelayBufL = FloatArray(sfDelayCap)
+        sfDelayBufR = FloatArray(sfDelayCap)
+        sfDelayWriteIdx = 0
+        sfSubFilter.configure(fs, 130.0)
+        sfSubFilter.reset()
     }
 
     private fun syncCoeffsIfNeeded() {
@@ -309,12 +324,23 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
         if (remaining == 0) return
         syncCoeffsIfNeeded()
         val gain = monitorGain
-        val passthrough = !eqActive && stereoWidth == 1.0f && haasWet == 0.0f && reverbWet == 0.0f && kotlin.math.abs(gain - 1f) < 0.002f
+        val sfMaster = SoundfieldEngine.isMasterActive()
+        val passthrough = !sfMaster && !eqActive && stereoWidth == 1.0f && haasWet == 0.0f && reverbWet == 0.0f && kotlin.math.abs(gain - 1f) < 0.002f
         val output = replaceOutputBuffer(remaining)
         if (passthrough) {
             output.put(inputBuffer)
             output.flip()
             return
+        }
+
+        val sfWeights = if (sfMaster) SoundfieldEngine.masterWeights() else null
+        val sfGain = if (sfMaster) SoundfieldEngine.masterGain() else 1f
+        val sfDelaySamples = if (sfMaster) {
+            ((SoundfieldEngine.masterTargetDelayMs() * sampleRate) / 1000f).toInt().coerceIn(0, sfDelayCap - 1)
+        } else 0
+        val framesTotal = if (channels == 2) remaining / 4 else remaining / 2
+        if (sfMaster && sfTapScratch.size < framesTotal * 2) {
+            sfTapScratch = ShortArray(framesTotal * 2)
         }
 
         val scaleIn = 1.0 / 32768.0
@@ -402,8 +428,31 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
                 lf = softClip(lf)
                 rf = softClip(rf)
 
+                if (sfMaster && sfWeights != null) {
+                    sfTapScratch[i * 2] = (lf * 32767f).toInt().coerceIn(-32768, 32767).toShort()
+                    sfTapScratch[i * 2 + 1] = (rf * 32767f).toInt().coerceIn(-32768, 32767).toShort()
+                    sfDelayBufL[sfDelayWriteIdx] = lf
+                    sfDelayBufR[sfDelayWriteIdx] = rf
+                    var readIdx = sfDelayWriteIdx - sfDelaySamples
+                    if (readIdx < 0) readIdx += sfDelayCap
+                    val dL = sfDelayBufL[readIdx]
+                    val dR = sfDelayBufR[readIdx]
+                    if (++sfDelayWriteIdx >= sfDelayCap) sfDelayWriteIdx = 0
+                    if (sfWeights.subLowPass) {
+                        val y = sfSubFilter.process((dL + dR) * 0.7071).toFloat()
+                        val b = SoundfieldMath.softClip(y * 1.45f * sfGain)
+                        lf = b; rf = b
+                    } else {
+                        lf = SoundfieldMath.softClip((dL * sfWeights.ll + dR * sfWeights.lr) * sfGain)
+                        rf = SoundfieldMath.softClip((dL * sfWeights.rl + dR * sfWeights.rr) * sfGain)
+                    }
+                }
+
                 output.putShort((lf * 32767f).toInt().coerceIn(-32768, 32767).toShort())
                 output.putShort((rf * 32767f).toInt().coerceIn(-32768, 32767).toShort())
+            }
+            if (sfMaster && frames > 0) {
+                SoundfieldEngine.onMasterPcm(sfTapScratch, frames, sampleRate)
             }
         } else {
             val frames = remaining / 2
@@ -419,7 +468,21 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
                     sf = ((mMain + mLow * lowKeepGain) * outTrim).toFloat()
                 }
                 sf = softClip(sf)
+                if (sfMaster && sfWeights != null) {
+                    val sShort = (sf * 32767f).toInt().coerceIn(-32768, 32767).toShort()
+                    sfTapScratch[i * 2] = sShort
+                    sfTapScratch[i * 2 + 1] = sShort
+                    sfDelayBufL[sfDelayWriteIdx] = sf
+                    var readIdx = sfDelayWriteIdx - sfDelaySamples
+                    if (readIdx < 0) readIdx += sfDelayCap
+                    val dM = sfDelayBufL[readIdx]
+                    if (++sfDelayWriteIdx >= sfDelayCap) sfDelayWriteIdx = 0
+                    sf = SoundfieldMath.softClip(dM * sfGain)
+                }
                 output.putShort((sf * 32767f).toInt().coerceIn(-32768, 32767).toShort())
+            }
+            if (sfMaster && frames > 0) {
+                SoundfieldEngine.onMasterPcm(sfTapScratch, frames, sampleRate)
             }
         }
         output.flip()
@@ -438,6 +501,10 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
         for (c in combsR) c.reset()
         for (a in allpassL) a.reset()
         for (a in allpassR) a.reset()
+        sfDelayBufL.fill(0f)
+        sfDelayBufR.fill(0f)
+        sfDelayWriteIdx = 0
+        sfSubFilter.reset()
     }
 
     override fun onReset() {

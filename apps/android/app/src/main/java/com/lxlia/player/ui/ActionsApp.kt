@@ -64,6 +64,7 @@ fun AppViewModel.onForeground() {
     foreground = true
     com.lxlia.player.audio.DesktopLyricsOverlay.updateAppVisibility(foreground = true, showPlayer = showPlayer)
     lanDiscoveryRestart()
+    maybeRefreshHomeOnResumeOrTab()
 }
 
 fun AppViewModel.onBackground() {
@@ -679,7 +680,7 @@ internal fun AppViewModel.flushPendingVouches() {
                     .put("introduced", item.introduced.toJson())
                 val res = if (targetOnline.receiveMode == "pull") {
                     runCatching {
-                        checkNotNull(lanSyncServer).offerVouch(targetOnline.id, payload) { lanDiscovery?.announceNow() }
+                        checkNotNull(lanSyncServer).offerVouch(targetOnline.id, payload) { lanDiscovery?.announceTo(targetOnline.address) }
                     }.getOrDefault(com.lxlia.player.lx.LanPushResult(false, code = "TIMEOUT"))
                 } else {
                     LanSyncClient.vouch(targetOnline, payload)
@@ -1006,7 +1007,7 @@ fun AppViewModel.pairDevice(device: LanDevice) {
             }
             val res = withContext(Dispatchers.IO) {
                 if (device.receiveMode == "pull") {
-                    checkNotNull(lanSyncServer).offerPair(device.id, payload) { lanDiscovery?.announceNow() }
+                    checkNotNull(lanSyncServer).offerPair(device.id, payload) { lanDiscovery?.announceTo(device.address) }
                 } else {
                     LanSyncClient.pair(device, payload)
                 }
@@ -1163,7 +1164,7 @@ fun AppViewModel.send(device: LanDevice) {
             val bundle = buildSyncBundle(trusted.token)
             val res = withContext(Dispatchers.IO) {
                 if (device.receiveMode == "pull") {
-                    checkNotNull(lanSyncServer).offerPushDetailed(device.id, bundle) { lanDiscovery?.announceNow() }
+                    checkNotNull(lanSyncServer).offerPushDetailed(device.id, bundle) { lanDiscovery?.announceTo(device.address) }
                 } else LanSyncClient.pushDetailed(device, bundle)
             }
             message = when {

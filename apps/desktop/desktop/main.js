@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, screen, session, globalShortcut, dialog, Tray, Menu, protocol, desktopCapturer, powerMonitor } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, screen, session, globalShortcut, dialog, Tray, Menu, protocol, desktopCapturer, powerMonitor, powerSaveBlocker } = require('electron');
 const net = require('net');
 const http = require('http');
 const path = require('path');
@@ -58,6 +58,8 @@ let desktopLyricsPointerCapture = false;
 let desktopLyricsMouseIgnored = null;
 let desktopLyricsHotBounds = null;
 let desktopLyricsPillBounds = null;
+let desktopLyricsBridgeBounds = null;
+let desktopLyricsLockedEnterAt = 0;
 let desktopLyricsCursorTimer = null;
 let desktopLyricsHoverActive = false;
 let desktopLyricsDragActive = false;
@@ -110,8 +112,9 @@ let fullDesktopEnablePending = false;
 const WINDOWED_ASPECT = 16 / 9;
 const WINDOWED_SCALE = 3 / 4;
 const WINDOWED_MARGIN = 32;
-const MIN_WINDOWED_WIDTH = 420;
-const MIN_WINDOWED_HEIGHT = 520;
+const MIN_WINDOWED_WIDTH = 360;
+const MIN_WINDOWED_HEIGHT = 340;
+const NATIVE_TITLEBAR_OVERLAY_HEIGHT = 34;
 const APP_PACKAGE_INFO = (() => {
   try {
     return require('../package.json');
@@ -192,6 +195,9 @@ const lanSyncData = new (require('./lansync/data.cjs').LanSyncData)({ root: STAB
 const { createLanSync, registerLanSyncIpc } = require('./lansync/index.cjs');
 const lanSyncManager = createLanSync({ userDataPath: STABLE_USER_DATA_PATH, data: lanSyncData, library: builtInPlaylistLibrary });
 registerLanSyncIpc(lanSyncManager, isTrustedMainWindowIpc);
+const { createSoundfieldManager } = require('./soundfield/engine.cjs');
+const soundfieldManager = createSoundfieldManager({ userDataPath: STABLE_USER_DATA_PATH, lanSync: lanSyncManager });
+soundfieldManager.registerIpc(isTrustedMainWindowIpc);
 const localMusicImportCapabilities = new Map();
 const wallpaperEngineLibrary = new WallpaperEngineLibrary({ userDataPath: STABLE_USER_DATA_PATH });
 const wallpaperEngineRuntime = new WallpaperEngineRuntime({
@@ -273,7 +279,26 @@ const GESTURE_CAMERA_PERMISSION_GRANT_MS = 45000;
 // Allow Chromium to throttle occluded/minimized renderer compositing when wallpaper
 // mode is off so hidden GPU frames never fight Windows 11 DWM/VRR/MPO composition;
 // Chromium's MediaWebContentsObserver still keeps active audio playback alive.
-const MAIN_WINDOW_BACKGROUND_THROTTLING = process.env.MINERADIO_KEEP_BACKGROUND_RENDERING === '1' ? false : true;
+const MAIN_WINDOW_BACKGROUND_THROTTLING = process.env.MINERADIO_FORCE_BACKGROUND_THROTTLING === '1';
+let audioPlaybackPowerBlockerId = null;
+function setAudioPlaybackPowerGuard(playing) {
+  const active = playing === true && !appQuitting;
+  if (active) {
+    if (audioPlaybackPowerBlockerId == null || !powerSaveBlocker.isStarted(audioPlaybackPowerBlockerId)) {
+      try { audioPlaybackPowerBlockerId = powerSaveBlocker.start('prevent-app-suspension'); } catch (_) {}
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      setMainWindowBackgroundThrottling(mainWindow, false);
+    }
+  } else if (audioPlaybackPowerBlockerId != null) {
+    try {
+      if (powerSaveBlocker.isStarted(audioPlaybackPowerBlockerId)) {
+        powerSaveBlocker.stop(audioPlaybackPowerBlockerId);
+      }
+    } catch (_) {}
+    audioPlaybackPowerBlockerId = null;
+  }
+}
 
 function wallpaperEngineTargetFps(display, requestedFps) {
   const displayFrequency = Math.max(24, Math.min(
@@ -285,13 +310,54 @@ function wallpaperEngineTargetFps(display, requestedFps) {
   return Math.max(24, Math.min(displayFrequency, WALLPAPER_ENGINE_MAX_CAPTURE_FPS, Math.round(requested)));
 }
 
+function isLightBackgroundHex(hex) {
+  const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(String(hex || '').trim());
+  if (!m) return false;
+  const r = parseInt(m[1], 16);
+  const g = parseInt(m[2], 16);
+  const b = parseInt(m[3], 16);
+  return (0.299 * r + 0.587 * g + 0.114 * b) > 158;
+}
+
+function applyMainWindowTitleBarOverlay(win, bgHex = '') {
+  if (process.platform !== 'win32' || !win || win.isDestroyed() || typeof win.setTitleBarOverlay !== 'function') return;
+  const colorKey = bgHex ? String(bgHex).trim() : (win.__lxLastBgHex || '#151619');
+  win.__lxLastBgHex = colorKey;
+  const light = isLightBackgroundHex(colorKey);
+  try {
+    win.setTitleBarOverlay({
+      color: '#00000000',
+      symbolColor: light ? '#17181a' : '#e2e6ee',
+      height: NATIVE_TITLEBAR_OVERLAY_HEIGHT,
+    });
+  } catch (_) {}
+}
+
+function isWindowSnappedOrEdgeDocked(win) {
+  if (!win || win.isDestroyed()) return false;
+  try {
+    const bounds = win.getBounds();
+    const display = screen.getDisplayMatching(bounds);
+    const workArea = display && (display.workArea || display.bounds);
+    if (!workArea || workArea.width <= 0 || workArea.height <= 0) return false;
+    const touchesFullHeight = bounds.height >= workArea.height - 4 && Math.abs(bounds.y - workArea.y) <= 4;
+    const touchesFullWidth = bounds.width >= workArea.width - 4 && Math.abs(bounds.x - workArea.x) <= 4;
+    const touchesLeftOrRight = Math.abs(bounds.x - workArea.x) <= 4
+      || Math.abs((bounds.x + bounds.width) - (workArea.x + workArea.width)) <= 4;
+    return (touchesFullHeight && touchesLeftOrRight) || (touchesFullWidth && Math.abs(bounds.y - workArea.y) <= 4);
+  } catch (_) {
+    return false;
+  }
+}
+
 function wallpaperEngineHostCornerRadius(win) {
   if (!win || win.isDestroyed() || win.isMaximized() || win.isFullScreen()
-    || windowFullscreenActive || htmlFullscreenActive) return 0;
+    || windowFullscreenActive || htmlFullscreenActive || isWindowSnappedOrEdgeDocked(win)) return 0;
   const bounds = win.getContentBounds();
   const display = screen.getDisplayMatching(bounds);
   const scaleFactor = Math.max(1, Number(display && display.scaleFactor) || 1);
-  return Math.max(0, Math.round(34 * scaleFactor));
+  // Match Windows 11 system DWM corner radius (8 DIP) instead of a custom oversized arc.
+  return Math.max(0, Math.round(8 * scaleFactor));
 }
 
 function wallpaperEnginePhysicalContentBounds(win, fallback = {}) {
@@ -545,6 +611,10 @@ const CHROMIUM_SAFE_PERFORMANCE_SWITCHES = [
   ['enable-oop-rasterization'],
   ['enable-accelerated-2d-canvas'],
   ['use-angle', 'd3d11'],
+  // Prevent Windows Native Window Occlusion from discarding the DirectComposition
+  // swapchain surface (solid white yet still-clickable window) and from suspending
+  // renderer audio/fade timers when partially covered or minimized.
+  ['disable-features', 'CalculateNativeWinOcclusion'],
   // Avoid Windows 11 + NVIDIA G-Sync/VRR + Wallpaper Engine whole-desktop MPO flicker
   // while keeping DComp root triple-buffering healthy (avoiding GPU process CPU spikes).
   ['disable-direct-composition-video-overlays'],
@@ -1961,7 +2031,9 @@ function getDisplayState(win) {
 }
 
 function getWindowState(win) {
+  const nativeTitleBarOverlay = process.platform === 'win32';
   if (!win || win.isDestroyed()) return {
+    nativeTitleBarOverlay,
     isMaximized: false,
     isNativeFullScreen: false,
     isHtmlFullScreen: false,
@@ -1980,6 +2052,7 @@ function getWindowState(win) {
   };
   const desktopMode = fullDesktopModeRuntime.getStatus('window-state');
   return {
+    nativeTitleBarOverlay,
     trayAvailable: !!tray && !tray.isDestroyed(),
     isMaximized: win.isMaximized(),
     isNativeFullScreen: win.isFullScreen(),
@@ -2035,21 +2108,226 @@ async function getGpuDiagnostics() {
 }
 
 function collectAppTrimPids() {
-  const pids = new Set([process.pid]);
-  function addWindowProcess(win) {
-    if (!win || win.isDestroyed()) return;
+  const pids = new Set();
+  const mainRendererPid = (() => {
     try {
-      const pid = win.webContents && win.webContents.getOSProcessId && win.webContents.getOSProcessId();
-      if (pid) pids.add(pid);
-    } catch (e) {}
-  }
-  addWindowProcess(mainWindow);
+      return mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && mainWindow.webContents.getOSProcessId
+        ? mainWindow.webContents.getOSProcessId()
+        : 0;
+    } catch (_) { return 0; }
+  })();
   try {
     app.getAppMetrics().forEach((row) => {
-      if (row && Number.isFinite(Number(row.pid))) pids.add(Math.round(Number(row.pid)));
+      // Never trim GPU, Browser (main), or Utility (audio/network/viz) working sets:
+      // paging out DXGI/DWM shared surfaces causes the window to turn solid white while
+      // input remains responsive, and paging Utility can stall audio streaming.
+      if (!row || !Number.isFinite(Number(row.pid))) return;
+      const pid = Math.round(Number(row.pid));
+      if (row.type === 'GPU' || row.type === 'Browser' || row.type === 'Utility') return;
+      if (pid === mainRendererPid && isMainWindowForegroundVisible()) return;
+      pids.add(pid);
     });
   } catch (e) {}
   return Array.from(pids);
+}
+
+let lastSurfaceRecoveryAt = 0;
+let surfaceRecoveryTimer = null;
+let surfaceHealthInterval = null;
+let mainWindowLastBlurAt = 0;
+let mainWindowWasHidden = false;
+
+function isAllWhiteCapturedImage(nativeImg) {
+  if (!nativeImg || nativeImg.isEmpty()) return false;
+  const size = nativeImg.getSize();
+  const w = size && size.width || 0;
+  const h = size && size.height || 0;
+  if (w < 64 || h < 64) return false;
+  const buf = nativeImg.toBitmap();
+  if (!buf || buf.length < w * h * 4) return false;
+  let sampled = 0;
+  for (let gy = 1; gy <= 5; gy += 1) {
+    const y = Math.min(h - 1, Math.max(0, Math.floor((h * gy) / 6)));
+    for (let gx = 1; gx <= 5; gx += 1) {
+      const x = Math.min(w - 1, Math.max(0, Math.floor((w * gx) / 6)));
+      const off = (y * w + x) * 4;
+      // Electron NativeImage.toBitmap() is BGRA on Windows.
+      const b = buf[off];
+      const g = buf[off + 1];
+      const r = buf[off + 2];
+      sampled += 1;
+      if (r < 252 || g < 252 || b < 252) return false;
+    }
+  }
+  return sampled === 25;
+}
+
+function sendSurfaceRefreshToRenderer(win, reason) {
+  if (!win || win.isDestroyed()) return;
+  try {
+    win.webContents.setBackgroundThrottling(false);
+    win.webContents.invalidate();
+    win.webContents.send('desktop-window-surface-refresh', { reason: String(reason || 'recover'), at: Date.now() });
+  } catch (e) {}
+}
+
+function nudgeWindowBoundsForCompositor(win) {
+  if (!win || win.isDestroyed() || win.isFullScreen() || win.isMinimized()) return;
+  try {
+    const maximized = win.isMaximized();
+    if (maximized) {
+      // Maximized windows cannot safely nudge bounds; a 1-frame opacity tick + invalidate
+      // forces DWM to recommit the layered DirectComposition surface without unmaximizing.
+      const prevOpacity = typeof win.getOpacity === 'function' ? win.getOpacity() : 1;
+      if (prevOpacity >= 0.99 && typeof win.setOpacity === 'function') {
+        win.setOpacity(0.996);
+        setTimeout(() => {
+          if (!win || win.isDestroyed()) return;
+          try {
+            win.setOpacity(prevOpacity);
+            win.webContents.invalidate();
+          } catch (_) {}
+        }, 32);
+      } else {
+        win.webContents.invalidate();
+      }
+      return;
+    }
+    const b = win.getBounds();
+    if (!b || b.width < 200 || b.height < 200) return;
+    win.setBounds({ x: b.x, y: b.y, width: b.width + 1, height: b.height }, false);
+    setTimeout(() => {
+      if (!win || win.isDestroyed()) return;
+      try {
+        win.setBounds(b, false);
+        win.webContents.invalidate();
+      } catch (e) {}
+    }, 32);
+  } catch (e) {}
+}
+
+function forceCompositorSwapchainReset(win, reason) {
+  if (!win || win.isDestroyed() || appQuitting || !win.isVisible() || win.isMinimized()) return;
+  if (win.__mineradioSurfaceRecovering || fullDesktopModeHostVisibilityTransitionDepth > 0) return;
+  console.warn('[SurfaceRecovery] Forcing compositor swapchain reset:', reason);
+  const wasFocused = typeof win.isFocused === 'function' ? win.isFocused() : false;
+  win.__mineradioSurfaceRecovering = true;
+  win.__mineradioIntentionalHide = true;
+  try {
+    win.hide();
+  } catch (e) {
+    win.__mineradioSurfaceRecovering = false;
+    win.__mineradioIntentionalHide = false;
+    return;
+  }
+  setTimeout(() => {
+    if (!win || win.isDestroyed()) return;
+    try {
+      if (wasFocused) win.show();
+      else win.showInactive();
+      sendSurfaceRefreshToRenderer(win, reason + ':reset');
+    } catch (e) {
+      try { win.show(); } catch (_) {}
+    } finally {
+      setTimeout(() => {
+        if (!win || win.isDestroyed()) return;
+        win.__mineradioIntentionalHide = false;
+        win.__mineradioSurfaceRecovering = false;
+      }, 120);
+    }
+  }, 55);
+}
+
+function captureCenterSampleRect(win) {
+  try {
+    const b = win.getContentBounds ? win.getContentBounds() : win.getBounds();
+    const w = Math.max(0, Number(b && b.width) || 0);
+    const h = Math.max(0, Number(b && b.height) || 0);
+    if (w < 120 || h < 120) return null;
+    const sw = Math.min(200, Math.max(64, Math.floor(w * 0.4)));
+    const sh = Math.min(200, Math.max(64, Math.floor(h * 0.4)));
+    return {
+      x: Math.max(0, Math.floor((w - sw) / 2)),
+      y: Math.max(0, Math.floor((h - sh) / 2)),
+      width: sw,
+      height: sh,
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+async function probeAndHealBlankWhiteSurface(win, reason) {
+  if (!win || win.isDestroyed() || appQuitting || !win.isVisible() || win.isMinimized()) return;
+  if (typeof win.getOpacity === 'function' && win.getOpacity() < 0.05) return;
+  if (win.__mineradioSurfaceRecovering) return;
+  if (fullDesktopModeHostVisibilityTransitionDepth > 0) return;
+  const sampleRect = captureCenterSampleRect(win);
+  if (!sampleRect) return;
+  let captured = null;
+  try {
+    captured = await win.webContents.capturePage(sampleRect);
+  } catch (e) {
+    return;
+  }
+  if (!win || win.isDestroyed() || !win.isVisible() || win.isMinimized()) return;
+  if (!isAllWhiteCapturedImage(captured)) return;
+  console.warn('[SurfaceRecovery] Detected blank white compositor surface:', reason);
+  sendSurfaceRefreshToRenderer(win, reason + ':nudge');
+  nudgeWindowBoundsForCompositor(win);
+  await new Promise((r) => setTimeout(r, 280));
+  if (!win || win.isDestroyed() || !win.isVisible() || win.isMinimized()) return;
+  let recheck = null;
+  try {
+    recheck = await win.webContents.capturePage(captureCenterSampleRect(win) || sampleRect);
+  } catch (e) {
+    return;
+  }
+  if (!isAllWhiteCapturedImage(recheck)) {
+    console.info('[SurfaceRecovery] Surface healed via bounds nudge:', reason);
+    return;
+  }
+  // Bounds nudge was not enough (DWM swapchain orphaned): mimic tray hide -> show
+  // under a guarded flag so it neither suspends Wallpaper Engine nor triggers hide-recovery.
+  forceCompositorSwapchainReset(win, reason);
+}
+
+function recoverMainWindowCompositorSurface(win, reason, opts) {
+  if (!win || win.isDestroyed() || appQuitting) return;
+  const options = opts || {};
+  const now = Date.now();
+  if (!options.force && now - lastSurfaceRecoveryAt < 1800) return;
+  lastSurfaceRecoveryAt = now;
+  if (options.forceInvalidate !== false) {
+    sendSurfaceRefreshToRenderer(win, reason);
+  }
+  if (options.forceReset && win.isVisible() && !win.isMinimized()) {
+    nudgeWindowBoundsForCompositor(win);
+    setTimeout(() => {
+      if (!win || win.isDestroyed() || !win.isVisible() || win.isMinimized()) return;
+      forceCompositorSwapchainReset(win, reason);
+    }, 180);
+    return;
+  }
+  if (options.probeWhite) {
+    if (surfaceRecoveryTimer) clearTimeout(surfaceRecoveryTimer);
+    surfaceRecoveryTimer = setTimeout(() => {
+      surfaceRecoveryTimer = null;
+      probeAndHealBlankWhiteSurface(win, reason).catch(() => {});
+    }, options.delayMs || 320);
+  }
+}
+
+function startSurfaceHealthMonitor() {
+  if (surfaceHealthInterval) return;
+  const startedAt = Date.now();
+  surfaceHealthInterval = setInterval(() => {
+    if (appQuitting) return;
+    if (Date.now() - startedAt < 35000) return;
+    if (!isMainWindowForegroundVisible()) return;
+    probeAndHealBlankWhiteSurface(mainWindow, 'periodic-health-check').catch(() => {});
+  }, 25000);
+  if (surfaceHealthInterval.unref) surfaceHealthInterval.unref();
 }
 
 function isMainWindowForegroundVisible() {
@@ -2235,7 +2513,7 @@ function createOrUpdateTray() {
     }},
     {label:isDesktopLyricsLocked()?'解锁桌面歌词':'锁定桌面歌词',enabled:desktopLyricsState.enabled===true,click:()=>{
       desktopLyricsState.clickThrough=!isDesktopLyricsLocked();
-      if(isDesktopLyricsLocked()){desktopLyricsDragActive=false;desktopLyricsPointerCapture=false;}
+      if(isDesktopLyricsLocked()){desktopLyricsDragActive=false;desktopLyricsPointerCapture=false;desktopLyricsLockedEnterAt=0;sendDesktopLyricsHover(false);}
       desktopLyricsMouseIgnored=null;
       applyDesktopLyricsMouseBehavior();broadcastDesktopLyricsLockState();createOrUpdateTray();
     }},
@@ -3478,19 +3756,21 @@ function isPortraitDisplayArea(area) {
 
 function getAdaptiveWindowMinimumSize(display) {
   const area = getDisplayArea(display);
-  const portrait = isPortraitDisplayArea(area);
   const margin = Math.min(WINDOWED_MARGIN, Math.max(8, Math.round(Math.min(area.width, area.height) * 0.04)));
-  const availableWidth = Math.max(360, area.width - margin);
-  const availableHeight = Math.max(360, area.height - margin);
+  const availableWidth = Math.max(320, area.width - margin);
+  const availableHeight = Math.max(320, area.height - margin);
   return {
-    width: Math.round(Math.max(360, Math.min(portrait ? 540 : MIN_WINDOWED_WIDTH, availableWidth))),
-    height: Math.round(Math.max(360, Math.min(portrait ? 720 : MIN_WINDOWED_HEIGHT, availableHeight))),
+    width: Math.round(Math.max(320, Math.min(MIN_WINDOWED_WIDTH, availableWidth))),
+    height: Math.round(Math.max(320, Math.min(MIN_WINDOWED_HEIGHT, availableHeight))),
   };
 }
 
 function updateMainWindowMinimumSize(win) {
   if (!win || win.isDestroyed()) return;
   const minimum = getAdaptiveWindowMinimumSize(getWindowDisplay(win));
+  const prev = win.__lxLastMinSize;
+  if (prev && prev.width === minimum.width && prev.height === minimum.height) return;
+  win.__lxLastMinSize = minimum;
   win.setMinimumSize(minimum.width, minimum.height);
 }
 
@@ -3858,39 +4138,38 @@ function applyDesktopLyricsMouseBehavior() {
   setDesktopLyricsIgnoreMouse(shouldIgnore);
 }
 
+function desktopLyricsRelToScreen(winBounds, rel) {
+  if (!winBounds || !rel) return null;
+  const w = Math.max(0, rel.right - rel.left);
+  const h = Math.max(0, rel.bottom - rel.top);
+  if (w < 2 || h < 2) return null;
+  return {
+    x: winBounds.x + rel.left,
+    y: winBounds.y + rel.top,
+    width: w,
+    height: h,
+  };
+}
+
 function desktopLyricsHotBoundsOnScreen() {
   if (!desktopLyricsWindow || desktopLyricsWindow.isDestroyed()) return null;
   const winBounds = desktopLyricsWindow.getBounds();
   const rel = desktopLyricsHotBounds;
-  if (!rel) return winBounds;
-  return {
-    x: winBounds.x + rel.left,
-    y: winBounds.y + rel.top,
-    width: Math.max(1, rel.right - rel.left),
-    height: Math.max(1, rel.bottom - rel.top),
-  };
+  if (!rel) return null;
+  return desktopLyricsRelToScreen(winBounds, rel);
 }
 
 function desktopLyricsPillBoundsOnScreen() {
   if (!desktopLyricsWindow || desktopLyricsWindow.isDestroyed()) return null;
   const winBounds = desktopLyricsWindow.getBounds();
   const rel = desktopLyricsPillBounds;
-  if (!rel) {
-    // Fallback top-center pill hit zone if renderer hasn't reported geometry yet.
-    const w = Math.min(360, Math.max(150, Math.round(winBounds.width * 0.45)));
-    return {
-      x: winBounds.x + Math.round((winBounds.width - w) / 2),
-      y: winBounds.y,
-      width: w,
-      height: 54,
-    };
-  }
-  return {
-    x: winBounds.x + rel.left,
-    y: winBounds.y + rel.top,
-    width: Math.max(1, rel.right - rel.left),
-    height: Math.max(1, rel.bottom - rel.top),
-  };
+  if (!rel) return null;
+  return desktopLyricsRelToScreen(winBounds, rel);
+}
+
+function desktopLyricsBridgeBoundsOnScreen() {
+  if (!desktopLyricsWindow || desktopLyricsWindow.isDestroyed()) return null;
+  return desktopLyricsRelToScreen(desktopLyricsWindow.getBounds(), desktopLyricsBridgeBounds);
 }
 
 function sendDesktopLyricsHover(inside) {
@@ -3916,6 +4195,7 @@ function stopDesktopLyricsCursorWatch() {
     desktopLyricsCursorTimer = null;
   }
   desktopLyricsHoverActive = false;
+  desktopLyricsLockedEnterAt = 0;
   desktopLyricsCursorLastX = Number.NaN;
   desktopLyricsCursorLastY = Number.NaN;
   desktopLyricsCursorLastKey = '';
@@ -3954,7 +4234,8 @@ function tickDesktopLyricsCursorWatch() {
   desktopLyricsCursorLastX = cursor.x;
   desktopLyricsCursorLastY = cursor.y;
   desktopLyricsCursorLastKey = stateKey;
-  if (!moved && !desktopLyricsDragActive) {
+  const pendingLockedDwell = locked && desktopLyricsLockedEnterAt > 0 && !desktopLyricsHoverActive;
+  if (!moved && !desktopLyricsDragActive && !pendingLockedDwell) {
     scheduleDesktopLyricsCursorWatch(140);
     return;
   }
@@ -3963,6 +4244,7 @@ function tickDesktopLyricsCursorWatch() {
     && cursor.y >= winBounds.y - 120
     && cursor.y <= winBounds.y + winBounds.height + 120;
   if (!locked) {
+    desktopLyricsLockedEnterAt = 0;
     // Unlocked: rely on OS cursor coordinates rather than Windows Chromium mouse-forwarding,
     // so dragging, resizing, playback controls, lock, and close NEVER stall or freeze.
     const inWin = pointInBounds(cursor, winBounds);
@@ -3973,17 +4255,29 @@ function tickDesktopLyricsCursorWatch() {
     scheduleDesktopLyricsCursorWatch(active || nearWin ? 55 : 120);
     return;
   }
-  // Locked: stay 100% click-through over lyric body, reveal top unlock/close pill on hover,
-  // and natively capture clicks ONLY while the cursor is directly over the pill.
+  // Locked: stay 100% click-through over lyric body & all surrounding transparent space;
+  // ONLY reveal the unlock/close hint pill after the cursor actually touches visible lyric glyphs!
   const hotRect = desktopLyricsHotBoundsOnScreen();
   const pillRect = desktopLyricsPillBoundsOnScreen();
+  const bridgeRect = desktopLyricsBridgeBoundsOnScreen();
+  const inText = pointInBounds(cursor, hotRect);
   const inPill = pointInBounds(cursor, pillRect);
-  const inHot = pointInBounds(cursor, hotRect) || inPill;
-  sendDesktopLyricsHover(inHot);
-  const capturePill = inPill && desktopLyricsHoverActive;
+  const inBridge = pointInBounds(cursor, bridgeRect);
+  let showLockedHint = false;
+  if (desktopLyricsHoverActive) {
+    showLockedHint = inText || inPill || inBridge;
+    if (!showLockedHint) desktopLyricsLockedEnterAt = 0;
+  } else if (inText) {
+    if (!desktopLyricsLockedEnterAt) desktopLyricsLockedEnterAt = Date.now();
+    showLockedHint = (Date.now() - desktopLyricsLockedEnterAt) >= 100;
+  } else {
+    desktopLyricsLockedEnterAt = 0;
+  }
+  sendDesktopLyricsHover(showLockedHint);
+  const capturePill = showLockedHint && inPill;
   desktopLyricsPointerCapture = capturePill;
   setDesktopLyricsIgnoreMouse(!capturePill);
-  scheduleDesktopLyricsCursorWatch(inHot || nearWin ? 55 : 120);
+  scheduleDesktopLyricsCursorWatch(showLockedHint || desktopLyricsLockedEnterAt > 0 ? 28 : (nearWin ? 55 : 120));
 }
 
 function startDesktopLyricsCursorWatch() {
@@ -4139,6 +4433,8 @@ function createDesktopLyricsWindow(payload = {}) {
     desktopLyricsDragActive = false;
     desktopLyricsHotBounds = null;
     desktopLyricsPillBounds = null;
+    desktopLyricsBridgeBounds = null;
+    desktopLyricsLockedEnterAt = 0;
     desktopLyricsState.enabled = false;
     broadcastDesktopLyricsEnabledState(false);
     createOrUpdateTray();
@@ -4171,6 +4467,8 @@ function closeDesktopLyricsWindow() {
   desktopLyricsDragActive = false;
   desktopLyricsHotBounds = null;
   desktopLyricsPillBounds = null;
+  desktopLyricsBridgeBounds = null;
+  desktopLyricsLockedEnterAt = 0;
   if (desktopLyricsWindow && !desktopLyricsWindow.isDestroyed()) {
     const closingWindow = desktopLyricsWindow;
     desktopLyricsWindow = null;
@@ -4611,6 +4909,7 @@ ipcMain.handle('desktop-window-set-background-color', async (event, color) => {
   if (!win || win.isDestroyed()) return false;
   const clean = /^#[0-9a-f]{6}$/i.test(String(color || '').trim()) ? String(color).trim() : '#151619';
   try { win.setBackgroundColor(clean); } catch (_) {}
+  applyMainWindowTitleBarOverlay(win, clean);
   return true;
 });
 
@@ -5737,18 +6036,20 @@ ipcMain.handle('mineradio-desktop-lyrics-set-pointer-capture', async (event, act
 
 ipcMain.handle('mineradio-desktop-lyrics-set-hot-bounds', async (_event, bounds) => {
   try {
-    const left = clampNumber(bounds && bounds.left, -2000, 4000, 0);
-    const top = clampNumber(bounds && bounds.top, -2000, 4000, 0);
-    const right = clampNumber(bounds && bounds.right, left + 1, 6000, left + 1);
-    const bottom = clampNumber(bounds && bounds.bottom, top + 1, 6000, top + 1);
-    desktopLyricsHotBounds = { left, top, right, bottom };
-    if (bounds && bounds.pill) {
-      const pLeft = clampNumber(bounds.pill.left, -2000, 4000, 0);
-      const pTop = clampNumber(bounds.pill.top, -2000, 4000, 0);
-      const pRight = clampNumber(bounds.pill.right, pLeft + 1, 6000, pLeft + 1);
-      const pBottom = clampNumber(bounds.pill.bottom, pTop + 1, 6000, pTop + 1);
-      desktopLyricsPillBounds = { left: pLeft, top: pTop, right: pRight, bottom: pBottom };
-    }
+    const readBox = (obj) => {
+      if (!obj || typeof obj !== 'object') return null;
+      const left = clampNumber(obj.left, -2000, 4000, Number.NaN);
+      const top = clampNumber(obj.top, -2000, 4000, Number.NaN);
+      const right = clampNumber(obj.right, -2000, 6000, Number.NaN);
+      const bottom = clampNumber(obj.bottom, -2000, 6000, Number.NaN);
+      if (![left, top, right, bottom].every(Number.isFinite) || right <= left + 1 || bottom <= top + 1) return null;
+      return { left, top, right, bottom };
+    };
+    const nextHot = readBox(bounds);
+    if (nextHot) desktopLyricsHotBounds = nextHot;
+    const nextPill = readBox(bounds && bounds.pill);
+    if (nextPill) desktopLyricsPillBounds = nextPill;
+    desktopLyricsBridgeBounds = readBox(bounds && bounds.bridge);
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e.message || 'DESKTOP_LYRICS_HOT_BOUNDS_FAILED' };
@@ -5761,6 +6062,8 @@ ipcMain.handle('mineradio-desktop-lyrics-set-lock-state', async (_event, locked)
     if (isDesktopLyricsLocked()) {
       desktopLyricsDragActive = false;
       desktopLyricsPointerCapture = false;
+      desktopLyricsLockedEnterAt = 0;
+      sendDesktopLyricsHover(false);
     }
     desktopLyricsMouseIgnored = null;
     applyDesktopLyricsMouseBehavior();
@@ -6453,14 +6756,27 @@ async function createWindowOnce() {
 
   const initialBounds = getWindowedBounds();
   const initialMinimum = getAdaptiveWindowMinimumSize(screen.getPrimaryDisplay());
+  const useNativeWinTitleBar = process.platform === 'win32';
   const win = new BrowserWindow({
     ...initialBounds,
     minWidth: initialMinimum.width,
     minHeight: initialMinimum.height,
     show: false,
-    frame: false,
+    ...(useNativeWinTitleBar
+      ? {
+        frame: true,
+        titleBarStyle: 'hidden',
+        titleBarOverlay: {
+          color: '#00000000',
+          symbolColor: '#e2e6ee',
+          height: NATIVE_TITLEBAR_OVERLAY_HEIGHT,
+        },
+      }
+      : { frame: false }),
     fullscreen: false,
     resizable: true,
+    maximizable: true,
+    minimizable: true,
     transparent: false,
     opacity: process.env.MINERADIO_STARTUP_QA_HIDDEN === '1' ? 0 : 1,
     backgroundColor: '#151619',
@@ -6477,6 +6793,11 @@ async function createWindowOnce() {
       backgroundThrottling: MAIN_WINDOW_BACKGROUND_THROTTLING,
     },
   });
+  win.__lxLastMinSize = initialMinimum;
+  if (useNativeWinTitleBar) {
+    try { win.removeMenu(); } catch (_) {}
+    try { win.setMenuBarVisibility(false); } catch (_) {}
+  }
   mainWindow = win;
   hookExplorerRestartForFullDesktop(win);
   hookMainWindowMinimizeIntent(win);
@@ -6589,6 +6910,7 @@ async function createWindowOnce() {
       clearTimeout(mainWindowMinimizeRecoveryTimer);
       mainWindowMinimizeRecoveryTimer = null;
     }
+    mainWindowWasHidden = true;
     sendWindowState(win);
     if (fullDesktopModeHostVisibilityTransitionDepth <= 0) suspendWallpaperEngineForHiddenHost(win, 'minimize');
   });
@@ -6597,18 +6919,28 @@ async function createWindowOnce() {
     mainWindowMinimizeRecoveryTimer = null;
     clearMainWindowMinimizeIntent(win);
     win.__mineradioIntentionalHide = false;
+    mainWindowWasHidden = false;
     markMainWindowExpectedVisible(win, true, 'restore');
     sendWindowState(win);
     if (fullDesktopModeHostVisibilityTransitionDepth <= 0) resumeWallpaperEngineForVisibleHost(win, 'restore');
+    recoverMainWindowCompositorSurface(win, 'restore', { probeWhite: true, delayMs: 300 });
   });
   win.on('show', () => {
+    if (win.__mineradioSurfaceRecovering) return;
+    const wasHidden = mainWindowWasHidden;
+    mainWindowWasHidden = false;
     win.__mineradioIntentionalHide = false;
     markMainWindowExpectedVisible(win, true, 'show');
     if (fullDesktopModeHostVisibilityTransitionDepth > 0) return;
     sendWindowState(win);
     resumeWallpaperEngineForVisibleHost(win, 'show');
+    if (wasHidden) {
+      recoverMainWindowCompositorSurface(win, 'show', { probeWhite: true, delayMs: 360 });
+    }
   });
   win.on('hide', () => {
+    if (win.__mineradioSurfaceRecovering) return;
+    mainWindowWasHidden = true;
     if (fullDesktopModeHostVisibilityTransitionDepth > 0) return;
     sendWindowState(win);
     suspendWallpaperEngineForHiddenHost(win, 'hide');
@@ -6616,8 +6948,16 @@ async function createWindowOnce() {
       setTimeout(() => restoreUnexpectedMainWindowVisibility(win, 'hide-event'), MAIN_WINDOW_HIDE_RECOVERY_DELAY_MS);
     }
   });
-  win.on('focus', () => sendWindowState(win));
-  win.on('blur', () => sendWindowState(win));
+  win.on('focus', () => {
+    sendWindowState(win);
+    if (mainWindowLastBlurAt > 0 && Date.now() - mainWindowLastBlurAt >= 15000) {
+      recoverMainWindowCompositorSurface(win, 'focus-after-idle', { probeWhite: true, delayMs: 260 });
+    }
+  });
+  win.on('blur', () => {
+    mainWindowLastBlurAt = Date.now();
+    sendWindowState(win);
+  });
   win.on('move', () => {
     updateMainWindowMinimumSize(win);
     scheduleWindowStateSend(win);
@@ -6731,6 +7071,7 @@ async function createWindowOnce() {
     setTimeout(() => {
       const targetDisplay = getFullscreenTargetDisplay(win);
       applyWindowedBounds(win, targetDisplay);
+      applyMainWindowTitleBarOverlay(win);
       windowFullscreenDisplayId = null;
       scheduleWallpaperEngineHostBoundsRestart(win, 'leave-full-screen');
     }, 50);
@@ -6822,14 +7163,23 @@ if (!gotSingleInstanceLock) {
         mainWindow,
         Array.isArray(changedMetrics) ? 'display-metrics-changed' : 'display-layout-changed'
       );
+      recoverMainWindowCompositorSurface(mainWindow, 'display-layout-changed', { probeWhite: true, delayMs: 420 });
     };
     screen.on('display-metrics-changed', handleDisplayLayoutChanged);
     screen.on('display-added', handleDisplayLayoutChanged);
     screen.on('display-removed', handleDisplayLayoutChanged);
-    powerMonitor.on('resume', () => restoreUnexpectedMainWindowVisibility(mainWindow, 'system-resume'));
-    powerMonitor.on('unlock-screen', () => restoreUnexpectedMainWindowVisibility(mainWindow, 'screen-unlock'));
+    powerMonitor.on('resume', () => {
+      restoreUnexpectedMainWindowVisibility(mainWindow, 'system-resume');
+      recoverMainWindowCompositorSurface(mainWindow, 'system-resume', { probeWhite: true, delayMs: 650, force: true });
+    });
+    powerMonitor.on('unlock-screen', () => {
+      restoreUnexpectedMainWindowVisibility(mainWindow, 'screen-unlock');
+      recoverMainWindowCompositorSurface(mainWindow, 'screen-unlock', { probeWhite: true, delayMs: 520, force: true });
+    });
     await createWindow();
+    startSurfaceHealthMonitor();
     lanSyncManager.start().catch(error => console.warn('[LxMineSync]', error.message));
+    soundfieldManager.start();
   }).catch((e) => reportWindowCreationFailure('Main', e));
 
   app.on('activate', () => {
@@ -6839,10 +7189,31 @@ if (!gotSingleInstanceLock) {
       .catch((e) => reportWindowCreationFailure('Activate', e));
   });
 
+  ipcMain.on('desktop-audio-playing-state', (_event, playing) => {
+    setAudioPlaybackPowerGuard(playing === true);
+  });
+  ipcMain.handle('desktop-window-recover-surface', (event, reason) => {
+    const win = getSenderWindow(event) || mainWindow;
+    if (win && !win.isDestroyed()) {
+      recoverMainWindowCompositorSurface(win, `renderer:${String(reason || 'recover')}`, {
+        probeWhite: true,
+        delayMs: 180,
+        force: true,
+      });
+    }
+    return { ok: true };
+  });
+
   app.on('child-process-gone', (_event, details) => {
     if (!details || appQuitting) return;
     if (details.type === 'GPU') {
       console.warn('[GPUProcess] child-process-gone:', details.reason || 'unknown', details.exitCode);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        recoverMainWindowCompositorSurface(mainWindow, `gpu-process-gone:${details.reason || 'unknown'}`, {
+          forceReset: true,
+          force: true,
+        });
+      }
       if (wallpaperWindow && !wallpaperWindow.isDestroyed()) {
         scheduleWallpaperWindowRecovery(wallpaperWindow, `gpu-process-gone:${details.reason || 'unknown'}`);
       }
@@ -6855,12 +7226,15 @@ if (!gotSingleInstanceLock) {
 
   app.on('before-quit', (event) => {
     appQuitting = true;
+    setAudioPlaybackPowerGuard(false);
     if (appQuitCleanupComplete) return;
     event.preventDefault();
     if (appQuitCleanupPromise) return;
     clearWallpaperEngineCaptureGrant();
     wallpaperEngineLibrary.dispose();
     stopMemoryAutoTimer();
+    if (surfaceHealthInterval) { clearInterval(surfaceHealthInterval); surfaceHealthInterval = null; }
+    if (surfaceRecoveryTimer) { clearTimeout(surfaceRecoveryTimer); surfaceRecoveryTimer = null; }
     unregisterFullDesktopEscapeShortcut();
     unregisterMineradioGlobalHotkeys();
     closeDesktopLyricsWindow();
@@ -6936,7 +7310,7 @@ if (!gotSingleInstanceLock) {
       }, 15000);
     });
     appQuitCleanupPromise = Promise.race([runtimeCleanup, timeoutCleanup]).finally(() => {
-      lanSyncManager.stop(); lxMineManager.dispose();
+      soundfieldManager.stop(); lanSyncManager.stop(); lxMineManager.dispose();
       if (cleanupTimeout) clearTimeout(cleanupTimeout);
       appQuitCleanupComplete = true;
       app.quit();
