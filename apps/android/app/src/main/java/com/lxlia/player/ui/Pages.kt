@@ -46,6 +46,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -73,6 +75,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -80,6 +83,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -128,62 +132,130 @@ private data class LibraryTile(
 
 private data class MosaicSlot(val tile: LibraryTile, val x: Float, val y: Float, val w: Float, val h: Float, val shapeCode: String)
 
-private fun libraryTiles(vm: AppViewModel): List<LibraryTile> {
+private fun libraryTiles(vm: AppViewModel, platformTab: String = vm.libraryPlatformTab): List<LibraryTile> {
+    val tab = platformTab.takeIf { it == "lm" || it in ACCOUNT_PLATFORM_ORDER } ?: "lm"
     val out = mutableListOf<LibraryTile>()
-    val favorite = vm.playlists.firstOrNull { it.isFavorite }
-    if (favorite != null) {
+    if (tab == "lm") {
+        val favorite = vm.playlists.firstOrNull { it.isFavorite }
+        val displayFavSongs = vm.displayFavoriteSongs()
+        if (favorite != null) {
+            out.add(
+                LibraryTile(
+                    tileKey = "__favorite__",
+                    kind = "playlist",
+                    id = favorite.id,
+                    name = favorite.name,
+                    count = "${displayFavSongs.size} 首歌曲",
+                    detail = if (vm.isMergedPlatformFavorites()) "已融合各平台收藏" else "你收藏的歌曲",
+                    cover = favorite.customCover.ifEmpty { displayFavSongs.firstOrNull { it.coverUrl.isNotEmpty() }?.coverUrl.orEmpty() },
+                    iconKind = "heart",
+                )
+            )
+        }
+        val displayRecSongs = vm.displayRecentSongs()
         out.add(
             LibraryTile(
-                tileKey = "__favorite__",
-                kind = "playlist",
-                id = favorite.id,
-                name = favorite.name,
-                count = "${favorite.songs.size} 首歌曲",
-                detail = "你收藏的歌曲",
-                cover = favorite.customCover.ifEmpty { favorite.songs.firstOrNull { it.coverUrl.isNotEmpty() }?.coverUrl.orEmpty() },
-                iconKind = "heart",
+                tileKey = "__recent__",
+                kind = "recent",
+                id = "recent-local",
+                name = "最近播放",
+                count = "${displayRecSongs.size} 首歌曲",
+                detail = if (vm.isMergedPlatformRecent()) "已融合各平台最近播放" else "按最近播放时间排列",
+                cover = displayRecSongs.firstOrNull { it.coverUrl.isNotEmpty() }?.coverUrl.orEmpty(),
+                iconKind = "clock",
             )
         )
-    }
-    out.add(
-        LibraryTile(
-            tileKey = "__recent__",
-            kind = "recent",
-            id = "recent-local",
-            name = "最近播放",
-            count = "${vm.recentSongs.size} 首歌曲",
-            detail = "按最近播放时间排列",
-            cover = vm.recentSongs.firstOrNull { it.coverUrl.isNotEmpty() }?.coverUrl.orEmpty(),
-            iconKind = "clock",
+        for (playlist in vm.playlists) {
+            if (playlist.isFavorite || playlist.id == favorite?.id) continue
+            if (playlistPlatformOf(playlist) != "lm") continue
+            out.add(
+                LibraryTile(
+                    tileKey = "pl:${playlist.id}",
+                    kind = "playlist",
+                    id = playlist.id,
+                    name = playlist.name,
+                    count = if (playlist.kind == "lx") "${playlist.songs.size} 首歌曲" else "本地文件歌单",
+                    detail = "LxMine 本地歌单",
+                    cover = playlist.customCover.ifEmpty { playlist.songs.firstOrNull { it.coverUrl.isNotEmpty() }?.coverUrl.orEmpty() },
+                    iconKind = "music",
+                )
+            )
+        }
+        out.add(
+            LibraryTile(
+                tileKey = "__local__",
+                kind = "local",
+                id = "local-android",
+                name = "本地音乐",
+                count = "${vm.localTracks.size} 首本地歌曲",
+                detail = "智能识别手机里的音频",
+                cover = vm.localTracks.firstOrNull { it.coverUrl.isNotEmpty() }?.coverUrl.orEmpty(),
+                iconKind = "music",
+            )
         )
-    )
-    for (playlist in vm.playlists) {
-        if (playlist.isFavorite || playlist.id == favorite?.id) continue
+        return out
+    }
+
+    val pName = accountPlatformName(tab)
+    val platLists = vm.playlists.filter { !it.isFavorite && playlistPlatformOf(it) == tab }
+    val hasFavList = platLists.any { it.id == HUAWEI_FAV_PLAYLIST_ID || it.id == "$tab:fav" }
+    val cachedFavs = vm.platformFavoritesOf(tab)
+    if (!hasFavList && (cachedFavs.isNotEmpty() || vm.isPlatformLoggedIn(tab))) {
+        out.add(
+            LibraryTile(
+                tileKey = "pf:$tab:fav",
+                kind = "platform-favorites",
+                id = tab,
+                name = accountPlatformFavName(tab),
+                count = "${cachedFavs.size} 首歌曲",
+                detail = "平台云端喜欢 · 双向同步",
+                cover = cachedFavs.firstOrNull { it.coverUrl.isNotEmpty() }?.coverUrl.orEmpty(),
+                iconKind = "heart",
+            ),
+        )
+    }
+    val hasRecList = platLists.any { it.id == HUAWEI_RECENT_PLAYLIST_ID || it.id == "$tab:recent" }
+    val cachedRecs = vm.platformRecentOf(tab)
+    if (!hasRecList) {
+        out.add(
+            LibraryTile(
+                tileKey = "pf:$tab:recent",
+                kind = "platform-recent",
+                id = tab,
+                name = "$pName · 最近播放",
+                count = "${cachedRecs.size} 首歌曲",
+                detail = if (cachedRecs.isNotEmpty()) "按最近播放时间排列" else "暂无最近播放记录",
+                cover = cachedRecs.firstOrNull { it.coverUrl.isNotEmpty() }?.coverUrl.orEmpty(),
+                iconKind = "clock",
+            ),
+        )
+    }
+    for (playlist in platLists) {
+        val isFavPl = playlist.id == HUAWEI_FAV_PLAYLIST_ID || playlist.id == "$tab:fav"
+        val isRecPl = playlist.id == HUAWEI_RECENT_PLAYLIST_ID || playlist.id == "$tab:recent"
+        val isSaved = playlist.id.startsWith("huawei-saved-") || playlist.id.startsWith("$tab:saved:")
         out.add(
             LibraryTile(
                 tileKey = "pl:${playlist.id}",
                 kind = "playlist",
                 id = playlist.id,
                 name = playlist.name,
-                count = if (playlist.kind == "lx") "${playlist.songs.size} 首歌曲" else "本地文件歌单",
-                detail = "歌单",
+                count = "${playlist.songs.size} 首歌曲",
+                detail = when {
+                    isFavPl -> "平台喜欢 · 双向同步"
+                    isRecPl -> "平台最近播放"
+                    isSaved -> "${pName}收藏歌单"
+                    else -> "${pName}自建歌单 · 双向同步"
+                },
                 cover = playlist.customCover.ifEmpty { playlist.songs.firstOrNull { it.coverUrl.isNotEmpty() }?.coverUrl.orEmpty() },
-                iconKind = "music",
-            )
+                iconKind = when {
+                    isFavPl -> "heart"
+                    isRecPl -> "clock"
+                    else -> "music"
+                },
+            ),
         )
     }
-    out.add(
-        LibraryTile(
-            tileKey = "__local__",
-            kind = "local",
-            id = "local-android",
-            name = "本地音乐",
-            count = "${vm.localTracks.size} 首本地歌曲",
-            detail = "智能识别手机里的音频",
-            cover = vm.localTracks.firstOrNull { it.coverUrl.isNotEmpty() }?.coverUrl.orEmpty(),
-            iconKind = "music",
-        )
-    )
     return out
 }
 
@@ -303,18 +375,19 @@ fun LibraryTab(vm: AppViewModel) {
         label = "library-route",
     ) { route ->
         states.SaveableStateProvider(route) {
+            val sidePad = if (vm.wide) 32.dp else 20.dp
             when {
-                route == "downloads" -> DownloadsPage(vm)
-                opened != null && route == opened.id && opened.kind == "local" -> LocalMusicPage(vm)
-                opened != null && route == opened.id -> PlaylistDetailPage(vm, opened)
-                else -> LibraryMosaicPage(vm)
+                route == "downloads" -> Box(Modifier.fillMaxSize().padding(horizontal = sidePad)) { DownloadsPage(vm) }
+                opened != null && route == opened.id && opened.kind == "local" -> Box(Modifier.fillMaxSize().padding(horizontal = sidePad)) { LocalMusicPage(vm) }
+                opened != null && route == opened.id -> Box(Modifier.fillMaxSize().padding(horizontal = sidePad)) { PlaylistDetailPage(vm, opened) }
+                else -> LibraryMosaicPage(vm, sidePad)
             }
         }
     }
 }
 
 @Composable
-private fun LibraryMosaicPage(vm: AppViewModel) {
+private fun LibraryMosaicPage(vm: AppViewModel, horizontalPadding: Dp = if (vm.wide) 32.dp else 20.dp) {
     val scroll = rememberScrollState()
     val density = LocalDensity.current.density.coerceAtLeast(1f)
     LaunchedEffect(scroll, density) {
@@ -324,9 +397,22 @@ private fun LibraryMosaicPage(vm: AppViewModel) {
             }
         }
     }
-    val tiles = remember(vm.playlists, vm.recentSongs, vm.localTracks, vm.libraryMosaicSeed) { libraryTiles(vm) }
-    val ordered = remember(tiles, vm.libraryOrder, vm.libraryMosaicSeed) {
-        orderedLibraryTiles(tiles, vm.libraryOrder, vm.libraryMosaicSeed)
+    val activeTab = vm.libraryPlatformTab.takeIf { it == "lm" || it in ACCOUNT_PLATFORM_ORDER } ?: "lm"
+    val tiles = remember(
+        activeTab,
+        vm.playlists,
+        vm.recentSongs,
+        vm.localTracks,
+        vm.libraryMosaicSeed,
+        vm.huaweiStatus,
+        vm.huaweiFavoriteTracks,
+        vm.huaweiRecentTracks,
+        vm.accountsStatus,
+        vm.accountFavoriteTracks,
+        vm.accountRecentTracks,
+    ) { libraryTiles(vm, activeTab) }
+    val ordered = remember(activeTab, tiles, vm.libraryOrder, vm.libraryMosaicSeed) {
+        if (activeTab == "lm") orderedLibraryTiles(tiles, vm.libraryOrder, vm.libraryMosaicSeed) else tiles
     }
     val orderedKeys = remember(ordered) { ordered.map { it.tileKey } }
     // 容器宽度已经扣掉页面边距：拼贴直接铺满内容区，只固定卡片间距。
@@ -344,18 +430,111 @@ private fun LibraryMosaicPage(vm: AppViewModel) {
             .fillMaxSize()
             .freeVerticalRubberBand(scroll)
             .verticalScroll(scroll)
-            .padding(top = (vm.headerHeight() + 12).dp, bottom = 180.dp),
-        verticalArrangement = if (vm.libraryViewMode == "list") Arrangement.spacedBy(8.dp) else Arrangement.Top,
+            .padding(top = (vm.headerHeight() + 56).dp, bottom = 180.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        if (vm.libraryViewMode == "list") {
-            ordered.forEach { tile ->
-                LibraryListRowView(
-                    tile = tile,
-                    onOpen = { openLibraryTile(vm, tile) },
-                    onPinTop = { vm.pinLibraryTileTop(tile.tileKey, orderedKeys) },
-                    onOpenDiy = { vm.libraryDiyOpen = true },
-                    onSwitchMode = { vm.setLibraryViewMode("mosaic") },
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = horizontalPadding),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+        if (activeTab != "lm") {
+            LibraryPlatformBanner(vm = vm, platform = activeTab)
+        }
+        val libQuery = vm.libraryQuery.trim().lowercase()
+        val displayTiles = remember(ordered, libQuery) {
+            if (libQuery.isEmpty()) ordered
+            else ordered.filter { "${it.name} ${it.detail}".lowercase().contains(libQuery) }
+        }
+        val matchedSongs = remember(libQuery, activeTab, vm.playlists, vm.recentSongs, vm.localTracks, vm.huaweiFavoriteTracks, vm.huaweiRecentTracks, vm.accountFavoriteTracks, vm.accountRecentTracks) {
+            if (libQuery.isEmpty()) emptyList()
+            else {
+                val seen = LinkedHashSet<String>()
+                val pool = ArrayList<Song>()
+                fun push(list: List<Song>) {
+                    for (s in list) {
+                        if (seen.add(s.key)) pool.add(s)
+                    }
+                }
+                if (activeTab == "lm") {
+                    push(vm.displayFavoriteSongs())
+                    push(vm.displayRecentSongs())
+                    push(vm.localTracks)
+                    vm.playlists.filter { !it.isFavorite && playlistPlatformOf(it) == "lm" }.forEach { push(it.songs) }
+                } else {
+                    push(vm.platformFavoritesOf(activeTab))
+                    push(vm.platformRecentOf(activeTab))
+                    vm.playlists.filter { !it.isFavorite && playlistPlatformOf(it) == activeTab }.forEach { push(it.songs) }
+                }
+                pool.filter {
+                    "${it.name} ${it.singer} ${it.albumName}".lowercase().contains(libQuery)
+                }.take(50)
+            }
+        }
+        if (libQuery.isNotEmpty()) {
+            if (displayTiles.isNotEmpty()) {
+                Text("匹配歌单（${displayTiles.size}）", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = MUTED, modifier = Modifier.padding(start = 4.dp, top = 4.dp))
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    displayTiles.forEach { tile ->
+                        LibraryListRowView(
+                            tile = tile,
+                            onOpen = { openLibraryTile(vm, tile) },
+                            onPinTop = { vm.pinLibraryTileTop(tile.tileKey, orderedKeys) },
+                            onOpenDiy = { vm.libraryDiyOpen = true },
+                            onSwitchMode = { vm.setLibraryViewMode("mosaic") },
+                        )
+                    }
+                }
+            }
+            if (matchedSongs.isNotEmpty()) {
+                val likedKeys = remember(vm.playlists, vm.huaweiFavoriteTracks, vm.accountFavoriteTracks, vm.huaweiStatus, vm.accountsStatus) {
+                    vm.displayFavoriteSongs().map { it.key }.toSet()
+                }
+                Text("匹配歌曲（${matchedSongs.size}）", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = MUTED, modifier = Modifier.padding(start = 4.dp, top = 8.dp))
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    matchedSongs.forEach { song ->
+                        SongRow(
+                            song = song,
+                            active = vm.selected?.key == song.key,
+                            liked = song.key in likedKeys,
+                            wide = vm.wide,
+                            onClick = { vm.playSong(song, matchedSongs, preserveQueue = true) },
+                            onLike = { vm.like(song) },
+                            onMore = { vm.addToPlaylist(song) },
+                            onDownload = { vm.downloadSong(song) },
+                            onPlayNext = { vm.playNext(song) },
+                        )
+                    }
+                }
+            }
+            if (displayTiles.isEmpty() && matchedSongs.isEmpty()) {
+                Text(
+                    "当前曲库中没有匹配「${vm.libraryQuery.trim()}」的歌单或歌曲",
+                    fontSize = 13.sp,
+                    color = MUTED,
+                    modifier = Modifier.padding(top = 18.dp),
                 )
+            }
+        } else if (ordered.isEmpty()) {
+            val pName = accountPlatformName(activeTab)
+            Text(
+                if (vm.isPlatformLoggedIn(activeTab)) "暂无已同步的${pName}歌单，点击上方「立即同步」或「新建歌单」。" else "登录${pName}账号后即可在此查看和双向管理该平台歌单。",
+                fontSize = 13.sp,
+                color = MUTED,
+                modifier = Modifier.padding(top = 12.dp),
+            )
+        } else if (vm.libraryViewMode == "list") {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                ordered.forEach { tile ->
+                    LibraryListRowView(
+                        tile = tile,
+                        onOpen = { openLibraryTile(vm, tile) },
+                        onPinTop = { vm.pinLibraryTileTop(tile.tileKey, orderedKeys) },
+                        onOpenDiy = { vm.libraryDiyOpen = true },
+                        onSwitchMode = { vm.setLibraryViewMode("mosaic") },
+                    )
+                }
             }
         } else {
             Box(Modifier.fillMaxWidth().height(mosaicHeight.dp)) {
@@ -380,6 +559,207 @@ private fun LibraryMosaicPage(vm: AppViewModel) {
                         onSwitchMode = { vm.setLibraryViewMode("list") },
                     )
                 }
+            }
+        }
+        }
+    }
+}
+
+internal val LIBRARY_CHIPS_VERTICAL_PAD: Dp = 12.dp
+
+@Composable
+internal fun LibraryPlatformChips(
+    active: String,
+    horizontalPadding: Dp = 20.dp,
+    initialWidthDp: Float = 0f,
+    onSelect: (String) -> Unit,
+) {
+    val tabs = listOf(
+        Triple("lm", "LxMine", "ic_src_lm.png"),
+        Triple("hw", "华为音乐", "ic_src_hw.png"),
+        Triple("tx", "QQ 音乐", "ic_src_tx.png"),
+        Triple("wy", "网易云音乐", "ic_src_wy.png"),
+        Triple("kg", "酷狗音乐", "ic_src_kg.png"),
+        Triple("kw", "酷我音乐", "ic_src_kw.png"),
+    )
+    val density = LocalDensity.current.density.coerceAtLeast(1f)
+    var barWidthDp by remember(initialWidthDp) { mutableFloatStateOf(initialWidthDp.coerceAtLeast(0f)) }
+    val gapDp = 10f
+    val innerWidthDp = (barWidthDp - horizontalPadding.value * 2f).coerceAtLeast(0f)
+    val minTotalDp = tabs.sumOf { (_, label, _) -> maxOf(92.0, label.length * 14.0 + 50.0) }.toFloat() +
+        (tabs.size - 1).coerceAtLeast(0) * gapDp
+    val fitsFullWidth = barWidthDp > 0f && innerWidthDp >= minTotalDp
+
+    @Composable
+    fun ChipPill(id: String, label: String, icon: String, modifier: Modifier) {
+        val selected = active == id
+        val isSvg = icon.endsWith(".svg")
+        val inner: @Composable () -> Unit = {
+            Box(
+                Modifier.height(40.dp).padding(horizontal = 14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AssetIcon(
+                        icon,
+                        size = 16.dp,
+                        tint = if (isSvg) (if (selected) ON_ACCENT else LocalGlassInk.current) else null,
+                        systemSymbol = false,
+                    )
+                    Text(
+                        label,
+                        fontSize = 14.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (selected) ON_ACCENT else LocalGlassInk.current,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        if (selected) {
+            Box(
+                modifier = modifier
+                    .height(40.dp)
+                    .pressDeform()
+                    .background(ACCENT, CircleShape)
+                    .tapNoRipple { onSelect(id) },
+                contentAlignment = Alignment.Center,
+            ) { inner() }
+        } else {
+            GlassSurface(
+                modifier = modifier.height(40.dp).tapNoRipple { onSelect(id) },
+                shape = CircleShape,
+                tone = GlassTone.UltraThin,
+                interactive = true,
+            ) {
+                Box(Modifier.fillMaxWidth().height(40.dp), contentAlignment = Alignment.Center) {
+                    inner()
+                }
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .onSizeChanged { barWidthDp = it.width / density },
+    ) {
+        if (fitsFullWidth) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = horizontalPadding, vertical = LIBRARY_CHIPS_VERTICAL_PAD),
+                horizontalArrangement = Arrangement.spacedBy(gapDp.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                for ((id, label, icon) in tabs) {
+                    ChipPill(id, label, icon, Modifier.weight(1f))
+                }
+            }
+        } else {
+            CompositionLocalProvider(LocalOverscrollFactory provides null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = horizontalPadding, vertical = LIBRARY_CHIPS_VERTICAL_PAD),
+                    horizontalArrangement = Arrangement.spacedBy(gapDp.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    for ((id, label, icon) in tabs) {
+                        ChipPill(id, label, icon, Modifier.widthIn(min = 92.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryPlatformBanner(vm: AppViewModel, platform: String) {
+    val pName = accountPlatformName(platform)
+    val loggedIn = vm.isPlatformLoggedIn(platform)
+    val statusText = if (loggedIn) {
+        if (platform == "hw") {
+            val m = vm.huaweiStatus.membership
+            "${m?.summaryText ?: "已登录华为账号"} · 收藏与自建歌单双向同步"
+        } else {
+            val rec = vm.accountsStatus.accounts[platform]
+            "${rec?.nickname?.ifBlank { "已登录" } ?: "已登录"} · ${rec?.vipLabel ?: "普通账号"} · 双向同步"
+        }
+    } else {
+        "登录后自动同步${pName}会员、收藏与歌单"
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(CARD_SURFACE)
+            .border(1.dp, BORDER_SUBTLE, RoundedCornerShape(18.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            AssetIcon(accountPlatformIcon(platform), size = 32.dp, tint = null, systemSymbol = false)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(if (loggedIn) pName else "${pName}未登录", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TEXT, maxLines = 1)
+                Text(statusText, fontSize = 12.sp, color = MUTED, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (loggedIn) {
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(ACCENT)
+                        .clickable {
+                            if (platform == "hw") vm.syncHuaweiLibrary(silent = false) else vm.syncPlatformAccount(platform)
+                        }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                ) { Text("立即同步", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = ON_ACCENT) }
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(CHIP_BG)
+                        .clickable {
+                            vm.createPlaylistTargetPlatform = platform
+                            vm.openSheet("新建歌单")
+                        }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                ) { Text("新建歌单", fontSize = 12.sp, color = TEXT) }
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(CHIP_BG)
+                        .clickable {
+                            vm.selectedAccountTab = platform
+                            vm.tab = "设置"
+                            vm.settingsPanel = "accounts"
+                        }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                ) { Text("账号管理", fontSize = 12.sp, color = TEXT) }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(ACCENT)
+                        .clickable { vm.openAccountWebLogin(platform) }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                ) { Text("网页登录", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = ON_ACCENT) }
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(CHIP_BG)
+                        .clickable {
+                            vm.selectedAccountTab = platform
+                            vm.tab = "设置"
+                            vm.settingsPanel = "accounts"
+                        }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                ) { Text("前往设置", fontSize = 12.sp, color = TEXT) }
             }
         }
     }
@@ -637,14 +1017,50 @@ private fun openLibraryTile(vm: AppViewModel, tile: LibraryTile) {
                 id = "recent-local",
                 name = "最近播放",
                 kind = "recent",
-                songs = vm.recentSongs,
+                songs = vm.displayRecentSongs(),
                 createdAt = 0,
                 updatedAt = 0,
             ),
             "资料库",
             "",
         )
-        else -> vm.playlists.firstOrNull { it.id == tile.id }?.let { vm.openPlaylist(it) }
+        "platform-favorites" -> {
+            val p = tile.id
+            val songs = vm.platformFavoritesOf(p)
+            vm.openLibraryPlaylist(
+                MusicPlaylist(
+                    id = if (p == "hw") HUAWEI_FAV_PLAYLIST_ID else "$p:fav",
+                    name = accountPlatformFavName(p),
+                    kind = "lx",
+                    songs = songs,
+                    songIds = songs.map { it.key },
+                    createdAt = 0,
+                    updatedAt = 0,
+                ),
+                "资料库",
+                "",
+            )
+        }
+        "platform-recent" -> {
+            val p = tile.id
+            val songs = vm.platformRecentOf(p)
+            vm.openLibraryPlaylist(
+                MusicPlaylist(
+                    id = if (p == "hw") HUAWEI_RECENT_PLAYLIST_ID else "$p:recent",
+                    name = "${accountPlatformName(p)} · 最近播放",
+                    kind = "recent",
+                    songs = songs,
+                    songIds = songs.map { it.key },
+                    createdAt = 0,
+                    updatedAt = 0,
+                ),
+                "资料库",
+                "",
+            )
+        }
+        else -> vm.playlists.firstOrNull { it.id == tile.id }?.let { pl ->
+            vm.openPlaylist(if (pl.isFavorite) pl.copy(songs = vm.displayFavoriteSongs()) else pl)
+        }
     }
 }
 
@@ -977,7 +1393,6 @@ fun PlaylistDetailPage(vm: AppViewModel, playlist: MusicPlaylist) {
                     Text("正在载入歌单…", fontSize = 13.sp, color = MUTED)
                 }
             } else {
-                if (vm.listSearchOpen) SearchInListBar(vm)
                 SongListTools(
                     countText = "${songs.size} 首歌曲",
                     disabled = songs.isEmpty(),
@@ -1076,7 +1491,6 @@ private fun LocalMusicPage(vm: AppViewModel) {
             onBatchCollect = if (songs.isNotEmpty()) ({ vm.openBatchCollectPicker(songs, "批量收藏 · 本地音乐") }) else null,
             wide = vm.wide,
             onSort = { vm.setListSort(it) }, onManual = { vm.openManualOrder() })
-        if (vm.listSearchOpen) SearchInListBar(vm)
     }, empty = {
         Column(Modifier.padding(top = 44.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (vm.listQuery.isNotBlank()) {
@@ -2072,6 +2486,16 @@ fun RoamTab(vm: AppViewModel) {
                     vm.startRoamMode(true)
                 }
                 if (song != null) {
+                    val liked = song.key in vm.likedKeys
+                    MaterialIconButton(
+                        icon = if (liked) "ic_heart_fill.svg" else "ic_heart.svg",
+                        label = if (liked) "取消收藏" else "我喜欢",
+                        diameter = btnSizeDp,
+                        rawNoTint = liked,
+                        systemSymbol = false,
+                    ) {
+                        vm.like(song)
+                    }
                     MaterialIconButton(
                         icon = "ic_dislike.svg",
                         label = "不感兴趣",
@@ -2079,14 +2503,6 @@ fun RoamTab(vm: AppViewModel) {
                         systemSymbol = false,
                     ) {
                         vm.dislikeSong(song)
-                    }
-                    MaterialIconButton(
-                        icon = "ic_block_artist.svg",
-                        label = "屏蔽歌手",
-                        diameter = btnSizeDp,
-                        systemSymbol = false,
-                    ) {
-                        vm.requestBlockArtistForSong(song)
                     }
                 }
             }
@@ -2178,6 +2594,54 @@ fun Modifier.freeVerticalRubberBand(
                             val canRubber = scroll.maxValue <= 0 ||
                                 (scroll.value <= 0 && dyDp > 0f) ||
                                 (scroll.value >= scroll.maxValue && dyDp < 0f)
+                            if (canRubber) {
+                                dragYDp = (dragYDp + dyDp).coerceIn(-130f, 130f)
+                                targetState.floatValue = (kotlin.math.tanh((dragYDp / 88f).toDouble()) * 24.0).toFloat()
+                            } else if (targetState.floatValue != 0f) {
+                                dragYDp = 0f
+                                targetState.floatValue = 0f
+                            }
+                        }
+                    }
+                } finally {
+                    targetState.floatValue = 0f
+                }
+            }
+        }
+        .graphicsLayer { translationY = rubberOffsetDpState.value * densityVal }
+}
+
+/** LazyColumn 专用的上下边缘阻尼橡皮筋，零额外测量开销。 */
+fun Modifier.freeVerticalRubberBand(
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    externalTarget: androidx.compose.runtime.MutableFloatState? = null,
+    externalOffset: androidx.compose.runtime.State<Float>? = null,
+): Modifier = composed {
+    val densityVal = LocalDensity.current.density.coerceAtLeast(1f)
+    val internalTarget = remember { mutableFloatStateOf(0f) }
+    val targetState = externalTarget ?: internalTarget
+    val rubberOffsetDpState = externalOffset ?: animateFloatAsState(
+        targetValue = targetState.floatValue,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 420f),
+        label = "lazy-rubber-band",
+    )
+    this
+        .pointerInput(listState, densityVal, targetState) {
+            var dragYDp = 0f
+            awaitEachGesture {
+                try {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    dragYDp = 0f
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull() ?: break
+                        if (!change.pressed) break
+                        val dyPx = change.position.y - change.previousPosition.y
+                        val dxPx = change.position.x - change.previousPosition.x
+                        val dyDp = dyPx / densityVal
+                        if (kotlin.math.abs(dyPx) > kotlin.math.abs(dxPx) && kotlin.math.abs(dyDp) >= 0.4f) {
+                            val canRubber = (!listState.canScrollBackward && dyDp > 0f) ||
+                                (!listState.canScrollForward && dyDp < 0f)
                             if (canRubber) {
                                 dragYDp = (dragYDp + dyDp).coerceIn(-130f, 130f)
                                 targetState.floatValue = (kotlin.math.tanh((dragYDp / 88f).toDouble()) * 24.0).toFloat()

@@ -3,7 +3,7 @@ import { motion, AnimatePresence, MotionValue, motionValue } from 'framer-motion
 import { useTranslation } from 'react-i18next';
 import { prepareWithSegments, layoutWithLines } from '@chenglou/pretext';
 import { Line, Theme, AudioBands, type TiltColorScheme, type TiltTuning, DEFAULT_TILT_TUNING } from '../../../types';
-import { buildWordGraphemeTimings } from '../../../utils/lyrics/graphemeTiming';
+import { buildLineGraphemeTimeline, buildWordGraphemeTimings } from '../../../utils/lyrics/graphemeTiming';
 import { getLineRenderEndTime } from '../../../utils/lyrics/renderHints';
 import { resolveThemeFontStack, resolveThemeFontWeight } from '../../../utils/fontStacks';
 import { SentenceLayout } from '../../../utils/lyrics/sentenceLayout';
@@ -152,6 +152,26 @@ const buildCharTimings = (charOffset: number, segmentText: string, segmentStartT
 
                 currentCharIndex++;
                 nonSpaceCi++;
+            }
+        }
+    }
+
+    if (timings.length !== nonSpaceGraphemes.length && activeLine.words.length > 0) {
+        // Robust fallback: align against the full line's real grapheme timeline at charOffset so
+        // mid-word splits or punctuation mismatches never throw away real song word timestamps.
+        const fullTimeline = buildLineGraphemeTimeline(activeLine).filter(t => !/^\s+$/.test(t.char));
+        const prefixNonSpace = [...GRAPHEME_SEGMENTER.segment(activeLine.fullText.slice(0, Math.max(0, charOffset)))]
+            .filter(g => !/^\s+$/.test(g.segment)).length;
+        if (fullTimeline.length > 0) {
+            timings.length = 0;
+            for (let i = 0; i < nonSpaceGraphemes.length; i++) {
+                const idx = Math.min(fullTimeline.length - 1, Math.max(0, prefixNonSpace + i));
+                const entry = fullTimeline[idx]!;
+                timings.push({
+                    charIndex: i,
+                    startTime: entry.startTime,
+                    endTime: entry.endTime,
+                });
             }
         }
     }

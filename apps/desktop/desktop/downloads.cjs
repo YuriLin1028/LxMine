@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { isLosslessQuality } = require('../shared/quality-catalog.cjs');
 const { Readable, Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 
@@ -166,6 +167,7 @@ class MusicDownloads {
           durationMs: Number(song.durationMs || song.duration || 0) || 0,
         },
         quality: entry.quality || '128k',
+        qualityPrefs: entry.qualityPrefs && typeof entry.qualityPrefs === 'object' ? entry.qualityPrefs : null,
         filePath: entry.filePath,
         sourceUrl: entry.url || '',
         exportedPaths: [],
@@ -456,14 +458,14 @@ class MusicDownloads {
       if ((!url || !/^https?:\/\//i.test(url)) && typeof this.resolveUrl === 'function') {
         const resolved = await this.resolveUrl(job.songSnapshot || {
           id: job.songId, name: job.name, artist: job.artist, singer: job.artist, source: job.source,
-        }, job.quality || '128k');
+        }, job.quality || '128k', { qualityPrefs: job.qualityPrefs || null });
         if (controller.signal.aborted) throw new Error('ABORTED');
         url = String((resolved && resolved.url) || '').trim();
         if (!url || !/^https?:\/\//i.test(url)) throw new Error('未获取到有效下载地址');
         job.sourceUrl = url;
         if (resolved && resolved.type) {
           job.quality = resolved.type;
-          const wantExt = /flac/i.test(resolved.type) ? '.flac' : '.mp3';
+          const wantExt = isLosslessQuality(resolved.type) ? '.flac' : '.mp3';
           if (job.filePath && !job.filePath.toLowerCase().endsWith(wantExt)) {
             job.filePath = job.filePath.replace(/\.[^.]+$/, wantExt);
           }

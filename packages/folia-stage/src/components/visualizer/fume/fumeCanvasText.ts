@@ -247,7 +247,7 @@ export const drawFumeLiveBlock = (
                 let fillStyle = colorWithAlpha(theme.primaryColor, alpha);
 
                 if (range) {
-                    const wordDuration = Math.max(range.word.endTime - range.word.startTime, 0.08);
+                    const wordDuration = Math.max(range.word.endTime - range.word.startTime, 0.02);
                     const wordProgress = clamp((time - range.word.startTime) / wordDuration, 0, 1);
                     const glyphCount = Math.max(range.end - range.start, 1);
                     const glyphIndexInRange = globalOffset - range.start;

@@ -18,6 +18,7 @@ data class Song(
     val coverUrl: String = "",
     val strMediaMid: String = "",
     val songId: String = "",
+    val mixSongId: String = "",
 ) {
     val key: String get() = "${source}:$id"
 
@@ -40,6 +41,7 @@ data class Song(
         json.put("coverUrl", coverUrl)
         if (strMediaMid.isNotEmpty()) json.put("strMediaMid", strMediaMid)
         if (songId.isNotEmpty()) json.put("songId", songId)
+        if (mixSongId.isNotEmpty()) json.put("mixSongId", mixSongId)
         return json
     }
 
@@ -72,6 +74,7 @@ data class Song(
                 coverUrl = json.optString("coverUrl"),
                 strMediaMid = json.optString("strMediaMid"),
                 songId = json.optString("songId"),
+                mixSongId = json.optString("mixSongId").ifEmpty { json.optString("albumAudioId") },
             )
         }
 
@@ -159,12 +162,66 @@ data class MusicPlaylist(
          * - 若存在多个 isFavorite=true（1.3.0 导入同名 .lxmc 造成的隐藏重复项），仅保留第一个为内置收藏，其余恢复为独立普通歌单；
          * - 若已有唯一 isFavorite=true，绝不按名称吞并同名导入/自建歌单。
          */
+        fun canonicalCloudPlaylistKey(id: String): String {
+            val pid = id.trim()
+            if (pid.isEmpty()) return ""
+            val low = pid.lowercase()
+            if (low == "huawei-favorites" || low == "huawei-recent") return low
+            if (low.startsWith("huawei-owned-")) return "hw:${pid.substring("huawei-owned-".length)}"
+            if (low.startsWith("huawei-saved-")) return "hw:${pid.substring("huawei-saved-".length)}"
+            val match = Regex("^(tx|wy|kg|kw):(fav|recent|pl|owned|saved)(?::(.+))?$", RegexOption.IGNORE_CASE).matchEntire(pid) ?: return ""
+            val p = match.groupValues[1].lowercase()
+            val kind = match.groupValues[2].lowercase()
+            if (kind == "fav" || kind == "recent") return "$p:$kind"
+            var rest = match.groupValues[3].trim()
+            if (rest.isEmpty()) return ""
+            if (p == "tx" && rest.contains(':')) rest = rest.substringBefore(':')
+            return "$p:list:${rest.lowercase()}"
+        }
+
+        private fun deduplicateCloudPlaylists(lists: List<MusicPlaylist>): List<MusicPlaylist> {
+            val out = ArrayList<MusicPlaylist>(lists.size)
+            val keyToIdx = HashMap<String, Int>()
+            val legacyRe = Regex("^(tx|wy|kg|kw):pl:", RegexOption.IGNORE_CASE)
+            for (item in lists) {
+                if (item.isFavorite) {
+                    out.add(item)
+                    continue
+                }
+                val ckey = canonicalCloudPlaylistKey(item.id)
+                if (ckey.isEmpty()) {
+                    out.add(item)
+                    continue
+                }
+                val prevIdx = keyToIdx[ckey]
+                if (prevIdx == null) {
+                    keyToIdx[ckey] = out.size
+                    out.add(item)
+                    continue
+                }
+                val prev = out[prevIdx]
+                val prevLegacy = legacyRe.containsMatchIn(prev.id)
+                val curLegacy = legacyRe.containsMatchIn(item.id)
+                val preferCur = (prevLegacy && !curLegacy) ||
+                    (prevLegacy == curLegacy && (item.updatedAt > prev.updatedAt || item.songs.size > prev.songs.size))
+                if (preferCur) {
+                    out[prevIdx] = item.copy(
+                        customCover = item.customCover.ifBlank { prev.customCover },
+                        createdAt = minOf(prev.createdAt, item.createdAt),
+                    )
+                } else if (prev.customCover.isBlank() && item.customCover.isNotBlank()) {
+                    out[prevIdx] = prev.copy(customCover = item.customCover)
+                }
+            }
+            return out
+        }
+
         fun normalizeList(lists: List<MusicPlaylist>): List<MusicPlaylist> {
             if (lists.isEmpty()) return lists
             val favCount = lists.count { it.isFavorite }
-            if (favCount == 0) {
+            val favNormalized = if (favCount == 0) {
                 var promoted = false
-                return lists.map { item ->
+                lists.map { item ->
                     if (!promoted && (item.name == "我喜欢的" || item.name == "我的收藏")) {
                         promoted = true
                         item.copy(isFavorite = true, name = "我的收藏")
@@ -172,18 +229,20 @@ data class MusicPlaylist(
                         item
                     }
                 }
-            }
-            var keptPrimary = false
-            return lists.map { item ->
-                if (!item.isFavorite) return@map item
-                if (!keptPrimary) {
-                    keptPrimary = true
-                    val normalizedName = if (item.name.isBlank() || item.name == "我喜欢的") "我的收藏" else item.name
-                    if (normalizedName == item.name) item else item.copy(name = normalizedName)
-                } else {
-                    item.copy(isFavorite = false)
+            } else {
+                var keptPrimary = false
+                lists.map { item ->
+                    if (!item.isFavorite) return@map item
+                    if (!keptPrimary) {
+                        keptPrimary = true
+                        val normalizedName = if (item.name.isBlank() || item.name == "我喜欢的") "我的收藏" else item.name
+                        if (normalizedName == item.name) item else item.copy(name = normalizedName)
+                    } else {
+                        item.copy(isFavorite = false)
+                    }
                 }
             }
+            return deduplicateCloudPlaylists(favNormalized)
         }
 
         /** 验证同步/持久化数据；只丢弃坏歌单，不让整份数据打不开。 */

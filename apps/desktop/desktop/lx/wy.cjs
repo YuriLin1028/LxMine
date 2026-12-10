@@ -99,7 +99,37 @@ async function searchNetease(options) {
   };
 }
 
+async function searchNeteaseLyrics(options) {
+  const { query, page = 1, limit = 15, fetchImpl = globalThis.fetch, timeoutMs = 10_000 } = options;
+  const params = new URLSearchParams({
+    s: query,
+    type: '1006',
+    offset: String((page - 1) * limit),
+    limit: String(limit),
+    total: 'true',
+  });
+  let payload = null;
+  try {
+    payload = await postNeteaseSearch('https://music.163.com/api/cloudsearch/pc', params, fetchImpl, timeoutMs);
+    if (!Array.isArray(payload?.result?.songs)) payload = null;
+  } catch (_) {
+    payload = null;
+  }
+  if (!payload) {
+    try {
+      payload = await postNeteaseSearch('https://music.163.com/api/search/get/web', params, fetchImpl, timeoutMs);
+    } catch (_) {
+      return { items: [], total: 0, page, limit, source: 'wy' };
+    }
+  }
+  const songs = payload?.result?.songs ?? [];
+  const items = mapNeteaseItems(songs);
+  const total = Number(payload?.result?.songCount);
+  return { items, total: Number.isFinite(total) ? total : items.length, page, limit, source: 'wy' };
+}
+
 module.exports = {
   searchNetease,
+  searchNeteaseLyrics,
   mapNeteaseItems,
 };

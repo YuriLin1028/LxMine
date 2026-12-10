@@ -568,19 +568,32 @@
       var wrapBucket = typeof lyricWrapWidthBucket === 'function' ? lyricWrapWidthBucket() : 0;
       var rawLines = Array.isArray(data.lines) ? data.lines : [];
       var rawTrans = Array.isArray(data.translationLines) ? data.translationLines : [];
-      var firstL = rawLines[0], midL = rawLines[rawLines.length >> 1], lastL = rawLines[rawLines.length - 1];
-      var firstT = rawTrans[0], lastT = rawTrans[rawTrans.length - 1];
+      var lyricHash = 2166136261 >>> 0;
+      var wordTimedCount = 0;
+      var mixHash = function (str) {
+        var s = String(str || '');
+        for (var hi = 0; hi < s.length; hi++) {
+          lyricHash ^= s.charCodeAt(hi);
+          lyricHash = Math.imul(lyricHash, 16777619) >>> 0;
+        }
+      };
+      for (var rli = 0; rli < rawLines.length; rli++) {
+        var rl = rawLines[rli];
+        if (!rl) continue;
+        var wc = Array.isArray(rl.words) ? rl.words.length : 0;
+        if (wc > 1) wordTimedCount += 1;
+        mixHash(rl.timeMs); mixHash('|'); mixHash(rl.text); mixHash('|'); mixHash(wc); mixHash('|'); mixHash(rl.translation); mixHash('\n');
+      }
+      for (var rti = 0; rti < rawTrans.length; rti++) {
+        var rt = rawTrans[rti];
+        if (!rt) continue;
+        mixHash(rt.timeMs); mixHash(':'); mixHash(rt.text); mixHash('\n');
+      }
       var nextLyrics = [
-        data.id || '', rawLines.length, rawTrans.length, Number(data.lyricOffset) || 0,
-        userLineSpacing, userMaxLines, wrapBucket,
-        firstL ? (firstL.timeMs + ':' + (firstL.text || '').slice(0, 16) + ':' + (firstL.words ? firstL.words.length : 0)) : '',
-        midL ? (midL.timeMs + ':' + (midL.text || '').slice(0, 12)) : '',
-        lastL ? (lastL.timeMs + ':' + (lastL.text || '').slice(0, 16)) : '',
-        firstT ? (firstT.timeMs + ':' + (firstT.text || '').slice(0, 12)) : '',
-        lastT ? (lastT.timeMs + ':' + (lastT.text || '').slice(0, 12)) : ''
+        data.id || '', rawLines.length, rawTrans.length, wordTimedCount, Number(data.lyricOffset) || 0,
+        userLineSpacing, userMaxLines, wrapBucket, lyricHash.toString(36)
       ].join('|');
       if (nextLyrics !== lyricKey) {
-        lyricKey = nextLyrics;
         var lines = LxMineLyrics.stageLines(data.lines || [], data.duration).filter(function (line) {
           var cleanText = String(line && line.text || '').trim();
           return cleanText && !isPlaceholderLyricLine(cleanText);
@@ -610,12 +623,17 @@
         setOriginalLyricsState(lines, lines.some(function (line) { return line.words.length; }), 'native-clock', translations, hasAnyTranslation ? 'lxmine-settings' : 'none');
         if (typeof applyOriginalLyricsState === 'function') applyOriginalLyricsState({ immediate: true, rebuild: true });
         else applyPreferredLyricsForCurrent(false);
+        var committed = true;
         if (lines.length) {
           var index = Math.max(0, findStageLyricIndexAtTime(position() + nativeOffset));
           var initial = buildStageLyricDisplayPayload(index, { lightweightTrack: true });
           if (initial) {
             clearStageLyricWarmup();
-            if (showStageLine(initial, true)) stageLyrics.currentIdx = index;
+            if (showStageLine(initial, true)) {
+              stageLyrics.currentIdx = index;
+            } else {
+              committed = false;
+            }
           }
         } else {
           // Switching to a new track whose lyrics are still fetching or instrumental:
@@ -623,6 +641,7 @@
           if (typeof clearStageLyrics === 'function') clearStageLyrics();
           if (typeof stageLyrics !== 'undefined' && stageLyrics) stageLyrics.currentIdx = -1;
         }
+        lyricKey = committed ? nextLyrics : '';
       } else if (typeof fx !== 'undefined') {
         var existingTrans = (lyricsTranslationLines && lyricsTranslationLines.length > 0) || (lyricsLines && lyricsLines.some(function (line) { return !!line.translation; }));
         fx.lyricTranslationMode = existingTrans ? 'multi' : 'off';

@@ -1,15 +1,29 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),os=require('node:os');
 const ts=require(process.env.HARMONY_TYPESCRIPT||'D:/Program Files/Huawei/DevEco Studio/sdk/default/openharmony/ets/build-tools/ets-loader/node_modules/typescript');
-function load(name,imports={}){const module={exports:{}};const file=path.resolve(__dirname,'../entry/src/main/ets/services',name+'.ets');const code=ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;vm.runInNewContext(code,{module,exports:module.exports,require:n=>{if(imports[n])return imports[n];throw Error('Unexpected dependency '+n);},console,ArrayBuffer,Uint8Array,Date,Map,Set,Promise},{filename:file});return module.exports;}
-const catalogue=load('CatalogueApi');
+function load(name,imports={}){const module={exports:{}};const file=path.resolve(__dirname,'../entry/src/main/ets/services',name+'.ets');const code=ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;vm.runInNewContext(code,{module,exports:module.exports,require:n=>{if(imports[n])return imports[n];throw Error('Unexpected dependency '+n);},console,ArrayBuffer,Uint8Array,Date,Map,Set,Promise,setTimeout,clearTimeout},{filename:file});return module.exports;}
+const catalogue=load('CatalogueApi',{'./HuaweiMusicService':{huaweiMusic:{isDigestConfigured:()=>false,searchEntities:async()=>({items:[],total:0,hasMore:false}),entityTracks:async()=>[]}}});
 const lyricPrefs=load('LyricPreferences');
 test('lyric preferences recover malformed or null saved settings with silent defaults',()=>{
   for(const json of ['null','{broken','{}']){
     const value=lyricPrefs.lyricPreferences(json);
-    assert.equal(value.colorMode,'cover-gradient');assert.equal(value.primary,'#F4D28A');assert.equal(value.showTranslation,true);assert.equal(value.showRomaji,false);
+    assert.equal(value.colorMode,'cover-gradient');assert.equal(value.primary,'#7DD3FC');assert.equal(value.showTranslation,true);assert.equal(value.showRomaji,true);
   }
-  const value=lyricPrefs.lyricPreferences(JSON.stringify({colorMode:'unsupported',primary:'red',secondary:'#112233',showTranslation:false,showRomaji:true}));
-  assert.equal(value.colorMode,'cover-gradient');assert.equal(value.primary,'#F4D28A');assert.equal(value.secondary,'#112233');assert.equal(value.showTranslation,false);assert.equal(value.showRomaji,true);
+  const value=lyricPrefs.lyricPreferences(JSON.stringify({colorMode:'unsupported',primary:'red',secondary:'#112233',showTranslation:false,showRomaji:false}));
+  assert.equal(value.colorMode,'cover-gradient');assert.equal(value.primary,'#7DD3FC');assert.equal(value.secondary,'#112233');assert.equal(value.showTranslation,false);assert.equal(value.showRomaji,false);
+});
+test('lyric parser preserves explicit word durations for LX/KRC/QRC word-timed lyrics',()=>{
+  const parser=load('LyricParser');
+  const krc=parser.parseLrc('[00:01.00]<0,120,0>夢<400,250,0>な<700,180,0>ら');
+  assert.equal(krc.length,1);
+  assert.equal(krc[0].text,'夢なら');
+  assert.equal(krc[0].words.length,3);
+  assert.equal(krc[0].words[0].timeMs,1000);assert.equal(krc[0].words[0].durationMs,120);
+  assert.equal(krc[0].words[1].timeMs,1400);assert.equal(krc[0].words[1].durationMs,250);
+  const qrc=parser.parseLrc('[00:02.00]Hello(2000,180) (2180,40)World(2300,320)');
+  assert.equal(qrc.length,1);
+  assert.equal(qrc[0].words.length,3);
+  assert.equal(qrc[0].words[0].text,'Hello');assert.equal(qrc[0].words[0].durationMs,180);
+  assert.equal(qrc[0].words[2].text,'World');assert.equal(qrc[0].words[2].timeMs,2300);assert.equal(qrc[0].words[2].durationMs,320);
 });
 test('all four lyric color modes resolve the correct cover or custom palette',()=>{
   const cover={first:'#112233',last:'#445566'};

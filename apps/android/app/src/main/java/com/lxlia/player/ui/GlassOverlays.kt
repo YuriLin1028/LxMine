@@ -122,6 +122,7 @@ data class GlassMenuItem(
     val label: String,
     val selected: Boolean = false,
     val enabled: Boolean = true,
+    val destructive: Boolean = false,
     val subtitle: String = "",
     val badgeText: String = "",
     val showCheck: Boolean = false,
@@ -366,6 +367,7 @@ private fun GlassMenuRow(
                 fontSize = 14.sp,
                 color = when {
                     !item.enabled -> MUTED.copy(alpha = 0.45f)
+                    item.destructive -> Color(0xFFFF6B6B)
                     item.selected -> ACCENT
                     else -> TEXT
                 },
@@ -594,7 +596,11 @@ fun GlassDialog(
                         scaleY = scale
                     }
                     .border(0.6.dp, BORDER_SUBTLE, RoundedCornerShape(28.dp))
-                    .pointerInput(Unit) { detectTapGestures { } },
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    ),
                 shape = RoundedCornerShape(28.dp),
                 tone = GlassTone.Menu,
                 nested = true,
@@ -704,7 +710,11 @@ fun GlassSheet(
                         }
                     }
                     .border(0.6.dp, BORDER_SUBTLE, shape)
-                    .pointerInput(Unit) { detectTapGestures { } },
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    ),
                 shape = shape,
                 tone = GlassTone.Menu,
                 nested = true,

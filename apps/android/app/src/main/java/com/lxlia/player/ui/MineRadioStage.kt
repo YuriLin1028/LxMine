@@ -109,12 +109,17 @@ fun MineRadioStage(
     val onDegradedState = rememberUpdatedState(onDegraded)
     val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
 
+    var jsReady by remember { mutableStateOf(false) }
+    var readyPulse by remember { mutableIntStateOf(0) }
     val host = remember {
         object {
             @JavascriptInterface
             fun ready() {
                 mainHandler.post {
                     ready = true
+                    jsReady = true
+                    lastPushKey = ""
+                    readyPulse++
                     onVisualReadyState.value()
                 }
             }
@@ -181,7 +186,13 @@ fun MineRadioStage(
                 lastSongKey = song.key
                 lastPushKey = ""
             }
-            val metaSig = "${song.key}|$mode|$light|$lyricColorMode|$lyricPrimary|$lyricSecondary|$lyricScale|$lyricLineSpacing|$lyricMaxLines|$resetCameraOnSong|$bgImage|$bgOpacity|$duration|$lyricOffset|${lines.size}|${translationLines.size}|${lines.firstOrNull()?.text.orEmpty().take(12)}|${song.coverUrl}"
+            val wordTimedCount = lines.count { it.words.size > 1 }
+            var transHash = 17
+            for (tr in translationLines) {
+                transHash = 31 * transHash + tr.timeMs.hashCode()
+                transHash = 31 * transHash + tr.text.hashCode()
+            }
+            val metaSig = "${song.key}|$mode|$light|$lyricColorMode|$lyricPrimary|$lyricSecondary|$lyricScale|$lyricLineSpacing|$lyricMaxLines|$resetCameraOnSong|$bgImage|$bgOpacity|$duration|$lyricOffset|${lines.size}|$wordTimedCount|${translationLines.size}|$transHash|${lines.firstOrNull()?.text.orEmpty().take(16)}|${song.coverUrl}"
             if (lastPushKey != metaSig) {
                 val data = JSONObject()
                 data.put("translationLines", cachedLinesPair.first)
@@ -216,8 +227,22 @@ fun MineRadioStage(
                 data.put("bottomInset", bottomInset)
                 data.put("positionMs", clockPosMs)
                 data.put("playing", playing)
-                lastPushKey = metaSig
-                runCatching { target.evaluateJavascript("window.lxmineStage?.metadata(${data})", null) }
+                if (jsReady) {
+                    lastPushKey = metaSig
+                    runCatching { target.evaluateJavascript("window.lxmineStage?.metadata(${data})", null) }
+                } else {
+                    val pendingSig = metaSig
+                    runCatching {
+                        target.evaluateJavascript(
+                            "(function(){if(!window.lxmineStage)return false;window.lxmineStage.metadata(${data});return true;})()",
+                        ) { res ->
+                            if (res == "true") {
+                                jsReady = true
+                                lastPushKey = pendingSig
+                            }
+                        }
+                    }
+                }
             }
         }
         if (clock) {
@@ -230,8 +255,8 @@ fun MineRadioStage(
     // current presentation/metadata when a cached page finishes loading late.
     val latestPush = rememberUpdatedState<(WebView?, Boolean, Boolean) -> Unit> { target, metadata, clock -> push(target, metadata, clock) }
 
-    // 元数据变化（换歌/换词/换配色/字号）时仅在当前舞台可见时下发；同歌非换曲波次合并 16ms 防止切歌风暴。
-    LaunchedEffect(ready, visible, song.key, audioUrl, lines, translationLines, lyricColorMode, lyricPrimary, lyricSecondary, lyricScale, lyricLineSpacing, lyricMaxLines, resetCameraOnSong, mode, light, bgImage, bgOpacity, duration, lyricOffset) {
+    // 元数据变化（换歌/换封面/换词/换配色/字号）时仅在当前舞台可见时下发；同歌非换曲波次合并 16ms 防止切歌风暴。
+    LaunchedEffect(ready, readyPulse, visible, song.key, song.coverUrl, audioUrl, lines, translationLines, lyricColorMode, lyricPrimary, lyricSecondary, lyricScale, lyricLineSpacing, lyricMaxLines, resetCameraOnSong, mode, light, bgImage, bgOpacity, duration, lyricOffset) {
         if (!ready || !visible) return@LaunchedEffect
         if (lastSongKey == song.key) delay(16)
         push(webView, metadata = true, clock = true)
@@ -306,7 +331,8 @@ fun MineRadioStage(
                     runCatching { view.evaluateJavascript(script, null) }
                 }
             }
-            delay(50)
+            val intervalMs = if (app.isLowMemoryDevice) 80L else 50L
+            delay(intervalMs)
         }
     }
 
@@ -326,6 +352,7 @@ fun MineRadioStage(
                 WebView(context).apply {
                     visibility = if (visible) android.view.View.VISIBLE else android.view.View.INVISIBLE
                     lastPushKey = ""
+                    jsReady = false
                     setBackgroundColor(0x00000000)
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
@@ -363,7 +390,8 @@ fun MineRadioStage(
                             ready = false
                             webView = null
                             rendererFailures++
-                            if (rendererFailures >= 2 && !emergencyPlain) {
+                            val degradeThreshold = if (app.isLowMemoryDevice) 1 else 2
+                            if (rendererFailures >= degradeThreshold && !emergencyPlain) {
                                 emergencyPlain = true
                                 onDegraded()
                             }

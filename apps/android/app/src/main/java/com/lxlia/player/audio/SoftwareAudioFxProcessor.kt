@@ -29,75 +29,111 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
 
         fun resetState() { z1L = 0.0; z2L = 0.0; z1R = 0.0; z2R = 0.0 }
 
+        private fun verifyFiniteOrIdentity() {
+            if (!b0.isFinite() || !b1.isFinite() || !b2.isFinite() || !a1.isFinite() || !a2.isFinite()) {
+                setIdentity()
+                resetState()
+            }
+        }
+
         fun setLowShelf(fs: Double, freq: Double, gainDb: Double, q: Double = 0.75) {
-            if (kotlin.math.abs(gainDb) < 0.05) { setIdentity(); return }
-            val a = 10.0.pow(gainDb / 40.0)
-            val w0 = 2.0 * PI * freq / fs
+            val safeFs = fs.coerceAtLeast(8000.0)
+            val safeGain = if (gainDb.isFinite()) gainDb.coerceIn(-15.0, 15.0) else 0.0
+            if (kotlin.math.abs(safeGain) < 0.05) { setIdentity(); return }
+            val a = 10.0.pow(safeGain / 40.0)
+            val w0 = 2.0 * PI * freq.coerceIn(20.0, safeFs * 0.45) / safeFs
             val cw = cos(w0); val sw = sin(w0)
-            val alpha = sw / (2.0 * q)
+            val alpha = sw / (2.0 * q.coerceAtLeast(0.1))
             val twoSqrtAAlpha = 2.0 * kotlin.math.sqrt(a) * alpha
             val a0 = (a + 1.0) + (a - 1.0) * cw + twoSqrtAAlpha
+            if (!a0.isFinite() || kotlin.math.abs(a0) < 1e-9) { setIdentity(); return }
             b0 = (a * ((a + 1.0) - (a - 1.0) * cw + twoSqrtAAlpha)) / a0
             b1 = (2.0 * a * ((a - 1.0) - (a + 1.0) * cw)) / a0
             b2 = (a * ((a + 1.0) - (a - 1.0) * cw - twoSqrtAAlpha)) / a0
             a1 = (-2.0 * ((a - 1.0) + (a + 1.0) * cw)) / a0
             a2 = ((a + 1.0) + (a - 1.0) * cw - twoSqrtAAlpha) / a0
+            verifyFiniteOrIdentity()
         }
 
         fun setHighShelf(fs: Double, freq: Double, gainDb: Double, q: Double = 0.75) {
-            if (kotlin.math.abs(gainDb) < 0.05) { setIdentity(); return }
-            val a = 10.0.pow(gainDb / 40.0)
-            val w0 = 2.0 * PI * freq.coerceAtMost(fs * 0.45) / fs
+            val safeFs = fs.coerceAtLeast(8000.0)
+            val safeGain = if (gainDb.isFinite()) gainDb.coerceIn(-15.0, 15.0) else 0.0
+            if (kotlin.math.abs(safeGain) < 0.05) { setIdentity(); return }
+            val a = 10.0.pow(safeGain / 40.0)
+            val w0 = 2.0 * PI * freq.coerceIn(20.0, safeFs * 0.45) / safeFs
             val cw = cos(w0); val sw = sin(w0)
-            val alpha = sw / (2.0 * q)
+            val alpha = sw / (2.0 * q.coerceAtLeast(0.1))
             val twoSqrtAAlpha = 2.0 * kotlin.math.sqrt(a) * alpha
             val a0 = (a + 1.0) - (a - 1.0) * cw + twoSqrtAAlpha
+            if (!a0.isFinite() || kotlin.math.abs(a0) < 1e-9) { setIdentity(); return }
             b0 = (a * ((a + 1.0) + (a - 1.0) * cw + twoSqrtAAlpha)) / a0
             b1 = (-2.0 * a * ((a - 1.0) + (a + 1.0) * cw)) / a0
             b2 = (a * ((a + 1.0) + (a - 1.0) * cw - twoSqrtAAlpha)) / a0
             a1 = (2.0 * ((a - 1.0) - (a + 1.0) * cw)) / a0
             a2 = ((a + 1.0) - (a - 1.0) * cw - twoSqrtAAlpha) / a0
+            verifyFiniteOrIdentity()
         }
 
         fun setPeaking(fs: Double, freq: Double, gainDb: Double, q: Double = 1.1) {
-            if (kotlin.math.abs(gainDb) < 0.05) { setIdentity(); return }
-            val a = 10.0.pow(gainDb / 40.0)
-            val w0 = 2.0 * PI * freq.coerceAtMost(fs * 0.45) / fs
+            val safeFs = fs.coerceAtLeast(8000.0)
+            val safeGain = if (gainDb.isFinite()) gainDb.coerceIn(-15.0, 15.0) else 0.0
+            if (kotlin.math.abs(safeGain) < 0.05) { setIdentity(); return }
+            val a = 10.0.pow(safeGain / 40.0)
+            val w0 = 2.0 * PI * freq.coerceIn(20.0, safeFs * 0.45) / safeFs
             val cw = cos(w0); val sw = sin(w0)
-            val alpha = sw / (2.0 * q)
+            val alpha = sw / (2.0 * q.coerceAtLeast(0.1))
             val a0 = 1.0 + alpha / a
+            if (!a0.isFinite() || kotlin.math.abs(a0) < 1e-9) { setIdentity(); return }
             b0 = (1.0 + alpha * a) / a0
             b1 = (-2.0 * cw) / a0
             b2 = (1.0 - alpha * a) / a0
             a1 = (-2.0 * cw) / a0
             a2 = (1.0 - alpha / a) / a0
+            verifyFiniteOrIdentity()
         }
 
         fun setLowPass(fs: Double, freq: Double, q: Double = 0.7071) {
-            val w0 = 2.0 * PI * freq.coerceAtMost(fs * 0.45) / fs
+            val safeFs = fs.coerceAtLeast(8000.0)
+            val w0 = 2.0 * PI * freq.coerceIn(20.0, safeFs * 0.45) / safeFs
             val cw = cos(w0); val sw = sin(w0)
-            val alpha = sw / (2.0 * q)
+            val alpha = sw / (2.0 * q.coerceAtLeast(0.1))
             val a0 = 1.0 + alpha
+            if (!a0.isFinite() || kotlin.math.abs(a0) < 1e-9) { setIdentity(); return }
             b0 = ((1.0 - cw) / 2.0) / a0
             b1 = (1.0 - cw) / a0
             b2 = ((1.0 - cw) / 2.0) / a0
             a1 = (-2.0 * cw) / a0
             a2 = (1.0 - alpha) / a0
+            verifyFiniteOrIdentity()
         }
 
         fun setIdentity() { b0 = 1.0; b1 = 0.0; b2 = 0.0; a1 = 0.0; a2 = 0.0 }
 
         fun processL(x: Double): Double {
-            val y = b0 * x + z1L
-            z1L = b1 * x - a1 * y + z2L
-            z2L = b2 * x - a2 * y
+            val safeX = if (x.isFinite()) x else 0.0
+            val y = b0 * safeX + z1L
+            val nextZ1 = b1 * safeX - a1 * y + z2L
+            val nextZ2 = b2 * safeX - a2 * y
+            if (!y.isFinite() || !nextZ1.isFinite() || !nextZ2.isFinite()) {
+                z1L = 0.0; z2L = 0.0
+                return safeX
+            }
+            z1L = nextZ1
+            z2L = nextZ2
             return y
         }
 
         fun processR(x: Double): Double {
-            val y = b0 * x + z1R
-            z1R = b1 * x - a1 * y + z2R
-            z2R = b2 * x - a2 * y
+            val safeX = if (x.isFinite()) x else 0.0
+            val y = b0 * safeX + z1R
+            val nextZ1 = b1 * safeX - a1 * y + z2R
+            val nextZ2 = b2 * safeX - a2 * y
+            if (!y.isFinite() || !nextZ1.isFinite() || !nextZ2.isFinite()) {
+                z1R = 0.0; z2R = 0.0
+                return safeX
+            }
+            z1R = nextZ1
+            z2R = nextZ2
             return y
         }
     }
@@ -110,9 +146,13 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
         fun reset() { buf.fill(0f); idx = 0; lp = 0f }
 
         fun process(input: Float, feedback: Float, damp: Float): Float {
-            val out = buf[idx]
-            lp = out * (1f - damp) + lp * damp
-            buf[idx] = input + lp * feedback
+            val rawOut = buf[idx]
+            val out = if (rawOut.isFinite()) rawOut else 0f
+            val safeIn = if (input.isFinite()) input else 0f
+            val nextLp = out * (1f - damp) + lp * damp
+            lp = if (nextLp.isFinite()) nextLp else 0f
+            val nextBuf = safeIn + lp * feedback
+            buf[idx] = if (nextBuf.isFinite()) nextBuf.coerceIn(-4f, 4f) else 0f
             if (++idx >= buf.size) idx = 0
             return out
         }
@@ -125,11 +165,14 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
         fun reset() { buf.fill(0f); idx = 0 }
 
         fun process(input: Float): Float {
-            val buffered = buf[idx]
-            val out = -input + buffered
-            buf[idx] = input + buffered * 0.5f
+            val rawBuf = buf[idx]
+            val buffered = if (rawBuf.isFinite()) rawBuf else 0f
+            val safeIn = if (input.isFinite()) input else 0f
+            val out = -safeIn + buffered
+            val nextBuf = safeIn + buffered * 0.5f
+            buf[idx] = if (nextBuf.isFinite()) nextBuf.coerceIn(-4f, 4f) else 0f
             if (++idx >= buf.size) idx = 0
-            return out
+            return if (out.isFinite()) out else 0f
         }
     }
 
@@ -140,6 +183,9 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
     private var appliedVersion: Int = -1
     private var sampleRate: Int = 44100
     private var channels: Int = 2
+    private var inputEncoding: Int = C.ENCODING_PCM_16BIT
+    private var bytesPerSample: Int = 2
+    private var eqHeadroomGain: Float = 1.0f
 
     private val eqBands = Array(5) { Biquad() }
     private var eqActive = false
@@ -175,12 +221,13 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
     private val sfSubFilter = SoundfieldMath.SubFilterState(44100, 130.0)
     private var sfTapScratch = ShortArray(2048)
 
-    private fun softClip(x: Float, knee: Float = 0.72f, ceiling: Float = 0.94f): Float {
+    private fun softClip(x: Float, knee: Float = 0.78f, ceiling: Float = 0.96f): Float {
+        if (!x.isFinite()) return 0f
         val ax = kotlin.math.abs(x)
         if (ax <= knee) return x
         val span = ceiling - knee
         val y = knee + span * tanh(((ax - knee) / span).toDouble()).toFloat()
-        return if (x < 0f) -y else y
+        return if (!y.isFinite()) 0f else if (x < 0f) -y else y
     }
 
     private fun syncVocalCancelCoeffsIfNeeded(gain: Float) {
@@ -217,16 +264,53 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
     }
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
-        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT ||
-            (inputAudioFormat.channelCount != 1 && inputAudioFormat.channelCount != 2)
-        ) {
+        val bps = when (inputAudioFormat.encoding) {
+            C.ENCODING_PCM_16BIT -> 2
+            C.ENCODING_PCM_24BIT, C.ENCODING_PCM_24BIT_BIG_ENDIAN -> 3
+            C.ENCODING_PCM_32BIT, C.ENCODING_PCM_32BIT_BIG_ENDIAN, C.ENCODING_PCM_FLOAT -> 4
+            else -> 0
+        }
+        if (bps == 0 || (inputAudioFormat.channelCount != 1 && inputAudioFormat.channelCount != 2)) {
             return AudioProcessor.AudioFormat.NOT_SET
         }
+        inputEncoding = inputAudioFormat.encoding
+        bytesPerSample = bps
         sampleRate = inputAudioFormat.sampleRate.coerceAtLeast(8000)
         channels = inputAudioFormat.channelCount
         allocateDelayLines(sampleRate)
         appliedVersion = -1
-        return inputAudioFormat
+        return AudioProcessor.AudioFormat(sampleRate, channels, C.ENCODING_PCM_16BIT)
+    }
+
+    private fun readNormalizedSample(buf: ByteBuffer): Double = when (inputEncoding) {
+        C.ENCODING_PCM_16BIT -> buf.short.toDouble() / 32768.0
+        C.ENCODING_PCM_24BIT -> {
+            val b0 = buf.get().toInt() and 0xFF
+            val b1 = buf.get().toInt() and 0xFF
+            val b2 = buf.get().toInt() // sign-extended MSB
+            ((b2 shl 16) or (b1 shl 8) or b0).toDouble() / 8388608.0
+        }
+        C.ENCODING_PCM_24BIT_BIG_ENDIAN -> {
+            val b2 = buf.get().toInt() // sign-extended MSB
+            val b1 = buf.get().toInt() and 0xFF
+            val b0 = buf.get().toInt() and 0xFF
+            ((b2 shl 16) or (b1 shl 8) or b0).toDouble() / 8388608.0
+        }
+        C.ENCODING_PCM_32BIT -> {
+            buf.int.toDouble() / 2147483648.0
+        }
+        C.ENCODING_PCM_32BIT_BIG_ENDIAN -> {
+            val b3 = buf.get().toInt()
+            val b2 = buf.get().toInt() and 0xFF
+            val b1 = buf.get().toInt() and 0xFF
+            val b0 = buf.get().toInt() and 0xFF
+            ((b3 shl 24) or (b2 shl 16) or (b1 shl 8) or b0).toDouble() / 2147483648.0
+        }
+        C.ENCODING_PCM_FLOAT -> {
+            val v = buf.float
+            if (v.isFinite()) v.toDouble().coerceIn(-4.0, 4.0) else 0.0
+        }
+        else -> 0.0
     }
 
     private fun allocateDelayLines(fs: Int) {
@@ -285,12 +369,16 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
                 kotlin.math.abs(b2Gain) > 0.05 || kotlin.math.abs(b3Gain) > 0.05 ||
                 kotlin.math.abs(b4Gain) > 0.05)
 
-        eqBands[0].setLowShelf(fs, 68.0, b0Gain, 0.75)
-        eqBands[1].setPeaking(fs, 230.0, b1Gain, 1.05)
-        eqBands[2].setPeaking(fs, 910.0, b2Gain, 1.05)
-        eqBands[3].setPeaking(fs, 3600.0, b3Gain, 1.10)
-        eqBands[4].setHighShelf(fs, 12000.0, b4Gain, 0.75)
+        eqBands[0].setLowShelf(fs, 90.0, b0Gain, 0.75)
+        eqBands[1].setPeaking(fs, 240.0, b1Gain, 0.90)
+        eqBands[2].setPeaking(fs, 910.0, b2Gain, 1.00)
+        eqBands[3].setPeaking(fs, 3600.0, b3Gain, 1.05)
+        eqBands[4].setHighShelf(fs, 11500.0, b4Gain, 0.75)
+        val maxPosDb = if (eqActive) maxOf(0.0, b0Gain, b1Gain, b2Gain, b3Gain, b4Gain) else 0.0
+        eqHeadroomGain = 10.0.pow(-(minOf(3.6, maxPosDb * 0.30)) / 20.0).toFloat()
 
+        val prevHaasWet = haasWet
+        val prevReverbWet = reverbWet
         val is3d = cfg.spatial
         val isBinaural = cfg.spatialMode == "binaural"
         stereoWidth = when {
@@ -305,6 +393,11 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
             isBinaural -> 0.19f
             else -> 0.0f
         }
+        if (prevHaasWet <= 0.001f && haasWet > 0.001f) {
+            haasDelayL.fill(0f); haasDelayR.fill(0f)
+            haasIdxL = 0; haasIdxR = 0
+            hpPrevInL = 0f; hpPrevOutL = 0f; hpPrevInR = 0f; hpPrevOutR = 0f
+        }
         when (cfg.reverb) {
             "hall" -> { reverbWet = 0.28f; reverbFeedback = 0.83f; reverbDamp = 0.26f }
             "small" -> { reverbWet = 0.18f; reverbFeedback = 0.68f; reverbDamp = 0.42f }
@@ -317,6 +410,10 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
                 }
             }
         }
+        if (prevReverbWet <= 0.001f && reverbWet > 0.001f) {
+            combsL.forEach { it.reset() }; combsR.forEach { it.reset() }
+            allpassL.forEach { it.reset() }; allpassR.forEach { it.reset() }
+        }
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -324,11 +421,26 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
         if (remaining == 0) return
         syncCoeffsIfNeeded()
         val gain = monitorGain
-        val sfMaster = SoundfieldEngine.isMasterActive()
+        val sfMaster = runCatching { SoundfieldEngine.isMasterActive() }.getOrDefault(false)
         val passthrough = !sfMaster && !eqActive && stereoWidth == 1.0f && haasWet == 0.0f && reverbWet == 0.0f && kotlin.math.abs(gain - 1f) < 0.002f
-        val output = replaceOutputBuffer(remaining)
+        val inFrameBytes = bytesPerSample * channels
+        val framesTotal = remaining / inFrameBytes
+        if (framesTotal <= 0) {
+            inputBuffer.position(inputBuffer.limit())
+            return
+        }
+        val outBytes = framesTotal * channels * 2
+        val output = replaceOutputBuffer(outBytes)
         if (passthrough) {
-            output.put(inputBuffer)
+            if (inputEncoding == C.ENCODING_PCM_16BIT) {
+                output.put(inputBuffer)
+            } else {
+                val samples = framesTotal * channels
+                for (i in 0 until samples) {
+                    val v = readNormalizedSample(inputBuffer)
+                    output.putShort((v * 32767.0).toInt().coerceIn(-32768, 32767).toShort())
+                }
+            }
             output.flip()
             return
         }
@@ -338,12 +450,11 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
         val sfDelaySamples = if (sfMaster) {
             ((SoundfieldEngine.masterTargetDelayMs() * sampleRate) / 1000f).toInt().coerceIn(0, sfDelayCap - 1)
         } else 0
-        val framesTotal = if (channels == 2) remaining / 4 else remaining / 2
         if (sfMaster && sfTapScratch.size < framesTotal * 2) {
             sfTapScratch = ShortArray(framesTotal * 2)
         }
 
-        val scaleIn = 1.0 / 32768.0
+        val headroom = eqHeadroomGain.toDouble()
         val vocalActive = kotlin.math.abs(gain - 1f) > 0.002f
         if (vocalActive) syncVocalCancelCoeffsIfNeeded(gain)
         val suppress = (1f - gain.coerceAtMost(1f)).coerceAtLeast(0f)
@@ -354,12 +465,14 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
         val outTrim = 1f / (1f + boost * 0.24f)
 
         if (channels == 2) {
-            val frames = remaining / 4
+            val frames = framesTotal
             for (i in 0 until frames) {
-                var l = inputBuffer.short * scaleIn
-                var r = inputBuffer.short * scaleIn
+                var l = readNormalizedSample(inputBuffer)
+                var r = readNormalizedSample(inputBuffer)
 
                 if (eqActive) {
+                    l *= headroom
+                    r *= headroom
                     for (b in eqBands) {
                         l = b.processL(l)
                         r = b.processR(r)
@@ -377,16 +490,18 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
                     var wr = mid - side
 
                     if (haasWet > 0.001f) {
-                        val hpL = hpAlpha * (hpPrevOutL + lf - hpPrevInL)
-                        hpPrevInL = lf; hpPrevOutL = hpL
-                        val hpR = hpAlpha * (hpPrevOutR + rf - hpPrevInR)
-                        hpPrevInR = rf; hpPrevOutR = hpR
+                        val rawHpL = hpAlpha * (hpPrevOutL + lf - hpPrevInL)
+                        val hpL = if (rawHpL.isFinite()) rawHpL.coerceIn(-4f, 4f) else 0f
+                        hpPrevInL = if (lf.isFinite()) lf else 0f; hpPrevOutL = hpL
+                        val rawHpR = hpAlpha * (hpPrevOutR + rf - hpPrevInR)
+                        val hpR = if (rawHpR.isFinite()) rawHpR.coerceIn(-4f, 4f) else 0f
+                        hpPrevInR = if (rf.isFinite()) rf else 0f; hpPrevOutR = hpR
 
-                        val delayedL = haasDelayL[haasIdxL]
+                        val delayedL = haasDelayL[haasIdxL].let { if (it.isFinite()) it else 0f }
                         haasDelayL[haasIdxL] = hpL
                         if (++haasIdxL >= haasLenL) haasIdxL = 0
 
-                        val delayedR = haasDelayR[haasIdxR]
+                        val delayedR = haasDelayR[haasIdxR].let { if (it.isFinite()) it else 0f }
                         haasDelayR[haasIdxR] = hpR
                         if (++haasIdxR >= haasLenR) haasIdxR = 0
 
@@ -455,10 +570,11 @@ class SoftwareAudioFxProcessor : BaseAudioProcessor() {
                 SoundfieldEngine.onMasterPcm(sfTapScratch, frames, sampleRate)
             }
         } else {
-            val frames = remaining / 2
+            val frames = framesTotal
             for (i in 0 until frames) {
-                var s = inputBuffer.short * scaleIn
+                var s = readNormalizedSample(inputBuffer)
                 if (eqActive) {
+                    s *= headroom
                     for (b in eqBands) s = b.processL(s)
                 }
                 var sf = s.toFloat()

@@ -11,14 +11,21 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.LruCache
+import androidx.core.app.NotificationBuilderWithBuilderAccessor
+import androidx.core.app.NotificationCompat
+import androidx.core.graphics.drawable.IconCompat
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.BitmapLoader
 import androidx.media3.session.CommandButton
-import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaNotification
 import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaStyleNotificationHelper
 import com.google.common.collect.ImmutableList
+import com.google.common.util.concurrent.FutureCallback
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
@@ -30,28 +37,43 @@ import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.Callable
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
 /**
- * 适配系统媒体控制中心、锁屏与国产 ROM 灵动岛/实况窗（鸿蒙 4.2、流体云、原子岛、超级岛等）的通知提供器：
- * - 创建静音且 IMPORTANCE_DEFAULT + VISIBILITY_PUBLIC 的独立通知渠道（避开 DefaultMediaNotificationProvider 默认 IMPORTANCE_LOW 被折叠/拒上岛）；
- * - 强制写入 CATEGORY_TRANSPORT、VISIBILITY_PUBLIC、平台 MediaSession.Token，以及播放中的 FLAG_ONGOING_EVENT / FLAG_NO_CLEAR；
- * - 同步与异步封面回调均走同一加固路径，防止封面回填时冲掉常驻与播控元数据。
+ * 扩展 Media3 MediaStyle：在 Android 16 (API 36+，如努比亚 Nebula AIOS 2 / HyperOS 3) 写入短状态栏胶囊文本，
+ * 配合无分组常驻 MediaStyle 通知提升控制中心、锁屏与实时活动（灵动岛/实况窗）兼容性。
+ */
+private class LxMediaStyle(
+    mediaSession: MediaSession,
+    private val shortCriticalText: String?,
+) : MediaStyleNotificationHelper.MediaStyle(mediaSession) {
+    override fun apply(builder: NotificationBuilderWithBuilderAccessor) {
+        super.apply(builder)
+        if (Build.VERSION.SDK_INT >= 36 && !shortCriticalText.isNullOrBlank()) {
+            runCatching { builder.builder.setShortCriticalText(shortCriticalText) }
+        }
+    }
+}
+
+/**
+ * 直建标准 MediaStyle 媒体通知（彻底移除 Media3 DefaultMediaNotificationProvider 强加的
+ * `setGroup("media3_group_key")` 与构建期 `setOngoing(false)` 限制）：
+ * - 适配努比亚 MyOS / Nebula AIOS 控制栏与灵动岛、小米超级岛、鸿蒙 4.2 实况窗、流体云、原子岛及 Android 16 Promoted Ongoing；
+ * - 静音 IMPORTANCE_DEFAULT + VISIBILITY_PUBLIC + CATEGORY_TRANSPORT + 构建期 setOngoing(ongoing)；
+ * - 同步命中封面 LRU 缓存，切歌/歌词刷新绝不闪烁空白封面。
  */
 class LxMineMediaNotificationProvider(context: Context) : MediaNotification.Provider {
     private val appContext = context.applicationContext
-    private val delegate: DefaultMediaNotificationProvider
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainExecutor = Executor { runnable ->
+        if (Looper.myLooper() == Looper.getMainLooper()) runnable.run()
+        else mainHandler.post(runnable)
+    }
+    private var pendingArtworkCallback: ArtworkCallback? = null
 
     init {
         ensurePlaybackChannel()
-        delegate = DefaultMediaNotificationProvider.Builder(appContext)
-            .setChannelId(CHANNEL_ID)
-            .setChannelName(R.string.notification_channel_playback)
-            .setNotificationId(NOTIFICATION_ID)
-            .build()
-            .apply {
-                setSmallIcon(R.drawable.ic_stat_music)
-            }
     }
 
     private fun ensurePlaybackChannel() {
@@ -74,37 +96,95 @@ class LxMineMediaNotificationProvider(context: Context) : MediaNotification.Prov
         runCatching { nm.createNotificationChannel(channel) }
     }
 
-    private fun enhance(
+    private fun isOngoing(mediaSession: MediaSession): Boolean {
+        val player = mediaSession.player
+        return PlaybackController.playing ||
+            PlaybackController.isSeamlessTransition ||
+            (player.playWhenReady && player.playbackState != Player.STATE_IDLE && player.playbackState != Player.STATE_ENDED)
+    }
+
+    private fun buildNotification(
         mediaSession: MediaSession,
-        mediaNotification: MediaNotification,
-    ): MediaNotification {
-        val notification = mediaNotification.notification
+        actionFactory: MediaNotification.ActionFactory,
+        metadata: MediaMetadata,
+        largeIcon: Bitmap?,
+    ): Notification {
+        val ongoing = isOngoing(mediaSession)
+        val song = PlaybackController.current
+        val title = metadata.title?.takeIf { it.isNotBlank() }
+            ?: song?.name?.ifBlank { "LxMine" }
+            ?: "LxMine"
+        val artist = metadata.artist?.takeIf { it.isNotBlank() }
+            ?: song?.singer.orEmpty()
+        val album = metadata.albumTitle?.takeIf { it.isNotBlank() }
+            ?: song?.albumName.orEmpty()
+
+        val prevAction = actionFactory.createMediaAction(
+            mediaSession,
+            IconCompat.createWithResource(appContext, R.drawable.ic_notif_previous),
+            "上一首",
+            Player.COMMAND_SEEK_TO_PREVIOUS,
+        )
+        val playPauseAction = actionFactory.createMediaAction(
+            mediaSession,
+            IconCompat.createWithResource(
+                appContext,
+                if (ongoing) R.drawable.ic_notif_pause else R.drawable.ic_notif_play,
+            ),
+            if (ongoing) "暂停" else "播放",
+            Player.COMMAND_PLAY_PAUSE,
+        )
+        val nextAction = actionFactory.createMediaAction(
+            mediaSession,
+            IconCompat.createWithResource(appContext, R.drawable.ic_notif_next),
+            "下一首",
+            Player.COMMAND_SEEK_TO_NEXT,
+        )
+
+        val shortPill = if (ongoing) title.toString().trim().take(12).ifEmpty { null } else null
+        val style = LxMediaStyle(mediaSession, shortPill).setShowActionsInCompactView(0, 1, 2)
+        val extras = Bundle().apply {
+            runCatching { putParcelable(Notification.EXTRA_MEDIA_SESSION, mediaSession.platformToken) }
+            if (Build.VERSION.SDK_INT >= 36) {
+                putBoolean("android.requestPromotedOngoing", ongoing)
+            }
+        }
+
+        val builder = NotificationCompat.Builder(appContext, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_music)
+            .setContentTitle(title)
+            .setContentText(artist)
+            .setContentIntent(mediaSession.sessionActivity)
+            .setDeleteIntent(actionFactory.createMediaActionPendingIntent(mediaSession, Player.COMMAND_STOP.toLong()))
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setSilent(true)
+            .setOngoing(ongoing)
+            .addAction(prevAction)
+            .addAction(playPauseAction)
+            .addAction(nextAction)
+            .setStyle(style)
+            .addExtras(extras)
+
+        if (album.isNotEmpty()) {
+            builder.setSubText(album)
+        }
+        if (largeIcon != null && !largeIcon.isRecycled) {
+            builder.setLargeIcon(largeIcon)
+        }
+
+        val notification = builder.build()
         notification.category = Notification.CATEGORY_TRANSPORT
         notification.visibility = Notification.VISIBILITY_PUBLIC
-        val player = mediaSession.player
-        val ongoing = PlaybackController.playing ||
-            PlaybackController.isResolving ||
-            PlaybackController.isDurationGatePending ||
-            (player.playWhenReady && player.playbackState != Player.STATE_IDLE && player.playbackState != Player.STATE_ENDED)
         if (ongoing) {
             notification.flags = notification.flags or Notification.FLAG_ONGOING_EVENT or Notification.FLAG_NO_CLEAR
         } else {
             notification.flags = notification.flags and (Notification.FLAG_ONGOING_EVENT or Notification.FLAG_NO_CLEAR).inv()
         }
-        val extras = notification.extras ?: Bundle().also { notification.extras = it }
-        runCatching {
-            extras.putParcelable(Notification.EXTRA_MEDIA_SESSION, mediaSession.platformToken)
-        }
-        val song = PlaybackController.current
-        if (song != null) {
-            if (extras.getCharSequence(Notification.EXTRA_TITLE).isNullOrBlank()) {
-                extras.putCharSequence(Notification.EXTRA_TITLE, song.name.ifBlank { "LxMine" })
-            }
-            if (extras.getCharSequence(Notification.EXTRA_TEXT).isNullOrBlank() && song.singer.isNotBlank()) {
-                extras.putCharSequence(Notification.EXTRA_TEXT, song.singer)
-            }
-        }
-        return mediaNotification
+        return notification
     }
 
     override fun createNotification(
@@ -114,18 +194,51 @@ class LxMineMediaNotificationProvider(context: Context) : MediaNotification.Prov
         onNotificationChangedCallback: MediaNotification.Provider.Callback,
     ): MediaNotification {
         ensurePlaybackChannel()
-        val wrappedCallback = MediaNotification.Provider.Callback { updated ->
-            onNotificationChangedCallback.onNotificationChanged(enhance(mediaSession, updated))
+        val metadata = PlaybackController.currentSessionMetadata() ?: mediaSession.player.mediaMetadata
+        var largeIcon = OkHttpArtworkBitmapLoader.getCachedForMetadata(metadata)
+        pendingArtworkCallback?.discard()
+        pendingArtworkCallback = null
+
+        if (largeIcon == null) {
+            val future = mediaSession.bitmapLoader.loadBitmapFromMetadata(metadata)
+            if (future != null) {
+                if (future.isDone) {
+                    largeIcon = runCatching { Futures.getDone(future) }.getOrNull()?.takeIf { !it.isRecycled }
+                } else {
+                    val cb = ArtworkCallback(mediaSession, actionFactory, metadata, onNotificationChangedCallback)
+                    pendingArtworkCallback = cb
+                    Futures.addCallback(future, cb, mainExecutor)
+                }
+            }
         }
-        val created = delegate.createNotification(mediaSession, customLayout, actionFactory, wrappedCallback)
-        return enhance(mediaSession, created)
+
+        val notification = buildNotification(mediaSession, actionFactory, metadata, largeIcon)
+        return MediaNotification(NOTIFICATION_ID, notification)
     }
 
     override fun handleCustomCommand(
         session: MediaSession,
         action: String,
         extras: Bundle,
-    ): Boolean = delegate.handleCustomCommand(session, action, extras)
+    ): Boolean = false
+
+    private inner class ArtworkCallback(
+        private val mediaSession: MediaSession,
+        private val actionFactory: MediaNotification.ActionFactory,
+        private val metadata: MediaMetadata,
+        private val callback: MediaNotification.Provider.Callback,
+    ) : FutureCallback<Bitmap> {
+        @Volatile private var discarded = false
+        fun discard() { discarded = true }
+
+        override fun onSuccess(result: Bitmap?) {
+            if (discarded || result == null || result.isRecycled) return
+            val updated = buildNotification(mediaSession, actionFactory, metadata, result)
+            callback.onNotificationChanged(MediaNotification(NOTIFICATION_ID, updated))
+        }
+
+        override fun onFailure(t: Throwable) = Unit
+    }
 
     companion object {
         const val CHANNEL_ID = "lxmine_playback_v2"
@@ -196,6 +309,21 @@ class OkHttpArtworkBitmapLoader(private val context: Context) : BitmapLoader {
             synchronized(bitmapCache) {
                 bitmapCache.put(key, bmp)
             }
+        }
+
+        fun getCachedForMetadata(metadata: MediaMetadata): Bitmap? {
+            val data = metadata.artworkData
+            if (data != null && data.isNotEmpty()) {
+                val key = bytesCacheKey(data)
+                getCached(key)?.let { return it }
+                val decoded = decodeSampledBitmap(data, MAX_ARTWORK_DIM)
+                if (decoded != null) {
+                    putCached(key, decoded)
+                    return decoded
+                }
+            }
+            val uri = metadata.artworkUri?.toString()?.takeIf { it.isNotBlank() } ?: return null
+            return getCached("url:${normalizeCoverUrl(uri)}")
         }
 
         private fun bytesCacheKey(data: ByteArray): String {

@@ -36,9 +36,37 @@ class PlaybackService : MediaLibraryService() {
     override fun onCreate() {
         super.onCreate()
         val audioAttributes = PlaybackController.musicAudioAttributes()
-        val httpFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+        val baseHttpFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
             .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
             .setAllowCrossProtocolRedirects(true)
+        val httpFactory = androidx.media3.datasource.DataSource.Factory {
+            val delegate = baseHttpFactory.createDataSource()
+            object : androidx.media3.datasource.DataSource {
+                override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) {
+                    delegate.addTransferListener(transferListener)
+                }
+                override fun open(dataSpec: androidx.media3.datasource.DataSpec): Long {
+                    val host = dataSpec.uri.host?.lowercase().orEmpty()
+                    val extra = LinkedHashMap<String, String>(dataSpec.httpRequestHeaders)
+                    when {
+                        "163.com" in host || "126.net" in host -> extra.putIfAbsent("Referer", "https://music.163.com/")
+                        "qq.com" in host || "qqmusic" in host -> extra.putIfAbsent("Referer", "https://y.qq.com/")
+                        "kugou.com" in host -> extra.putIfAbsent("Referer", "https://www.kugou.com/")
+                        "kuwo.cn" in host || "kwcdn" in host -> extra.putIfAbsent("Referer", "https://www.kuwo.cn/")
+                        "migu.cn" in host -> extra.putIfAbsent("Referer", "https://music.migu.cn/")
+                        "dbankcdn" in host || "tingmall" in host -> {
+                            extra["User-Agent"] = "model=HBN-AL00,brand=HUAWEI,rom=0,emui=0,os=12,apilevel=31,manufacturer=HUAWEI,useBrandCust=false,harmonyApiLevel=0,huaweiOsBrand="
+                        }
+                    }
+                    val patched = if (extra.isNotEmpty()) dataSpec.withAdditionalHeaders(extra) else dataSpec
+                    return delegate.open(patched)
+                }
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int = delegate.read(buffer, offset, length)
+                override fun getUri(): android.net.Uri? = delegate.uri
+                override fun getResponseHeaders(): Map<String, List<String>> = delegate.responseHeaders
+                override fun close() = delegate.close()
+            }
+        }
         val dataSourceFactory = androidx.media3.datasource.DefaultDataSource.Factory(this, httpFactory)
         val renderers = object : androidx.media3.exoplayer.DefaultRenderersFactory(this) {
             override fun buildAudioSink(
@@ -94,6 +122,7 @@ class PlaybackService : MediaLibraryService() {
             else mainHandler.post(block)
         }
         val sessionPlayer = object : ForwardingPlayer(exoPlayer) {
+            private val forwardingSelf: Player = this
             private val listenerWrappers = java.util.concurrent.ConcurrentHashMap<Player.Listener, Player.Listener>()
 
             private fun augmentCommands(commands: Player.Commands): Player.Commands =
@@ -112,16 +141,48 @@ class PlaybackService : MediaLibraryService() {
                     .add(Player.COMMAND_GET_MEDIA_ITEMS_METADATA)
                     .build()
 
+            private var pendingRefreshRunnable: Runnable? = null
+
+            private fun effectivePlaybackState(): Int =
+                if (PlaybackController.isSeamlessTransition) Player.STATE_READY
+                else super.getPlaybackState()
+
+            private fun effectivePlayWhenReady(): Boolean =
+                if (PlaybackController.isSeamlessTransition) true
+                else super.getPlayWhenReady()
+
+            private fun effectiveIsPlaying(): Boolean =
+                when {
+                    PlaybackController.isFadingOut -> false
+                    PlaybackController.isSeamlessTransition -> true
+                    else -> super.isPlaying()
+                }
+
             override fun addListener(listener: Player.Listener) {
-                // Media3 ForwardingPlayer forwards raw ExoPlayer onAvailableCommandsChanged without
-                // re-querying getAvailableCommands(), which strips Next/Prev whenever ExoPlayer has
-                // only 1 MediaItem. Intercept it while keeping onEvents/state callbacks intact.
+                // Media3 ForwardingPlayer 会直接透传底层 ExoPlayer 的 PAUSED/ENDED/IDLE 及缩减命令集；
+                // 全量拦截状态与事件回调，使切歌、自动连播、试听兜底与 AI 混音全程稳定维持 STATE_READY + PLAYING，
+                // 彻底根治国产 ROM 灵动岛/实况窗切歌瞬间退出再弹回。
                 val wrapped = object : Player.Listener by listener {
                     override fun onAvailableCommandsChanged(availableCommands: Player.Commands) {
                         listener.onAvailableCommandsChanged(augmentCommands(availableCommands))
                     }
                     override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
                         listener.onMediaMetadataChanged(PlaybackController.currentSessionMetadata() ?: mediaMetadata)
+                    }
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (playbackState == Player.STATE_ENDED && PlaybackController.willAutoAdvanceOnEnd()) {
+                            PlaybackController.markSeamlessSwitchPending()
+                        }
+                        listener.onPlaybackStateChanged(effectivePlaybackState())
+                    }
+                    override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                        listener.onPlayWhenReadyChanged(effectivePlayWhenReady(), reason)
+                    }
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        listener.onIsPlayingChanged(effectiveIsPlaying())
+                    }
+                    override fun onEvents(player: Player, events: Player.Events) {
+                        listener.onEvents(forwardingSelf, events)
                     }
                 }
                 listenerWrappers[listener] = wrapped
@@ -135,36 +196,39 @@ class PlaybackService : MediaLibraryService() {
 
             fun notifySessionStateUpdated() {
                 runOnMain {
-                    val cmds = availableCommands
-                    val meta = mediaMetadata
-                    val state = playbackState
-                    val pwr = playWhenReady
-                    val nowPlaying = isPlaying
-                    val tl = currentTimeline
-                    val events = Player.Events(
-                        androidx.media3.common.FlagSet.Builder()
-                            .add(Player.EVENT_AVAILABLE_COMMANDS_CHANGED)
-                            .add(Player.EVENT_MEDIA_METADATA_CHANGED)
-                            .add(Player.EVENT_TIMELINE_CHANGED)
-                            .add(Player.EVENT_PLAYBACK_STATE_CHANGED)
-                            .add(Player.EVENT_PLAY_WHEN_READY_CHANGED)
-                            .add(Player.EVENT_IS_PLAYING_CHANGED)
-                            .build()
-                    )
-                    listenerWrappers.keys.forEach { l ->
-                        runCatching {
-                            l.onAvailableCommandsChanged(cmds)
-                            l.onTimelineChanged(tl, Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED)
-                            l.onMediaMetadataChanged(meta)
-                            l.onPlaybackStateChanged(state)
-                            l.onPlayWhenReadyChanged(pwr, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
-                            l.onIsPlayingChanged(nowPlaying)
-                            l.onEvents(this, events)
+                    pendingRefreshRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val task = Runnable {
+                        pendingRefreshRunnable = null
+                        val cmds = availableCommands
+                        val meta = mediaMetadata
+                        val state = playbackState
+                        val pwr = playWhenReady
+                        val nowPlaying = isPlaying
+                        val tl = currentTimeline
+                        val events = Player.Events(
+                            androidx.media3.common.FlagSet.Builder()
+                                .add(Player.EVENT_AVAILABLE_COMMANDS_CHANGED)
+                                .add(Player.EVENT_MEDIA_METADATA_CHANGED)
+                                .add(Player.EVENT_TIMELINE_CHANGED)
+                                .add(Player.EVENT_PLAYBACK_STATE_CHANGED)
+                                .add(Player.EVENT_PLAY_WHEN_READY_CHANGED)
+                                .add(Player.EVENT_IS_PLAYING_CHANGED)
+                                .build()
+                        )
+                        listenerWrappers.keys.forEach { l ->
+                            runCatching {
+                                l.onAvailableCommandsChanged(cmds)
+                                l.onTimelineChanged(tl, Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED)
+                                l.onMediaMetadataChanged(meta)
+                                l.onPlaybackStateChanged(state)
+                                l.onPlayWhenReadyChanged(pwr, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+                                l.onIsPlayingChanged(nowPlaying)
+                                l.onEvents(this, events)
+                            }
                         }
                     }
-                    session?.let { activeSession ->
-                        onUpdateNotification(activeSession, isPlaybackOngoing())
-                    }
+                    pendingRefreshRunnable = task
+                    mainHandler.postDelayed(task, 16L)
                 }
             }
 
@@ -192,6 +256,11 @@ class PlaybackService : MediaLibraryService() {
                 PlaybackController.currentSessionMetadata() ?: super.getMediaMetadata()
 
             override fun getDuration(): Long {
+                if (PlaybackController.isSeamlessTransition) {
+                    return PlaybackController.current?.durationMs?.takeIf { it > 0L }
+                        ?: PlaybackController.durationMs.takeIf { it > 0L }
+                        ?: C.TIME_UNSET
+                }
                 val raw = super.getDuration()
                 if (raw > 0L && raw != C.TIME_UNSET) return raw
                 return PlaybackController.durationMs.takeIf { it > 0L }
@@ -199,17 +268,11 @@ class PlaybackService : MediaLibraryService() {
                     ?: C.TIME_UNSET
             }
 
-            override fun getPlaybackState(): Int =
-                if (PlaybackController.isResolving || PlaybackController.isDurationGatePending) Player.STATE_BUFFERING
-                else super.getPlaybackState()
+            override fun getPlaybackState(): Int = effectivePlaybackState()
 
-            override fun getPlayWhenReady(): Boolean =
-                if (PlaybackController.isResolving || PlaybackController.isDurationGatePending) PlaybackController.autoPlayDesired
-                else super.getPlayWhenReady()
+            override fun getPlayWhenReady(): Boolean = effectivePlayWhenReady()
 
-            override fun isPlaying(): Boolean =
-                if (PlaybackController.isResolving || PlaybackController.isDurationGatePending || PlaybackController.isFadingOut) false
-                else super.isPlaying()
+            override fun isPlaying(): Boolean = effectiveIsPlaying()
 
             override fun hasNextMediaItem(): Boolean = PlaybackController.queue.isNotEmpty() || PlaybackController.current != null
             override fun hasPreviousMediaItem(): Boolean = PlaybackController.queue.isNotEmpty() || PlaybackController.current != null
@@ -338,7 +401,7 @@ class PlaybackService : MediaLibraryService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = session
 
     override fun isPlaybackOngoing(): Boolean {
-        if (PlaybackController.playing || PlaybackController.isResolving || PlaybackController.isDurationGatePending) {
+        if (PlaybackController.playing || PlaybackController.isSeamlessTransition) {
             return true
         }
         val exo = player
@@ -365,7 +428,7 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val exoPlayer = player ?: return
-        if (!exoPlayer.playWhenReady || (!PlaybackController.playing && !PlaybackController.isResolving && !PlaybackController.isDurationGatePending)) {
+        if (!exoPlayer.playWhenReady || (!PlaybackController.playing && !PlaybackController.isSeamlessTransition)) {
             stopSelf()
         }
     }

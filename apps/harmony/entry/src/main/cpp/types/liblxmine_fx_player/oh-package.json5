@@ -1,0 +1,6 @@
+{
+  "name": "liblxmine_fx_player.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "LxMine native real-time PCM DSP Audio FX player for HarmonyOS"
+}

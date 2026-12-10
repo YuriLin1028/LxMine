@@ -449,12 +449,29 @@ object HomeFeedApi {
                         .getOrNull()
                 }
             }
+            val hwJob = async {
+                runCatching {
+                    HuaweiMusicService.buildHomeFeedSliceSync()?.let { hw ->
+                        val firstCover = hw.recommend.firstOrNull { it.cover.isNotBlank() }?.cover
+                            ?: hw.hot.firstOrNull { it.cover.isNotBlank() }?.cover
+                            ?: hw.newSongs.firstOrNull { it.coverUrl.isNotBlank() }?.coverUrl.orEmpty()
+                        PlatformLite(
+                            source = "hw",
+                            recommend = hw.recommend,
+                            hot = hw.hot,
+                            charts = hw.charts,
+                            newSongs = hw.newSongs,
+                            categories = if (firstCover.isNotBlank()) listOf("华为音乐" to firstCover) else emptyList(),
+                        )
+                    }
+                }.getOrNull()
+            }
             val personalJob = async {
                 runCatching {
                     fetchPersonalizedSongs(tasteArtists, knownKeys, algoSeed, dislikedKeys, host, seedSongs, blockedArtists, artistHabitScores)
                 }.getOrDefault(emptyList())
             }
-            platformJobs.awaitAll() to personalJob.await()
+            (platformJobs.awaitAll() + hwJob.await()) to personalJob.await()
         }
         val ok = parts.filterNotNull()
         if (ok.isEmpty()) throw IllegalStateException("所有平台的首页都暂不可用 ${reasons.joinToString(" | ")}")

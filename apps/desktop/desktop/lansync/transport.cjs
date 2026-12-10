@@ -75,6 +75,8 @@ function createLanSyncTransport(options) {
     onAcceptVouch,
     onUnpair,
     verifyTrust,
+    getPlayback,
+    onHandoffClaim,
   } = options;
 
   const isTrustedToken = (peerId, token) => {
@@ -124,12 +126,85 @@ function createLanSyncTransport(options) {
     }
   };
 
+  const sanitizePlayback = (raw, msgTs) => {
+    if (!raw || typeof raw !== 'object') return null;
+    const id = String(raw.id || '').trim();
+    const source = String(raw.source || '').trim();
+    const name = String(raw.name || '').trim();
+    if (!id || !name || source === 'local' || id.startsWith('local:')) return null;
+    const now = Date.now();
+    const updatedAt = Number(raw.updatedAt) || Number(msgTs) || now;
+    const refTs = Number(msgTs) || now;
+    const peerClockAgeMs = Math.max(0, Math.min(5000, refTs - updatedAt));
+    const durationMs = Math.max(0, Math.round(Number(raw.durationMs) || 0));
+    const positionMs = Math.max(0, Math.round(Number(raw.positionMs) || 0));
+    const songKey = String(raw.songKey || `${source || 'wy'}:${id}`).slice(0, 120);
+    const out = {
+      rev: Number(raw.rev) || updatedAt,
+      songKey,
+      source: source || 'wy',
+      id: id.slice(0, 100),
+      name: name.slice(0, 96),
+      singer: String(raw.singer || '').slice(0, 80),
+      albumName: String(raw.albumName || '').slice(0, 80),
+      albumId: String(raw.albumId || '').slice(0, 64),
+      coverUrl: /^https?:\/\//i.test(String(raw.coverUrl || '')) ? String(raw.coverUrl).slice(0, 260) : '',
+      durationMs,
+      positionMs,
+      playing: raw.playing === true,
+      updatedAt,
+      receivedAt: now,
+      peerClockAgeMs,
+    };
+    if (raw.hash) out.hash = String(raw.hash).slice(0, 80);
+    if (raw.strMediaMid) out.strMediaMid = String(raw.strMediaMid).slice(0, 80);
+    if (raw.songId) out.songId = String(raw.songId).slice(0, 64);
+    return out;
+  };
+
+  const playbackChanged = (prev, next) => {
+    if (!prev && !next) return false;
+    if (!prev || !next) return true;
+    if (prev.songKey !== next.songKey || prev.playing !== next.playing) return true;
+    if (prev.name !== next.name || prev.singer !== next.singer || prev.coverUrl !== next.coverUrl) return true;
+    if (prev.rev !== next.rev) return true;
+    const prevLive = prev.playing
+      ? prev.positionMs + (prev.peerClockAgeMs || 0) + Math.max(0, (next.receivedAt || Date.now()) - (prev.receivedAt || Date.now()))
+      : prev.positionMs;
+    const nextLive = next.positionMs + (next.peerClockAgeMs || 0);
+    return Math.abs(nextLive - prevLive) >= 2500;
+  };
+
   const buildAnnouncePayload = () => {
     let syncDigest = '';
+    let playback = null;
     try {
       syncDigest = typeof options.getSyncDigest === 'function' ? String(options.getSyncDigest() || '') : '';
     } catch {}
-    return {
+    try {
+      const rawPb = typeof getPlayback === 'function' ? getPlayback() : null;
+      if (rawPb && rawPb.id && rawPb.name && rawPb.source !== 'local' && !String(rawPb.id).startsWith('local:')) {
+        playback = {
+          rev: Number(rawPb.rev) || Date.now(),
+          songKey: String(rawPb.songKey || `${rawPb.source || 'wy'}:${rawPb.id}`).slice(0, 120),
+          source: String(rawPb.source || 'wy').slice(0, 24),
+          id: String(rawPb.id).slice(0, 100),
+          name: String(rawPb.name).slice(0, 96),
+          singer: String(rawPb.singer || '').slice(0, 80),
+          albumName: String(rawPb.albumName || '').slice(0, 80),
+          albumId: String(rawPb.albumId || '').slice(0, 64),
+          coverUrl: /^https?:\/\//i.test(String(rawPb.coverUrl || '')) ? String(rawPb.coverUrl).slice(0, 260) : '',
+          durationMs: Math.max(0, Math.round(Number(rawPb.durationMs) || 0)),
+          positionMs: Math.max(0, Math.round(Number(rawPb.positionMs) || 0)),
+          playing: rawPb.playing === true,
+          updatedAt: Number(rawPb.updatedAt) || Date.now(),
+        };
+        if (rawPb.hash) playback.hash = String(rawPb.hash).slice(0, 80);
+        if (rawPb.strMediaMid) playback.strMediaMid = String(rawPb.strMediaMid).slice(0, 80);
+        if (rawPb.songId) playback.songId = String(rawPb.songId).slice(0, 64);
+      }
+    } catch {}
+    const payload = {
       protocol: PROTOCOL,
       type: 'announce',
       id: deviceId,
@@ -141,6 +216,8 @@ function createLanSyncTransport(options) {
       pullRequests: Array.from(outgoingPull, ([id, entry]) => ({ id, receiverId: entry.receiverId, kind: entry.kind || 'push' })),
       ts: Date.now(),
     };
+    if (playback) payload.playback = playback;
+    return payload;
   };
 
   const postHttpAnnounce = (targetHost, targetPort) => {
@@ -218,6 +295,7 @@ function createLanSyncTransport(options) {
     const now = Date.now();
     const previous = devices.get(peerId);
     const firstSeen = !previous;
+    const nextPlayback = sanitizePlayback(message.playback, message.ts);
     const next = {
       id: peerId,
       name: String(message.name || 'LxMine'),
@@ -227,6 +305,7 @@ function createLanSyncTransport(options) {
       receiveMode: message.receiveMode === 'pull' ? 'pull' : 'direct',
       autoSyncPlaylists: message.autoSyncPlaylists === true,
       syncDigest: typeof message.syncDigest === 'string' ? message.syncDigest : '',
+      playback: nextPlayback,
       lastSeen: now,
     };
     devices.set(next.id, next);
@@ -241,7 +320,8 @@ function createLanSyncTransport(options) {
     if (!previous || previous.name !== next.name || previous.address !== next.address ||
         previous.port !== next.port || previous.receiveMode !== next.receiveMode ||
         previous.autoSyncPlaylists !== next.autoSyncPlaylists ||
-        previous.syncDigest !== next.syncDigest) emitDevices();
+        previous.syncDigest !== next.syncDigest ||
+        playbackChanged(previous.playback, next.playback)) emitDevices();
   };
 
   const pruneDevices = () => {
@@ -515,6 +595,30 @@ function createLanSyncTransport(options) {
         void handlePush(req, res);
         return;
       }
+      if (req.method === 'POST' && url === '/lxlia-sync/handoff-claim') {
+        void readBody(req).then(async raw => {
+          const payload = JSON.parse(raw);
+          if (!payload || payload.protocol !== PROTOCOL || !payload.device?.id || payload.device.id === deviceId) {
+            jsonResponse(res, 400, { accepted: false, message: 'invalid handoff claim' });
+            return;
+          }
+          const result = typeof onHandoffClaim === 'function'
+            ? await onHandoffClaim({
+              peerId: String(payload.device.id),
+              peerName: String(payload.device.name || 'LxMine'),
+              peerPlatform: String(payload.device.platform || 'unknown'),
+              songKey: String(payload.songKey || ''),
+              pausePeer: payload.pausePeer !== false,
+            })
+            : null;
+          if (!result || !result.song) {
+            jsonResponse(res, 404, { accepted: false, message: 'no active playback' });
+            return;
+          }
+          jsonResponse(res, 200, { accepted: true, ...result });
+        }).catch(error => jsonResponse(res, 400, { accepted: false, message: error?.message || 'bad handoff claim' }));
+        return;
+      }
       if (req.method === 'POST' && url === '/lxlia-sync/auto-playlists') {
         if (!autoSyncPlaylists || typeof options.onAutoPlaylists !== 'function') {
           jsonResponse(res, 403, { accepted: false, message: 'auto sync disabled' });
@@ -616,6 +720,19 @@ function createLanSyncTransport(options) {
           if (devices.delete(String(message.id))) emitDevices();
           return;
         }
+        if (message.type === 'handoff-claim') {
+          if (message.protocol === PROTOCOL && String(message.targetId || '') === deviceId && String(message.fromId || '') !== deviceId) {
+            void Promise.resolve(onHandoffClaim?.({
+              peerId: String(message.fromId || ''),
+              peerName: String(message.fromName || 'LxMine'),
+              peerPlatform: String(message.fromPlatform || 'unknown'),
+              songKey: String(message.songKey || ''),
+              pausePeer: true,
+              viaUdp: true,
+            })).catch(() => {});
+          }
+          return;
+        }
         upsertDevice(message, rinfo);
       } catch {
         // 忽略非本协议的广播。
@@ -684,6 +801,66 @@ function createLanSyncTransport(options) {
     },
     announceNow() {
       announce();
+    },
+    async claimHandoff(targetDeviceId, songKey = '') {
+      const device = devices.get(String(targetDeviceId || ''));
+      if (!device) return { accepted: false, viaUdp: false, message: '设备已离线' };
+      const sendUdpClaim = () => {
+        if (!udp || !device.address) return;
+        try {
+          const msg = Buffer.from(JSON.stringify({
+            protocol: PROTOCOL,
+            type: 'handoff-claim',
+            fromId: deviceId,
+            fromName: deviceName,
+            fromPlatform: platform,
+            targetId: device.id,
+            songKey: String(songKey || ''),
+            ts: Date.now(),
+          }));
+          udp.send(msg, discoveryPort, device.address, () => {});
+        } catch {}
+      };
+      if (device.address && device.port > 0) {
+        try {
+          const payload = JSON.stringify({
+            protocol: PROTOCOL,
+            type: 'handoff-claim',
+            device: { id: deviceId, name: deviceName, platform },
+            songKey: String(songKey || ''),
+            pausePeer: true,
+          });
+          const res = await new Promise((resolve, reject) => {
+            const request = http.request({
+              host: device.address,
+              port: device.port,
+              path: '/lxlia-sync/handoff-claim',
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json; charset=utf-8',
+                'content-length': Buffer.byteLength(payload),
+              },
+              timeout: 1800,
+            }, response => {
+              const chunks = [];
+              response.on('data', chunk => chunks.push(chunk));
+              response.on('end', () => {
+                try {
+                  resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+                } catch (err) {
+                  reject(err);
+                }
+              });
+            });
+            request.on('timeout', () => request.destroy(new Error('handoff timeout')));
+            request.on('error', reject);
+            request.end(payload);
+          });
+          if (res && res.accepted) return res;
+        } catch {}
+      }
+      sendUdpClaim();
+      return { accepted: false, viaUdp: true, fallbackPlayback: device.playback || null };
     },
     listPending: () => Array.from(pending.entries()).map(([pendingId, entry]) => ({
       pendingId,

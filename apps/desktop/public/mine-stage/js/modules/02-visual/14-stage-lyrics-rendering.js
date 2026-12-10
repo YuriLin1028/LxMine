@@ -322,7 +322,18 @@ function stageLyricWarmupPending() {
   var now = stageLyricNowMs();
   var until = Number(stageLyricWarmup.until) || 0;
   if (until > 0 && now > until + 900) return false;
-  if (stageLyricPrewarm.timer || stageLyricPrewarm.workTimer || stageLyricPrewarm.workRaf || stageLyricPrewarm.build) return true;
+  if (stageLyricPrewarm.timer || stageLyricPrewarm.workTimer || stageLyricPrewarm.workRaf || stageLyricPrewarm.build) {
+    var dueAt = Number(stageLyricPrewarm.dueAt) || 0;
+    if (dueAt > 0 && now > dueAt + 1400) {
+      if (typeof disposeStageLyricPrewarmMesh === 'function') disposeStageLyricPrewarmMesh();
+      return false;
+    }
+    if (until <= 0 && dueAt <= 0) {
+      if (!stageLyricPrewarm.dueAt) stageLyricPrewarm.dueAt = now + 450;
+      else if (now > stageLyricPrewarm.dueAt + 1400) return false;
+    }
+    return true;
+  }
   if (normalizeLyricDisplayMode(fx && fx.lyricDisplayMode) === 'single') {
     var singleLineIndex = stageLyricSingleLineBootstrapIndex();
     if (singleLineIndex >= 0 && stageLyricSingleLineIndexPrewarmReady(singleLineIndex)) return false;
@@ -2874,8 +2885,8 @@ function stageLyricTrackKeyForMode(mode) {
     first ? normalizeStageLyricText(first.text).slice(0, 16) : '',
     last ? normalizeStageLyricText(last.text).slice(0, 16) : '',
     lyricsTranslationLines ? lyricsTranslationLines.length : 0,
-    first ? normalizeLyricTranslationText(first.translation).slice(0, 16) : '',
-    last ? normalizeLyricTranslationText(last.translation).slice(0, 16) : ''
+    first ? normalizeLyricTranslationText(first.translation) : '',
+    last ? normalizeLyricTranslationText(last.translation) : ''
   ].join('|');
 }
 var stageLyricTrackCache = { key: '', entries: null, lineMap: null, start: 0, end: -1 };

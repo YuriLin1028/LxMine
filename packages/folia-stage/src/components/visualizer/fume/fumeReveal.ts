@@ -22,7 +22,17 @@ export const buildWordRangesFromWords = (line: Line, graphemes: string[]) => {
     for (let wordIndex = 0; wordIndex < rangedWords.length; wordIndex += 1) {
         const word = rangedWords[wordIndex]!;
         const wordGraphemes = splitGraphemes(word.text);
-        const start = clamp(cursor, 0, graphemes.length);
+        let start = clamp(cursor, 0, graphemes.length);
+        // Advance past any intervening whitespace/punctuation in fullText that word.text omitted
+        if (wordGraphemes.length > 0 && start < graphemes.length && graphemes[start] !== wordGraphemes[0]) {
+            const maxLookahead = Math.min(graphemes.length, start + 6);
+            for (let probe = start + 1; probe < maxLookahead; probe += 1) {
+                if (graphemes[probe] === wordGraphemes[0]) {
+                    start = probe;
+                    break;
+                }
+            }
+        }
         let end = clamp(start + wordGraphemes.length, start, graphemes.length);
 
         // Some lyric payloads omit inter-word spaces from word.text while fullText keeps them.
@@ -55,7 +65,7 @@ const resolveWordRevealProgress = (
         return currentTimeValue >= range.word.endTime ? 1 : 0;
     }
 
-    const duration = Math.max(range.word.endTime - range.word.startTime, 0.08);
+    const duration = Math.max(range.word.endTime - range.word.startTime, 0.02);
     return clamp((currentTimeValue - range.word.startTime) / duration, 0, 1);
 };
 

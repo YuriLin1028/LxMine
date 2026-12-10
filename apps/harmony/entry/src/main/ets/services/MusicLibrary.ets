@@ -147,14 +147,83 @@ function clonePlaylistWithFavorite(playlist: MusicPlaylist, isFavorite: boolean,
  * - 若存在多个 isFavorite=true（1.3.0 导入同名 .lxmc 造成的幽灵收藏），仅保留第一个为内置收藏，其余自动恢复为独立普通歌单；
  * - 若已存在唯一 isFavorite=true，绝不按名称吞并同名导入/自建歌单。
  */
-export function normalizePlaylists(lists: MusicPlaylist[]): MusicPlaylist[] {
-  let favCount = 0;
+export function canonicalCloudPlaylistKey(rawId: string): string {
+  const pid = (rawId || '').trim();
+  if (!pid) return '';
+  const tx = /^tx:(?:pl|owned|saved):([^:]+)(?::\d+)?$/i.exec(pid);
+  if (tx) return `tx:list:${tx[1]}`;
+  const other = /^(wy|kg|kw):(?:pl|owned|saved):(.+)$/i.exec(pid);
+  if (other) return `${other[1].toLowerCase()}:list:${other[2]}`;
+  const hw = /^huawei-(?:owned|saved)-(.+)$/i.exec(pid);
+  if (hw) return `hw:${hw[1]}`;
+  return '';
+}
+
+function cloudPlaylistPriority(playlist: MusicPlaylist): number {
+  const pid = (playlist.id || '').trim();
+  let score = 0;
+  if (/:(?:owned|saved):/.test(pid) || /^huawei-(?:owned|saved)-/.test(pid)) score += 100;
+  else if (/:pl:/.test(pid)) score += 10;
+  if (/^tx:owned:[^:]+:\d+$/.test(pid)) score += 10;
+  if ((playlist.songs?.length ?? 0) > 0) score += 20;
+  return score;
+}
+
+export function deduplicateCloudPlaylists(lists: MusicPlaylist[]): MusicPlaylist[] {
+  const out: MusicPlaylist[] = [];
+  const keyToIdx = new Map<string, number>();
   for (const item of lists) {
+    if (!item) continue;
+    if (Boolean(item.isFavorite)) {
+      out.push(item);
+      continue;
+    }
+    const ck = canonicalCloudPlaylistKey(item.id || '');
+    if (!ck) {
+      out.push(item);
+      continue;
+    }
+    const prevIdx = keyToIdx.get(ck);
+    if (prevIdx === undefined) {
+      keyToIdx.set(ck, out.length);
+      out.push(item);
+      continue;
+    }
+    const prev = out[prevIdx];
+    const prevScore = cloudPlaylistPriority(prev);
+    const curScore = cloudPlaylistPriority(item);
+    const preferCur = curScore > prevScore || (curScore === prevScore && (item.updatedAt || 0) >= (prev.updatedAt || 0));
+    const winner = preferCur ? item : prev;
+    const loser = preferCur ? prev : item;
+    const wSongs = winner.songs ?? [];
+    const lSongs = loser.songs ?? [];
+    const songs = wSongs.length > 0 ? wSongs : lSongs;
+    out[prevIdx] = {
+      id: winner.id,
+      name: winner.name || loser.name,
+      kind: winner.kind ?? loser.kind ?? 'lx',
+      songs,
+      songIds: songs.map(songKey),
+      pcTracks: winner.pcTracks ?? loser.pcTracks,
+      customCover: (winner.customCover || '').trim() || (loser.customCover || '').trim(),
+      createdAt: Math.min(prev.createdAt || Date.now(), item.createdAt || Date.now()),
+      updatedAt: Math.max(prev.updatedAt || 0, item.updatedAt || 0),
+      isFavorite: false,
+      warning: winner.warning,
+    };
+  }
+  return out;
+}
+
+export function normalizePlaylists(lists: MusicPlaylist[]): MusicPlaylist[] {
+  const deduped = deduplicateCloudPlaylists(lists);
+  let favCount = 0;
+  for (const item of deduped) {
     if (item && Boolean(item.isFavorite)) favCount += 1;
   }
   if (favCount === 0) {
     let promoted = false;
-    return lists.map((item: MusicPlaylist): MusicPlaylist => {
+    return deduped.map((item: MusicPlaylist): MusicPlaylist => {
       if (!promoted && (item.name === '我喜欢的' || item.name === '我的收藏')) {
         promoted = true;
         return clonePlaylistWithFavorite(item, true, '我的收藏');
@@ -163,7 +232,7 @@ export function normalizePlaylists(lists: MusicPlaylist[]): MusicPlaylist[] {
     });
   }
   let keptPrimary = false;
-  return lists.map((item: MusicPlaylist): MusicPlaylist => {
+  return deduped.map((item: MusicPlaylist): MusicPlaylist => {
     if (!Boolean(item.isFavorite)) return item;
     if (!keptPrimary) {
       keptPrimary = true;
@@ -322,7 +391,7 @@ export function parsePlaylists(json: string, imported: boolean = false): MusicPl
     if (playlist.songs !== undefined) {
       if (!Array.isArray(playlist.songs)) throw new Error('歌曲列表格式错误');
       for (const song of playlist.songs) {
-        if (!song || typeof song.id !== 'string' || typeof song.name !== 'string' || !['kw', 'kg', 'wy', 'tx', 'mg', 'qishui', 'local'].includes(song.source ?? 'kw')) throw new Error('歌曲身份错误');
+        if (!song || typeof song.id !== 'string' || typeof song.name !== 'string' || !['kw', 'kg', 'wy', 'tx', 'mg', 'qishui', 'hw', 'local'].includes(song.source ?? 'kw')) throw new Error('歌曲身份错误');
       }
     }
   }

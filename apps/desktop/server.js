@@ -6567,7 +6567,8 @@ const server = http.createServer(async (req, res) => {
       } catch (errNew) {
         console.warn('[LyricNew]', errNew.message);
       }
-      if (!lyricBodyHasPrimary(body) || !lyricBodyHasTranslation(body)) {
+      const hasRoma = Boolean((body.romalrc && body.romalrc.lyric && body.romalrc.lyric.trim()) || (body.yromalrc && body.yromalrc.lyric && body.yromalrc.lyric.trim()));
+      if (!lyricBodyHasPrimary(body) || !lyricBodyHasTranslation(body) || !hasRoma) {
         const r = await lyric({ id, cookie: userCookie, timestamp: Date.now() });
         body = mergeLyricBodies(body, r.body || {});
         source = source === 'lyric_new' ? 'lyric_new+lyric' : 'lyric';

@@ -4,6 +4,12 @@ import { MaterialSelect, MaterialToggle, musicButtonPress, musicMenuMaterial } f
 import { SmoothSlider } from './SmoothSlider';
 import { TEXT, MUTED, ACCENT, ON_ACCENT } from './Theme';
 import {
+  QualityOptionItem,
+  qualityBucketLabel,
+  qualityLabelForBucket,
+  qualityOptionsForBucket,
+} from '../services/QualityCatalog';
+import {
   AUDIO_FX_BAND_LABELS,
   AUDIO_FX_PRESETS,
   AudioFxConfig,
@@ -19,6 +25,7 @@ interface MoreRowOpts {
   subtitle?: string;
   trailing?: string;
   accent?: boolean;
+  heartActive?: boolean;
   tint?: boolean;
   chevron?: boolean;
   action: () => void;
@@ -56,6 +63,8 @@ export struct PlayerMoreSheet {
   @Prop song: Song;
   @Prop liked: boolean = false;
   @Prop quality: string = '128k';
+  @Prop qualityBucket: string = 'lx';
+  @Prop resolvedSourceName: string = '';
   @Prop audioFx: AudioFxConfig = defaultAudioFxConfig();
   @Prop autoMixEnabled: boolean = false;
   @Prop autoMixPreview: string = '';
@@ -69,6 +78,8 @@ export struct PlayerMoreSheet {
   @Prop desktopLyricsLocked: boolean = false;
   @Prop mobileDesktopLyricsSupported: boolean = false;
   @Prop wallpaperMode: boolean = false;
+  @Prop showTranslation: boolean = true;
+  @Prop showRomaji: boolean = true;
   @Prop soundfieldSummary: string = '多设备协同 · 拖拽摆位与声学校准';
   @Prop soundfieldActive: boolean = false;
 
@@ -77,7 +88,7 @@ export struct PlayerMoreSheet {
   onComments: () => void = () => {};
   onLike: () => void = () => {};
   onDownload: () => void = () => {};
-  onSelectQuality: (value: string) => void = () => {};
+  onSelectQuality: (value: string, bucket: string) => void = () => {};
   onOpenAudioFx: () => void = () => {};
   onOpenSoundfield: () => void = () => {};
   onViewArtist: () => void = () => {};
@@ -92,6 +103,8 @@ export struct PlayerMoreSheet {
   onToggleDesktopLyrics: () => void = () => {};
   onToggleDesktopLyricsLocked: () => void = () => {};
   onToggleWallpaperMode: () => void = () => {};
+  onToggleTranslation: () => void = () => {};
+  onToggleRomaji: () => void = () => {};
 
   private showAutoMixTip(): void {
     try {
@@ -105,9 +118,23 @@ export struct PlayerMoreSheet {
   }
 
   private qualityLabel(): string {
-    if (this.quality === 'flac') return '无损 FLAC';
-    if (this.quality === '320k') return '高品质 320k';
-    return '标准 128k';
+    return qualityLabelForBucket(this.qualityBucket || 'lx', this.quality);
+  }
+
+  private qualityChannelText(): string {
+    const b = this.qualityBucket || 'lx';
+    const bLabel = qualityBucketLabel(b);
+    if (b !== 'lx') return `${bLabel}官方源`;
+    const sn = (this.resolvedSourceName || '').trim();
+    return sn ? `第三方音源 · ${sn}` : '第三方音源';
+  }
+
+  private qualityOptionLabels(bucketOverride?: string): string[] {
+    return qualityOptionsForBucket(bucketOverride || this.qualityBucket || 'lx').map((o: QualityOptionItem) => o.label);
+  }
+
+  private qualityOptionValues(bucketOverride?: string): string[] {
+    return qualityOptionsForBucket(bucketOverride || this.qualityBucket || 'lx').map((o: QualityOptionItem) => o.value);
   }
 
   private sleepTrailing(): string {
@@ -128,15 +155,21 @@ export struct PlayerMoreSheet {
 
   @Builder private itemRow($$: MoreRowOpts) {
     Row({ space: 14 }) {
-      Image($$.icon)
-        .width(20)
-        .height(20)
-        .fillColor($$.tint === false ? undefined : ($$.accent ? ACCENT : TEXT))
+      if ($$.tint === false) {
+        Image($$.icon)
+          .width(20)
+          .height(20)
+      } else {
+        Image($$.icon)
+          .width(20)
+          .height(20)
+          .fillColor($$.accent ? ACCENT : TEXT)
+      }
       Column({ space: 3 }) {
         Text($$.title)
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
-          .fontColor($$.accent ? ACCENT : TEXT)
+          .fontColor($$.heartActive ? '#FF4D5A' : ($$.accent ? ACCENT : TEXT))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         if ($$.subtitle) {
@@ -224,7 +257,7 @@ export struct PlayerMoreSheet {
         this.itemRow({
           icon: this.liked ? $r('app.media.ic_heart_fill') : $r('app.media.ic_heart'),
           title: this.liked ? '已收藏' : '收藏',
-          accent: this.liked,
+          heartActive: this.liked,
           tint: !this.liked,
           action: () => this.onLike()
         })
@@ -237,7 +270,7 @@ export struct PlayerMoreSheet {
           action: () => this.onDownload()
         })
 
-        // 5. 音质（与设置页一致的原生选择框弹窗）
+        // 5. 音质（按当前实际播放的官方平台或第三方音源独立挂载 Select，杜绝跨源音质串项）
         Row({ space: 14 }) {
           Image($r('app.media.ic_music'))
             .width(20)
@@ -250,14 +283,61 @@ export struct PlayerMoreSheet {
               .fontColor(TEXT)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(`当前通道：${this.qualityChannelText()}`)
+              .fontSize(11)
+              .fontColor(MUTED)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          MaterialSelect({
-            labels: ['标准 128k', '高品质 320k', '无损 FLAC'],
-            values: ['128k', '320k', 'flac'],
-            value: this.quality,
-            label: '音质',
-            onChange: (val: string) => this.onSelectQuality(val)
-          })
+          if (this.qualityBucket === 'hw') {
+            MaterialSelect({
+              labels: this.qualityOptionLabels('hw'),
+              values: this.qualityOptionValues('hw'),
+              value: this.quality,
+              label: '音质（华为音乐官方源）',
+              onChange: (val: string) => this.onSelectQuality(val, 'hw')
+            })
+          } else if (this.qualityBucket === 'tx') {
+            MaterialSelect({
+              labels: this.qualityOptionLabels('tx'),
+              values: this.qualityOptionValues('tx'),
+              value: this.quality,
+              label: '音质（QQ 音乐官方源）',
+              onChange: (val: string) => this.onSelectQuality(val, 'tx')
+            })
+          } else if (this.qualityBucket === 'wy') {
+            MaterialSelect({
+              labels: this.qualityOptionLabels('wy'),
+              values: this.qualityOptionValues('wy'),
+              value: this.quality,
+              label: '音质（网易云音乐官方源）',
+              onChange: (val: string) => this.onSelectQuality(val, 'wy')
+            })
+          } else if (this.qualityBucket === 'kg') {
+            MaterialSelect({
+              labels: this.qualityOptionLabels('kg'),
+              values: this.qualityOptionValues('kg'),
+              value: this.quality,
+              label: '音质（酷狗音乐官方源）',
+              onChange: (val: string) => this.onSelectQuality(val, 'kg')
+            })
+          } else if (this.qualityBucket === 'kw') {
+            MaterialSelect({
+              labels: this.qualityOptionLabels('kw'),
+              values: this.qualityOptionValues('kw'),
+              value: this.quality,
+              label: '音质（酷我音乐官方源）',
+              onChange: (val: string) => this.onSelectQuality(val, 'kw')
+            })
+          } else {
+            MaterialSelect({
+              labels: this.qualityOptionLabels('lx'),
+              values: this.qualityOptionValues('lx'),
+              value: this.quality,
+              label: '音质（第三方音源）',
+              onChange: (val: string) => this.onSelectQuality(val, 'lx')
+            })
+          }
         }
         .width('100%')
         .padding({ left: 14, right: 12, top: 9, bottom: 9 })
@@ -465,6 +545,22 @@ export struct PlayerMoreSheet {
               .backgroundColor(this.wallpaperMode ? ACCENT : '#1AFFFFFF')
               .borderRadius(17)
               .onClick(() => this.onToggleWallpaperMode())
+            Button(this.showTranslation ? '翻译：开' : '翻译：关')
+              .attributeModifier(musicButtonPress)
+              .height(34).padding({ left: 14, right: 14 }).margin({ right: 8, bottom: 8 })
+              .fontSize(13).fontWeight(FontWeight.Medium)
+              .fontColor(this.showTranslation ? '#081018' : TEXT)
+              .backgroundColor(this.showTranslation ? ACCENT : '#1AFFFFFF')
+              .borderRadius(17)
+              .onClick(() => this.onToggleTranslation())
+            Button(this.showRomaji ? '音译：开' : '音译：关')
+              .attributeModifier(musicButtonPress)
+              .height(34).padding({ left: 14, right: 14 }).margin({ right: 8, bottom: 8 })
+              .fontSize(13).fontWeight(FontWeight.Medium)
+              .fontColor(this.showRomaji ? '#081018' : TEXT)
+              .backgroundColor(this.showRomaji ? ACCENT : '#1AFFFFFF')
+              .borderRadius(17)
+              .onClick(() => this.onToggleRomaji())
           }
           .width('100%')
           .padding({ left: 12, right: 4, bottom: 4 })
@@ -473,30 +569,48 @@ export struct PlayerMoreSheet {
         .margin({ top: 8 })
         .backgroundColor($r('app.color.card_surface'))
         .borderRadius(18)
-      } else if (this.mobileDesktopLyricsSupported) {
+      } else {
         Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
-          Button(this.desktopLyrics ? '桌面歌词：开' : '桌面歌词：关')
-            .attributeModifier(musicButtonPress)
-            .height(34).padding({ left: 14, right: 14 }).margin({ right: 8, bottom: 4 })
-            .fontSize(13).fontWeight(FontWeight.Medium)
-            .fontColor(this.desktopLyrics ? ON_ACCENT : TEXT)
-            .backgroundColor(this.desktopLyrics ? ACCENT : $r('app.color.card_surface'))
-            .borderRadius(17)
-            .onClick(() => this.onToggleDesktopLyrics())
-          if (this.desktopLyrics) {
-            Button(this.desktopLyricsLocked ? '已锁定桌面歌词' : '锁定桌面歌词')
+          if (this.mobileDesktopLyricsSupported) {
+            Button(this.desktopLyrics ? '桌面歌词：开' : '桌面歌词：关')
               .attributeModifier(musicButtonPress)
-              .height(34).padding({ left: 14, right: 14 }).margin({ right: 8, bottom: 4 })
+              .height(34).padding({ left: 14, right: 14 }).margin({ right: 8, bottom: 6 })
               .fontSize(13).fontWeight(FontWeight.Medium)
-              .fontColor(this.desktopLyricsLocked ? ON_ACCENT : TEXT)
-              .backgroundColor(this.desktopLyricsLocked ? ACCENT : $r('app.color.card_surface'))
+              .fontColor(this.desktopLyrics ? ON_ACCENT : TEXT)
+              .backgroundColor(this.desktopLyrics ? ACCENT : $r('app.color.card_surface'))
               .borderRadius(17)
-              .onClick(() => this.onToggleDesktopLyricsLocked())
+              .onClick(() => this.onToggleDesktopLyrics())
+            if (this.desktopLyrics) {
+              Button(this.desktopLyricsLocked ? '已锁定桌面歌词' : '锁定桌面歌词')
+                .attributeModifier(musicButtonPress)
+                .height(34).padding({ left: 14, right: 14 }).margin({ right: 8, bottom: 6 })
+                .fontSize(13).fontWeight(FontWeight.Medium)
+                .fontColor(this.desktopLyricsLocked ? ON_ACCENT : TEXT)
+                .backgroundColor(this.desktopLyricsLocked ? ACCENT : $r('app.color.card_surface'))
+                .borderRadius(17)
+                .onClick(() => this.onToggleDesktopLyricsLocked())
+            }
           }
+          Button(this.showTranslation ? '翻译：开' : '翻译：关')
+            .attributeModifier(musicButtonPress)
+            .height(34).padding({ left: 14, right: 14 }).margin({ right: 8, bottom: 6 })
+            .fontSize(13).fontWeight(FontWeight.Medium)
+            .fontColor(this.showTranslation ? ON_ACCENT : TEXT)
+            .backgroundColor(this.showTranslation ? ACCENT : $r('app.color.card_surface'))
+            .borderRadius(17)
+            .onClick(() => this.onToggleTranslation())
+          Button(this.showRomaji ? '音译：开' : '音译：关')
+            .attributeModifier(musicButtonPress)
+            .height(34).padding({ left: 14, right: 14 }).margin({ right: 8, bottom: 6 })
+            .fontSize(13).fontWeight(FontWeight.Medium)
+            .fontColor(this.showRomaji ? ON_ACCENT : TEXT)
+            .backgroundColor(this.showRomaji ? ACCENT : $r('app.color.card_surface'))
+            .borderRadius(17)
+            .onClick(() => this.onToggleRomaji())
         }
         .width('100%')
         .margin({ top: 8 })
-        .padding({ left: 12, right: 4, top: 10, bottom: 6 })
+        .padding({ left: 12, right: 4, top: 10, bottom: 4 })
         .backgroundColor($r('app.color.card_surface'))
         .borderRadius(18)
       }

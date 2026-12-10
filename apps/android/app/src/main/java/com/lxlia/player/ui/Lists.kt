@@ -54,6 +54,7 @@ fun SongCover(
 ) {
     val coverShape = RoundedCornerShape(radius)
     val fallbackGrad = remember(name, source) { glacialGradFor(name.ifEmpty { source.orEmpty() }) }
+    var loadFailed by remember(coverUrl) { mutableStateOf(false) }
     Box(
         modifier
             .size(size)
@@ -62,9 +63,16 @@ fun SongCover(
             .border(0.6.dp, BORDER_SUBTLE, coverShape),
         contentAlignment = Alignment.Center,
     ) {
-        AssetIcon("ic_music.svg", size = size * 0.46f, tint = Color(0xFFF2F8FF), systemSymbol = false)
-        if (coverUrl.isNotEmpty()) {
-            RemoteImage(coverUrl, modifier = Modifier.fillMaxWidth().height(size))
+        if (coverUrl.isEmpty() || loadFailed) {
+            AssetIcon("ic_music.svg", size = size * 0.46f, tint = Color(0xFFF2F8FF), systemSymbol = false)
+        }
+        if (coverUrl.isNotEmpty() && !loadFailed) {
+            RemoteImage(
+                coverUrl,
+                modifier = Modifier.fillMaxWidth().height(size),
+                sizePx = 160,
+                onError = { loadFailed = true },
+            )
         }
         val badge = sourceBadgeAsset(source)
         if (showBadge && badge != null) {
@@ -166,8 +174,15 @@ fun SongRow(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
+            val hasExtra = canSwitch || onRemove != null
             if (wide) {
                 Text(formatTime(song.durationMs), fontSize = 11.sp, color = MUTED)
+                if (showDownload && song.source != "local") {
+                    MaterialIconButton("ic_download.svg", "下载歌曲", diameter = 42.dp, grouped = true, onClick = onDownload)
+                }
+                if (canSwitch) {
+                    MaterialIconButton("ic_switch_platform.svg", "切换平台", diameter = 42.dp, grouped = true, systemSymbol = false, onClick = { onSwitchPlatform?.invoke() })
+                }
                 MaterialIconButton(
                     icon = if (liked) "ic_heart_fill.svg" else "ic_heart.svg",
                     label = if (liked) "取消收藏" else "收藏",
@@ -181,25 +196,23 @@ fun SongRow(
                 if (onPlayNext != null) {
                     MaterialIconButton("ic_play_next.svg", "下一首播放", diameter = 42.dp, grouped = true, systemSymbol = false, onClick = onPlayNext)
                 }
-                if (canSwitch) {
-                    MaterialIconButton("ic_switch_platform.svg", "切换平台", diameter = 42.dp, grouped = true, systemSymbol = false, onClick = { onSwitchPlatform?.invoke() })
-                }
                 MaterialIconButton("ic_plus.svg", "加入歌单", diameter = 42.dp, grouped = true, systemSymbol = false, onClick = onMore)
                 if (onRemove != null) {
                     MaterialIconButton("ic_trash.svg", removeLabel, diameter = 42.dp, grouped = true, systemSymbol = false, onClick = onRemove)
                 }
-                if (showDownload && song.source != "local") {
-                    MaterialIconButton("ic_download.svg", "下载歌曲", diameter = 42.dp, grouped = true, onClick = onDownload)
-                }
             } else {
+                val btnDia = if (hasExtra) 30.dp else 32.dp
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(0.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    if (showDownload && song.source != "local") {
+                        MaterialIconButton("ic_download.svg", "下载歌曲", diameter = btnDia, grouped = true, onClick = onDownload)
+                    }
                     MaterialIconButton(
                         icon = if (liked) "ic_heart_fill.svg" else "ic_heart.svg",
                         label = if (liked) "取消收藏" else "收藏",
-                        diameter = 36.dp,
+                        diameter = btnDia,
                         rawNoTint = liked,
                         systemSymbol = false,
                         selected = false,
@@ -207,32 +220,32 @@ fun SongRow(
                         onClick = onLike,
                     )
                     if (onPlayNext != null) {
-                        MaterialIconButton("ic_play_next.svg", "下一首播放", diameter = 36.dp, grouped = true, systemSymbol = false, onClick = onPlayNext)
+                        MaterialIconButton("ic_play_next.svg", "下一首播放", diameter = btnDia, grouped = true, systemSymbol = false, onClick = onPlayNext)
                     }
-                    if (showDownload && song.source != "local") {
-                        MaterialIconButton("ic_download.svg", "下载歌曲", diameter = 36.dp, grouped = true, onClick = onDownload)
-                    }
-                    val rotation by animateFloatAsState(if (expanded) 180f else 0f, tween(220), label = "row-chevron")
-                    Box(
-                        Modifier
-                            .size(width = 30.dp, height = 40.dp)
-                            .semantics { contentDescription = "展开歌曲操作" }
-                            .pressDeform()
-                            .clickable { expanded = !expanded },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        AssetIcon(
-                            "ic_down.svg",
-                            size = 16.dp,
-                            tint = MUTED,
-                            systemSymbol = false,
-                            modifier = Modifier.rotate(rotation),
-                        )
+                    MaterialIconButton("ic_plus.svg", "加入歌单", diameter = btnDia, grouped = true, systemSymbol = false, onClick = onMore)
+                    if (hasExtra) {
+                        val rotation by animateFloatAsState(if (expanded) 180f else 0f, tween(220), label = "row-chevron")
+                        Box(
+                            Modifier
+                                .size(width = 24.dp, height = 36.dp)
+                                .semantics { contentDescription = "展开更多歌曲操作" }
+                                .pressDeform()
+                                .clickable { expanded = !expanded },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            AssetIcon(
+                                "ic_down.svg",
+                                size = 15.dp,
+                                tint = MUTED,
+                                systemSymbol = false,
+                                modifier = Modifier.rotate(rotation),
+                            )
+                        }
                     }
                 }
             }
         }
-        AnimatedVisibility(visible = expanded && !wide) {
+        AnimatedVisibility(visible = expanded && !wide && (canSwitch || onRemove != null)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -244,7 +257,6 @@ fun SongRow(
                 if (canSwitch) {
                     MaterialIconButton("ic_switch_platform.svg", "切换平台", diameter = 42.dp, grouped = true, systemSymbol = false, onClick = { onSwitchPlatform?.invoke() })
                 }
-                MaterialIconButton("ic_plus.svg", "加入歌单", diameter = 42.dp, grouped = true, systemSymbol = false, onClick = onMore)
                 if (onRemove != null) {
                     MaterialIconButton("ic_trash.svg", removeLabel, diameter = 42.dp, grouped = true, systemSymbol = false, onClick = onRemove)
                 }

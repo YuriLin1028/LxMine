@@ -29,16 +29,23 @@ data class ResolvedSongMedia(
  */
 class LxEngine(private val host: LxHost) {
     private val activationMutex = Mutex()
-    private val urlCache = java.util.concurrent.ConcurrentHashMap<String, Triple<String, String, Long>>()
+    private val urlCache = java.util.concurrent.ConcurrentHashMap<String, CachedUrlEntry>()
+    private data class CachedUrlEntry(val url: String, val sourceId: String, val sourceName: String, val at: Long)
     private val urlCacheTtlMs = 90_000L
     @Volatile
     var lastWinnerSourceId: String = ""
+        private set
+    @Volatile
+    var lastWinnerSourceName: String = ""
         private set
     var sources: List<SyncSourcePayload> = emptyList()
         private set
     var activeId: String = ""
         private set
     var quality: String = "128k"
+        private set
+    @Volatile
+    var qualityPrefs: Map<String, String> = com.lxlia.player.model.QualityCatalog.normalizePrefs(null, "128k")
         private set
     var ready: Boolean = false
         private set
@@ -48,15 +55,30 @@ class LxEngine(private val host: LxHost) {
     var onError: ((String) -> Unit)? = null
     var onPersist: (() -> Unit)? = null
     var onTrackAutoMatched: ((Song, Song) -> Unit)? = null
+    var onResolvedSourceChanged: ((String, String) -> Unit)? = null
 
-    fun restore(sources: List<SyncSourcePayload>, activeId: String, quality: String) {
+    fun restore(sources: List<SyncSourcePayload>, activeId: String, quality: String, qualityPrefs: Map<String, String>? = null) {
         this.sources = sources
         this.activeId = activeId
         this.quality = quality
+        this.qualityPrefs = com.lxlia.player.model.QualityCatalog.normalizePrefs(qualityPrefs, quality)
     }
 
     fun setQuality(value: String) {
-        quality = value
+        if (quality != value) {
+            quality = value
+            urlCache.clear()
+        }
+        onPersist?.invoke()
+    }
+
+    fun setQualityPrefs(prefs: Map<String, String>) {
+        val norm = com.lxlia.player.model.QualityCatalog.normalizePrefs(prefs, quality)
+        if (qualityPrefs != norm) {
+            qualityPrefs = norm
+            quality = norm["lx"] ?: quality
+            urlCache.clear()
+        }
         onPersist?.invoke()
     }
 
@@ -159,82 +181,128 @@ class LxEngine(private val host: LxHost) {
         forceResolve: Boolean = false,
         preferCrossPlatform: Boolean = false,
         excludeUrls: List<String> = emptyList(),
+        preferredBucket: String = "",
     ): String = withContext(Dispatchers.IO) {
-        if (sources.isEmpty()) throw IllegalStateException("先在设置中启用一个支持此平台的音源")
-        val cacheKey = "${song.key}|$quality"
+        val hasAccount = PlatformAccountsService.hasAnyPlaybackAccount()
+        if (sources.isEmpty() && !hasAccount) throw IllegalStateException("先在设置中启用一个音源或登录音乐平台账号")
+        val songBucket = com.lxlia.player.model.QualityCatalog.normalizeBucket(song.source)
+        val effQuality = com.lxlia.player.model.QualityCatalog.qualityFor(qualityPrefs, songBucket, quality)
+        val prefsSig = com.lxlia.player.model.QualityCatalog.BUCKETS.joinToString(",") { b ->
+            "$b:${qualityPrefs[b] ?: quality}"
+        }
+        val cacheKey = "${song.key}|$preferredBucket|$prefsSig"
         val now = System.currentTimeMillis()
-        if (!forceResolve && !preferCrossPlatform && excludeSourceIds.isEmpty() && excludeUrls.isEmpty() && !raceAll) {
+        if (!forceResolve && !preferCrossPlatform && excludeSourceIds.isEmpty() && excludeUrls.isEmpty() && !raceAll && preferredBucket.isEmpty()) {
             val cached = urlCache[cacheKey]
-            if (cached != null && now - cached.third < urlCacheTtlMs && cached.first.isNotEmpty()) {
-                lastWinnerSourceId = cached.second
-                return@withContext cached.first
+            if (cached != null && now - cached.at < urlCacheTtlMs && cached.url.isNotEmpty()) {
+                lastWinnerSourceId = cached.sourceId
+                lastWinnerSourceName = cached.sourceName
+                withContext(Dispatchers.Main) { onResolvedSourceChanged?.invoke(cached.sourceId, cached.sourceName) }
+                return@withContext cached.url
             }
         } else {
             urlCache.remove(cacheKey)
         }
-        // 导入的汽水/咪咕等非主流平台曲目及声场远程本地曲目/无ID曲目直接交由 race-music-url 全源并发跨平台竞速。
-        val isAutoCross = song.source == "qishui" || song.source == "mg" || song.source == "local" || song.id.startsWith("sf-")
-        val resolved = if (isAutoCross) song else runCatching { resolveIdentity(song) }.getOrDefault(song)
-        val effectivePreferCross = preferCrossPlatform || isAutoCross || resolved.source == "qishui" || resolved.source == "mg"
-        val payload = JSONObject()
-            .put("sources", org.json.JSONArray().apply {
-                for (src in sources) {
-                    put(
-                        JSONObject()
-                            .put("id", src.id)
-                            .put("name", src.name)
-                            .put("description", src.description)
-                            .put("author", src.author)
-                            .put("version", src.version)
-                            .put("homepage", src.homepage)
-                            .put("script", src.script)
-                    )
-                }
-            })
-            .put("activeId", activeId)
-            .put("song", resolved.toJson())
-            .put("quality", quality)
-            .put("excludeSourceIds", org.json.JSONArray(excludeSourceIds))
-            .put("excludeUrls", org.json.JSONArray(excludeUrls))
-            .put("raceAll", raceAll)
-            .put("forceResolve", forceResolve)
-            .put("preferCrossPlatform", effectivePreferCross)
-        try {
-            val raw = host.catalogue("race-music-url", payload.toString())
-            val obj = JSONObject(raw)
-            val url = obj.optString("url", "")
-            if (url.startsWith("http://") || url.startsWith("https://")) {
-                val winnerId = obj.optString("sourceId", "")
-                val winnerName = obj.optString("sourceName", "")
-                val switched = obj.optBoolean("switched", false)
-                val matchedJson = obj.optJSONObject("matchedSong")
-                val matchedSong = matchedJson?.let { Song.fromJson(it) }
-                lastWinnerSourceId = winnerId
-                urlCache[cacheKey] = Triple(url, winnerId, System.currentTimeMillis())
-                if (urlCache.size > 80) {
-                    val oldest = urlCache.entries.minByOrNull { it.value.third }?.key
-                    if (oldest != null) urlCache.remove(oldest)
-                }
-                if (matchedSong != null && matchedSong.key != song.key) {
-                    withContext(Dispatchers.Main) {
-                        onTrackAutoMatched?.invoke(song, matchedSong)
-                    }
-                }
-                if (!silent && winnerId.isNotEmpty() && winnerId != activeId) {
-                    activeId = winnerId
-                    withContext(Dispatchers.Main) {
-                        onSourcesChanged?.invoke()
-                        onPersist?.invoke()
-                    }
-                }
-                if (!silent && switched && winnerName.isNotEmpty()) {
-                    withContext(Dispatchers.Main) {
-                        onMessage?.invoke("已自动切换至「$winnerName」")
-                    }
-                }
-                return@withContext url
+        val accountSnap = PlatformAccountsService.status()
+        val lxResolver = object : LxPlaybackResolver {
+            override fun hasSources(): Boolean = sources.isNotEmpty()
+            override suspend fun resolve(
+                song: Song,
+                quality: String,
+                excludeSourceIds: List<String>,
+                excludeUrls: List<String>,
+                raceAll: Boolean,
+                forceResolve: Boolean,
+                preferCrossPlatform: Boolean,
+            ): ResolvedPlaybackHit? {
+                if (sources.isEmpty()) return null
+                val isAutoCross = song.source == "qishui" || song.source == "mg" || song.source == "hw" || song.source == "huawei" || song.source == "local" || song.id.startsWith("sf-")
+                val resolved = if (isAutoCross) song else runCatching { resolveIdentity(song) }.getOrDefault(song)
+                val effectivePreferCross = preferCrossPlatform || isAutoCross || resolved.source == "qishui" || resolved.source == "mg" || resolved.source == "hw" || resolved.source == "huawei"
+                val payload = JSONObject()
+                    .put("sources", org.json.JSONArray().apply {
+                        for (src in sources) {
+                            put(
+                                JSONObject()
+                                    .put("id", src.id)
+                                    .put("name", src.name)
+                                    .put("description", src.description)
+                                    .put("author", src.author)
+                                    .put("version", src.version)
+                                    .put("homepage", src.homepage)
+                                    .put("script", src.script)
+                            )
+                        }
+                    })
+                    .put("activeId", activeId)
+                    .put("song", resolved.toJson())
+                    .put("quality", quality)
+                    .put("excludeSourceIds", org.json.JSONArray(excludeSourceIds))
+                    .put("excludeUrls", org.json.JSONArray(excludeUrls))
+                    .put("raceAll", raceAll)
+                    .put("forceResolve", forceResolve)
+                    .put("preferCrossPlatform", effectivePreferCross)
+                val raw = host.catalogue("race-music-url", payload.toString())
+                val obj = JSONObject(raw)
+                val url = obj.optString("url", "")
+                if (!url.startsWith("http://") && !url.startsWith("https://")) return null
+                return ResolvedPlaybackHit(
+                    url = url,
+                    origin = "lx",
+                    sourceId = obj.optString("sourceId", ""),
+                    sourceName = obj.optString("sourceName", ""),
+                    switched = obj.optBoolean("switched", false),
+                    matchedSong = obj.optJSONObject("matchedSong")?.let { Song.fromJson(it) },
+                )
             }
-            throw IllegalStateException("暂未找到可用完整音源，请检查网络或导入更多音源")
+        }
+        try {
+            val hit = PlaybackRacer.raceAccountAndLx(
+                song = song,
+                quality = effQuality,
+                excludeSourceIds = excludeSourceIds,
+                excludeUrls = excludeUrls,
+                raceAll = raceAll,
+                forceResolve = forceResolve,
+                preferCrossPlatform = preferCrossPlatform,
+                accountVipPriority = accountSnap.settings.accountVipPriority,
+                accountResolver = PlatformAccountsService.createResolver(host, qualityPrefs),
+                lxResolver = lxResolver,
+                qualityPrefs = qualityPrefs,
+                preferredBucket = preferredBucket,
+            )
+            val url = hit.url
+            val winnerId = hit.sourceId
+            val winnerName = hit.sourceName
+            val switched = hit.switched
+            val matchedSong = hit.matchedSong
+            lastWinnerSourceId = winnerId
+            lastWinnerSourceName = winnerName
+            withContext(Dispatchers.Main) { onResolvedSourceChanged?.invoke(winnerId, winnerName) }
+            urlCache[cacheKey] = CachedUrlEntry(url, winnerId, winnerName, System.currentTimeMillis())
+            if (urlCache.size > 80) {
+                val oldest = urlCache.entries.minByOrNull { it.value.at }?.key
+                if (oldest != null) urlCache.remove(oldest)
+            }
+            val isVirtualTrack = song.source == "qishui" || song.source == "mg" || song.source == "migu"
+            if (isVirtualTrack && matchedSong != null && matchedSong.key != song.key) {
+                withContext(Dispatchers.Main) {
+                    onTrackAutoMatched?.invoke(song, matchedSong)
+                }
+            }
+            if (!silent && winnerId.isNotEmpty() && !winnerId.startsWith("account:") && winnerId != activeId) {
+                activeId = winnerId
+                withContext(Dispatchers.Main) {
+                    onSourcesChanged?.invoke()
+                    onPersist?.invoke()
+                }
+            }
+            if (!silent && switched && winnerName.isNotEmpty()) {
+                withContext(Dispatchers.Main) {
+                    onMessage?.invoke("已自动切换至「$winnerName」")
+                }
+            }
+            return@withContext url
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
@@ -244,10 +312,13 @@ class LxEngine(private val host: LxHost) {
 
     /** 静默预解析下一首播放地址并写入 90s 缓存，显著缩短切歌等待。 */
     suspend fun preResolveUrl(song: Song) {
-        if (song.source == "local" || sources.isEmpty()) return
-        val cacheKey = "${song.key}|$quality"
+        if (song.source == "local" || (sources.isEmpty() && !PlatformAccountsService.hasAnyPlaybackAccount())) return
+        val prefsSig = com.lxlia.player.model.QualityCatalog.BUCKETS.joinToString(",") { b ->
+            "$b:${qualityPrefs[b] ?: quality}"
+        }
+        val cacheKey = "${song.key}||$prefsSig"
         val cached = urlCache[cacheKey]
-        if (cached != null && System.currentTimeMillis() - cached.third < urlCacheTtlMs) return
+        if (cached != null && System.currentTimeMillis() - cached.at < urlCacheTtlMs) return
         runCatching { resolveUrl(song, silent = true) }
     }
 
@@ -371,6 +442,39 @@ class LxEngine(private val host: LxHost) {
         ResolvedSongMedia(lines, translation, romaji, coverUrl, exactIdMatch)
     }
 
+    /** 仅拉取公开 song-assets（支持与直连通道并发流式呈现，不互相阻塞）。 */
+    suspend fun publicSongAssetsMedia(song: Song): ResolvedSongMedia? = withContext(Dispatchers.IO) {
+        if (!awaitHostReady()) return@withContext null
+        val publicFull = runCatching { songAssets(song) }.getOrNull() ?: return@withContext null
+        val publicLines = LyricParser.parse(publicFull.optString("lyric"))
+        val publicTrans = LyricParser.parse(publicFull.optString("tlyric"))
+        val publicRoma = LyricParser.parse(publicFull.optString("romalrc"))
+        val isExact = publicFull.optBoolean("exactIdMatch", false) && publicLines.isNotEmpty()
+        val foundCover = publicFull.optString("coverUrl").ifEmpty { song.coverUrl }
+        ResolvedSongMedia(publicLines, publicTrans, publicRoma, foundCover, isExact)
+    }
+
+    /** 仅拉取第三方自定义音源歌词（带 2.4s 硬超时，不拖慢公开直连首屏呈现）。 */
+    suspend fun customLyricMedia(song: Song): ResolvedSongMedia? = withContext(Dispatchers.IO) {
+        if (!ready || song.source == "local") return@withContext null
+        withTimeoutOrNull(2400L) {
+            runCatching {
+                val resolved = resolveIdentity(song)
+                val bundle = host.requestLyricBundle(songInfo(resolved))
+                val rawCustom = bundle.lxlyric.ifEmpty { bundle.lyric }
+                if (isRawLyricConsistent(rawCustom, song)) {
+                    ResolvedSongMedia(
+                        lines = LyricParser.parse(rawCustom),
+                        translation = LyricParser.parse(bundle.tlyric),
+                        romaji = LyricParser.parse(bundle.romalrc.ifEmpty { bundle.rlyric }),
+                        coverUrl = song.coverUrl,
+                        exactIdMatch = false,
+                    )
+                } else null
+            }.getOrNull()
+        }
+    }
+
     /** 保留旧签名供兼容调用。 */
     suspend fun lyricBundle(song: Song, needTranslation: Boolean, needRomaji: Boolean): Triple<List<LyricLine>, List<LyricLine>, List<LyricLine>> {
         val media = lyricAndCoverBundle(song, needTranslation, needRomaji)
@@ -403,39 +507,82 @@ class LxEngine(private val host: LxHost) {
         out
     }
 
-    /** 获取同名同歌手跨平台候选曲目列表（含封面补全）。 */
+    /** 获取同名同歌手跨平台候选曲目列表（含华为音乐与封面补全）。 */
     suspend fun platformCandidates(
         song: Song,
-        sources: List<String> = listOf("wy", "tx", "kg", "kw"),
+        sources: List<String> = listOf("hw", "tx", "wy", "kg", "kw"),
     ): List<Song> = withContext(Dispatchers.IO) {
         val results = mutableListOf<Song>()
         val seen = mutableSetOf<String>()
-        if (awaitHostReady(2500L)) {
+        val wantHw = "hw" in sources && HuaweiMusicService.isDigestConfigured()
+        val lxSources = sources.filter { it != "hw" }
+        val query = listOf(song.name, song.singer.replace(Regex("未知歌手|本地文件"), "").split(Regex("[、/,，;&]+")).firstOrNull().orEmpty())
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+            .trim()
+
+        val hwCandidates = if (wantHw && (query.isNotEmpty() || song.name.isNotBlank())) {
+            runCatching {
+                val raw = HuaweiMusicService.searchSongsSync(
+                    query.ifEmpty { song.name },
+                    page = 1,
+                    limit = if (lxSources.isEmpty()) 20 else 10,
+                ).items
+                fun norm(s: String): String = s.lowercase().replace(Regex("""[\s\-_()（）【】\[\]·.,'"]+"""), "")
+                val tName = norm(song.name)
+                val tArtist = norm(song.singer.split(Regex("[、/,，;&]+")).firstOrNull().orEmpty())
+                raw.sortedByDescending { c ->
+                    val cn = norm(c.name)
+                    val ca = norm(c.singer)
+                    var sc = 0
+                    if (tName.isNotEmpty() && cn == tName) sc += 60
+                    else if (tName.isNotEmpty() && (cn.contains(tName) || tName.contains(cn))) sc += 32
+                    if (tArtist.isNotEmpty() && ca.contains(tArtist)) sc += 25
+                    if (song.durationMs > 0L && c.durationMs > 0L) {
+                        val diff = kotlin.math.abs(c.durationMs - song.durationMs)
+                        if (diff <= 3000L) sc += 18 else if (diff <= 8000L) sc += 8
+                    }
+                    sc
+                }
+            }.getOrDefault(emptyList())
+        } else emptyList()
+
+        val lxResults = mutableListOf<Song>()
+        if (lxSources.isNotEmpty() && awaitHostReady(2500L)) {
             runCatching {
                 val params = JSONObject()
                     .put("song", song.toJson())
-                    .put("sources", JSONArray(sources))
+                    .put("sources", JSONArray(lxSources))
                 val raw = host.catalogue("platform-candidates", params.toString())
                 Song.listFromJson(raw).forEach { cand ->
-                    if (seen.add(cand.key)) results.add(cand)
+                    lxResults.add(cand)
                 }
             }
         }
         // 单平台筛选或候选不足时使用原生 SearchApi 补充
-        val query = listOf(song.name, song.singer.split(Regex("[、/,，;&]+")).firstOrNull().orEmpty())
-            .filter { it.isNotBlank() }
-            .joinToString(" ")
-            .trim()
-        if (query.isNotEmpty() && (sources.size == 1 || results.isEmpty())) {
-            val targetSources = if (sources.size == 1) listOf(SearchSource.of(sources.first())) else listOf(SearchSource.ALL)
+        if (lxSources.isNotEmpty() && query.isNotEmpty() && (lxSources.size == 1 || lxResults.isEmpty())) {
+            val targetSources = if (lxSources.size == 1) listOf(SearchSource.of(lxSources.first())) else listOf(SearchSource.ALL)
             for (src in targetSources) {
                 runCatching {
                     SearchApi.search(src, query, page = 1, limit = 16).items.forEach { cand ->
-                        if (cand.source in sources && seen.add(cand.key)) results.add(cand)
+                        if (cand.source in lxSources) lxResults.add(cand)
                     }
                 }
             }
         }
+
+        if (lxSources.isEmpty()) {
+            hwCandidates.forEach { cand -> if (seen.add(cand.key)) results.add(cand) }
+        } else {
+            val hwBest = hwCandidates.take(3)
+            val maxLen = maxOf(lxResults.size, hwBest.size)
+            for (i in 0 until maxLen) {
+                if (i < hwBest.size && seen.add(hwBest[i].key)) results.add(hwBest[i])
+                if (i < lxResults.size && seen.add(lxResults[i].key)) results.add(lxResults[i])
+            }
+            hwCandidates.drop(3).forEach { cand -> if (seen.add(cand.key)) results.add(cand) }
+        }
+
         val missingCovers = results.filter { it.coverUrl.isEmpty() }.take(12)
         if (missingCovers.isNotEmpty()) {
             val covers = fetchSongCovers(missingCovers)
@@ -475,7 +622,7 @@ class LxEngine(private val host: LxHost) {
     }
 
     suspend fun resolveIdentity(song: Song): Song {
-        if (song.source != "qishui" && song.source != "mg") return song
+        if (song.source != "qishui" && song.source != "mg" && song.source != "hw" && song.source != "huawei") return song
         val supported = host.supportedSources("musicUrl").ifEmpty { listOf("wy", "tx", "kg", "kw") }
         val input = song.toJson().put("matchSources", org.json.JSONArray(supported))
         return runCatching {

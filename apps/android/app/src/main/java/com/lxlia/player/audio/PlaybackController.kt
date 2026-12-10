@@ -47,6 +47,42 @@ object PlaybackController {
     val isDurationGatePending: Boolean get() = pendingDurationGatePlay
     val autoPlayDesired: Boolean get() = autoPlay
     val isFadingOut: Boolean get() = ppFadeDirection == "out"
+    @Volatile private var seamlessSwitchPending: Boolean = false
+
+    /** 切歌/自动切歌/试听兜底/AI 混音期间保持系统媒体会话为 PLAYING，杜绝实况窗与灵动岛切歌闪退。 */
+    val isSeamlessTransition: Boolean
+        get() = !isFadingOut && (
+            autoMixActive ||
+                (autoPlay && (isResolvingTrack || pendingDurationGatePlay || previewRecovering || seamlessSwitchPending))
+            )
+
+    var isSleepStopAtEnd: (() -> Boolean)? = null
+    var isRoamActive: (() -> Boolean)? = null
+
+    internal fun willAutoAdvanceOnEnd(): Boolean {
+        if (!autoPlay || isFadingOut) return false
+        if (isSleepStopAtEnd?.invoke() == true) return false
+        if (autoMixActive || previewRecovering) return true
+        if (isRoamActive?.invoke() == true) return true
+        if (mode == "单曲循环") return true
+        if (queue.isEmpty() || current == null) return false
+        val index = queue.indexOfFirst { it.key == current?.key }.coerceAtLeast(0)
+        if (mode == "顺序播放" && index >= queue.lastIndex) return false
+        return true
+    }
+
+    internal fun markSeamlessSwitchPending() {
+        if (autoPlay && !isFadingOut) {
+            seamlessSwitchPending = true
+        }
+    }
+
+    fun clearSeamlessSwitch() {
+        if (seamlessSwitchPending) {
+            seamlessSwitchPending = false
+            onSessionStateRefresh?.invoke()
+        }
+    }
 
     /** 确保 PlaybackService 处于启动态（避免进程回收或解绑后后台播控/灵动岛丢失）。 */
     fun ensureServiceStarted() {
@@ -443,10 +479,21 @@ object PlaybackController {
         fxProcessor.updateConfig(config)
         secondaryFxProcessor.updateConfig(config)
         main.post {
-            if (spatialChanged) {
-                player?.setAudioAttributes(musicAudioAttributes(), /* handleAudioFocus = */ !mixWithOthers)
+            val p = player
+            if (spatialChanged && p != null) {
+                val shouldKeepPlaying = p.playWhenReady || playing
+                runCatching {
+                    p.setAudioAttributes(musicAudioAttributes(), /* handleAudioFocus = */ !mixWithOthers)
+                    if (ppFadeDirection.isEmpty() && !autoMixActive) {
+                        p.volume = 1f
+                    }
+                    if (shouldKeepPlaying && !p.playWhenReady && p.playbackState != Player.STATE_ENDED && p.playbackState != Player.STATE_IDLE) {
+                        p.playWhenReady = true
+                        p.play()
+                    }
+                }
             }
-            player?.audioSessionId?.takeIf { it > 0 }?.let { primaryFx.attach(it, config) }
+            p?.audioSessionId?.takeIf { it > 0 }?.let { primaryFx.attach(it, config) }
             secondaryPlayer?.audioSessionId?.takeIf { it > 0 }?.let { secondaryFx.attach(it, config) }
         }
     }
@@ -520,6 +567,8 @@ object PlaybackController {
 
     /** 解析播放地址；由引擎注入，包含全源并行竞速与跨平台兜底。 */
     var urlResolver: (suspend (Song) -> String)? = null
+    /** 带通道锁定的地址解析器（用于播放页切音质时留在当前通道）。 */
+    var pinnedUrlResolver: (suspend (Song, String) -> String)? = null
     /** 运行时检测到 30s/60s VIP 试听或时长不符串歌时的无感全源/跨平台重解析器。 */
     var previewFallbackResolver: (suspend (song: Song, attempt: Int, excludeSourceIds: List<String>, excludeUrls: List<String>) -> String)? = null
     var currentResolvedSourceIdProvider: (() -> String)? = null
@@ -547,8 +596,42 @@ object PlaybackController {
     private var playToken = 0
     private var retriedSongKey = ""
     private var consecutiveAutoSkipCount = 0
+    private var consecutiveMismatchSkips = 0
     @Volatile
     private var isResolvingTrack = false
+
+    private fun handleMismatchExhausted(mismatch: String, token: Int) {
+        if (token != playToken) return
+        pendingDurationGatePlay = false
+        player?.playWhenReady = false
+        player?.pause()
+        val canAutoNext = autoPlay &&
+            mode != "单曲循环" &&
+            (isRoamActive?.invoke() == true || queue.size > 1) &&
+            consecutiveMismatchSkips < 5
+        if (canAutoNext) {
+            consecutiveMismatchSkips++
+            seamlessSwitchPending = true
+            onPreviewRecovered?.invoke(
+                if (mismatch == "wrong") "当前歌曲音源曲目不符，已自动切换下一首"
+                else "当前歌曲暂无完整音源，已自动切换下一首"
+            )
+            main.postDelayed({
+                if (token == playToken) {
+                    advance(1, completed = false, fromAutoAdvance = true)
+                }
+            }, 260L)
+            return
+        }
+        seamlessSwitchPending = false
+        playing = false
+        emitState("paused")
+        onSessionStateRefresh?.invoke()
+        onPreviewRecovered?.invoke(
+            if (mismatch == "wrong") "检测到音源返回曲目与原曲不符，已拦截，请切换音源或平台"
+            else "检测到试听片段且暂无可用完整音源，已停止"
+        )
+    }
 
     private fun friendlyError(raw: String?): String {
         val msg = raw?.trim().orEmpty()
@@ -673,33 +756,28 @@ object PlaybackController {
                         val realDur = exoPlayer.duration
                         val mismatch = classifyStreamDurationMismatch(activeSong, realDur)
                         if (activeSong != null && mismatch != "ok") {
-                            pendingDurationGatePlay = false
-                            exoPlayer.playWhenReady = false
-                            exoPlayer.pause()
-                            val stopExhausted: () -> Unit = {
-                                main.post {
-                                    player?.playWhenReady = false
-                                    player?.pause()
-                                    playing = false
-                                    emitState("paused")
-                                    onPreviewRecovered?.invoke(
-                                        if (mismatch == "wrong") "检测到音源返回曲目与原曲不符，已拦截，请切换音源或平台"
-                                        else "检测到试听片段且暂无可用完整音源，已停止"
-                                    )
-                                }
+                            val activeToken = playToken
+                            val started = triggerVipPreviewRecovery(activeSong, 0L, mismatch) {
+                                main.post { handleMismatchExhausted(mismatch, activeToken) }
                             }
-                            val started = triggerVipPreviewRecovery(activeSong, 0L, mismatch, stopExhausted)
-                            if (!started && !previewRecovering) {
-                                stopExhausted()
+                            if (started) {
+                                // 先保持 previewRecovering = true 再暂停旧试听流，避免系统灵动岛在兜底切源期间瞬退。
+                                pendingDurationGatePlay = false
+                                exoPlayer.playWhenReady = false
+                                exoPlayer.pause()
+                            } else {
+                                handleMismatchExhausted(mismatch, activeToken)
                             }
                             return
                         }
                         resolvedDuration()
                         if (pendingDurationGatePlay) {
-                            pendingDurationGatePlay = false
                             if (autoPlay && playPauseFadeEnabled) startFadeIn(exoPlayer, 680L, 0.01f) else exoPlayer.volume = 1f
                             exoPlayer.playWhenReady = autoPlay
+                            pendingDurationGatePlay = false
                             onSessionStateRefresh?.invoke()
+                        } else if (exoPlayer.playWhenReady && ppFadeDirection.isEmpty() && !autoMixActive && exoPlayer.volume < 0.05f) {
+                            runCatching { exoPlayer.volume = 1f }
                         }
                         if (startPosition > 200L) {
                             val safeDur = maxOf(
@@ -733,7 +811,10 @@ object PlaybackController {
                             emitTime(readyPos)
                         }
                     }
-                    Player.STATE_ENDED -> handleCompleted()
+                    Player.STATE_ENDED -> {
+                        if (willAutoAdvanceOnEnd()) seamlessSwitchPending = true
+                        handleCompleted()
+                    }
                     Player.STATE_IDLE -> Unit
                 }
             }
@@ -741,12 +822,21 @@ object PlaybackController {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (isResolvingTrack) return
                 if (isPlaying && ppFadeDirection == "out") return
+                if (isPlaying) {
+                    seamlessSwitchPending = false
+                    consecutiveAutoSkipCount = 0
+                    consecutiveMismatchSkips = 0
+                    if (ppFadeDirection.isEmpty() && !autoMixActive && exoPlayer.volume < 0.05f) {
+                        runCatching { exoPlayer.volume = 1f }
+                    }
+                }
                 playing = isPlaying
-                if (isPlaying) consecutiveAutoSkipCount = 0
                 emitState(if (isPlaying) "playing" else "paused")
                 if (isPlaying) startTicker() else stopTicker()
                 syncBluetoothCarLyric(force = true)
-                onSessionStateRefresh?.invoke()
+                if (isPlaying || !isSeamlessTransition) {
+                    onSessionStateRefresh?.invoke()
+                }
             }
 
             override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
@@ -799,6 +889,7 @@ object PlaybackController {
                 val fallback = fallbackUrlResolver
                 if (failedSong != null && localPath == null && fallback != null && retriedSongKey != failedSong.key) {
                     retriedSongKey = failedSong.key
+                    isResolvingTrack = true
                     val token = playToken
                     resolveJob?.cancel()
                     resolveJob = scope.launch {
@@ -808,14 +899,19 @@ object PlaybackController {
                             prepareUrl(nextUrl, failedSong, token)
                         } catch (_: Throwable) {
                             if (token != playToken) return@launch
+                            isResolvingTrack = false
+                            seamlessSwitchPending = false
                             playing = false
                             emitState("paused")
+                            onSessionStateRefresh?.invoke()
                         }
                     }
                     return
                 }
+                seamlessSwitchPending = false
                 playing = false
                 emitState("paused")
+                onSessionStateRefresh?.invoke()
             }
         })
         main.post {
@@ -1125,7 +1221,7 @@ object PlaybackController {
     }
 
     /** 用户从某个列表点歌：整表成为队列，当前项起播。 */
-    fun playFromList(songs: List<Song>, index: Int, startMs: Long = 0, autoPlay: Boolean = true, fromAutoAdvance: Boolean = false) {
+    fun playFromList(songs: List<Song>, index: Int, startMs: Long = 0, autoPlay: Boolean = true, fromAutoAdvance: Boolean = false, preferredBucket: String = "") {
         if (songs.isEmpty()) return
         val safeIndex = index.coerceIn(0, songs.lastIndex)
         val sameQueue = songs.size == queue.size && songs.indices.all { songs[it].key == queue[it].key }
@@ -1133,7 +1229,7 @@ object PlaybackController {
         queue = songs.toList()
         currentIndex = safeIndex
         upNextKeys.removeAll { it == queue[safeIndex].key }
-        internalPlay(queue[safeIndex], startMs, autoPlay, fromAutoAdvance)
+        internalPlay(queue[safeIndex], startMs, autoPlay, fromAutoAdvance, preferredBucket)
     }
 
     fun playSingle(song: Song, startMs: Long = 0, autoPlay: Boolean = true) {
@@ -1143,9 +1239,12 @@ object PlaybackController {
         internalPlay(song, startMs, autoPlay, false)
     }
 
-    private fun internalPlay(song: Song, startMs: Long, autoPlay: Boolean, fromAutoAdvance: Boolean = false) {
+    private fun internalPlay(song: Song, startMs: Long, autoPlay: Boolean, fromAutoAdvance: Boolean = false, preferredBucket: String = "") {
         ensureServiceStarted()
-        if (!fromAutoAdvance) consecutiveAutoSkipCount = 0
+        if (!fromAutoAdvance) {
+            consecutiveAutoSkipCount = 0
+            consecutiveMismatchSkips = 0
+        }
         interruptedByCall = false
         lastInterruptResumeAt = 0L
         callResumeJob?.cancel()
@@ -1172,6 +1271,7 @@ object PlaybackController {
         resolveJob?.cancel()
         stopTicker()
         isResolvingTrack = true
+        seamlessSwitchPending = false
         if (retriedSongKey != song.key) retriedSongKey = ""
         this.autoPlay = autoPlay
         startPosition = startMs.coerceAtLeast(0)
@@ -1200,8 +1300,9 @@ object PlaybackController {
             return
         }
         localPath = null
+        val pinned = pinnedUrlResolver
         val resolver = urlResolver
-        if (resolver == null) {
+        if (pinned == null && resolver == null) {
             isResolvingTrack = false
             onError?.invoke("当前音源服务未就绪")
             onSessionStateRefresh?.invoke()
@@ -1210,13 +1311,19 @@ object PlaybackController {
         resolveJob = scope.launch {
             try {
                 val url = try {
-                    withContext(Dispatchers.IO) { resolver(song) }
+                    withContext(Dispatchers.IO) {
+                        if (preferredBucket.isNotEmpty() && pinned != null) pinned(song, preferredBucket)
+                        else resolver?.invoke(song) ?: pinned!!.invoke(song, preferredBucket)
+                    }
                 } catch (firstError: Throwable) {
                     if (token != playToken) return@launch
                     if (!fromAutoAdvance) {
                         delay(450L)
                         if (token != playToken) return@launch
-                        withContext(Dispatchers.IO) { fallbackUrlResolver?.invoke(song) ?: resolver(song) }
+                        withContext(Dispatchers.IO) {
+                            if (preferredBucket.isNotEmpty() && pinned != null) pinned(song, preferredBucket)
+                            else fallbackUrlResolver?.invoke(song) ?: resolver?.invoke(song) ?: pinned!!.invoke(song, preferredBucket)
+                        }
                     } else {
                         throw firstError
                     }
@@ -1225,6 +1332,10 @@ object PlaybackController {
                 prepareUrl(url, song, token)
             } catch (error: Throwable) {
                 if (token != playToken) return@launch
+                val willAutoSkip = fromAutoAdvance && autoPlay && queue.size > 1 && consecutiveAutoSkipCount < 2
+                if (willAutoSkip) {
+                    seamlessSwitchPending = true
+                }
                 isResolvingTrack = false
                 currentUrl = ""
                 runCatching {
@@ -1234,10 +1345,10 @@ object PlaybackController {
                 playing = false
                 emitState("paused")
                 onError?.invoke(friendlyError(error.message))
-                onSessionStateRefresh?.invoke()
-                // 仅在播完自动切下一首遇到失效曲目时允许有界静默跳过（最多 2 首）；
-                // 用户手动点播或重启后点击播放绝不擅自连跳多首歌曲。
-                if (fromAutoAdvance && autoPlay && queue.size > 1 && consecutiveAutoSkipCount < 2) {
+                if (!willAutoSkip) {
+                    seamlessSwitchPending = false
+                    onSessionStateRefresh?.invoke()
+                } else {
                     consecutiveAutoSkipCount++
                     main.postDelayed({ if (token == playToken) advance(1, completed = false, fromAutoAdvance = true) }, 220L)
                 }
@@ -1254,12 +1365,12 @@ object PlaybackController {
                 main.postDelayed({ prepareUrl(url, song, token, attempt + 1) }, 100)
             } else {
                 isResolvingTrack = false
+                seamlessSwitchPending = false
                 onError?.invoke("播放器服务未就绪，请重试")
                 onSessionStateRefresh?.invoke()
             }
             return
         }
-        isResolvingTrack = false
         currentUrl = url
         onSourceReady?.invoke(song, currentUrl)
         prefetchArtworkFor(song)
@@ -1269,9 +1380,11 @@ object PlaybackController {
             .setMediaId(song.key)
             .setMediaMetadata(metadata)
             .build()
-        if (startPosition > 200L) exoPlayer.setMediaItem(item, startPosition) else exoPlayer.setMediaItem(item)
+        // 必须先置 pendingDurationGatePlay 再清 isResolvingTrack，防止 setMediaItem/prepare 间隙漏出 PAUSED 导致灵动岛闪退。
         pendingDurationGatePlay = autoPlay
         exoPlayer.playWhenReady = false
+        isResolvingTrack = false
+        if (startPosition > 200L) exoPlayer.setMediaItem(item, startPosition) else exoPlayer.setMediaItem(item)
         exoPlayer.prepare()
         onSessionStateRefresh?.invoke()
     }
@@ -1284,12 +1397,12 @@ object PlaybackController {
                 main.postDelayed({ prepareLocal(path, song, token, attempt + 1) }, 100)
             } else {
                 isResolvingTrack = false
+                seamlessSwitchPending = false
                 onError?.invoke("播放器服务未就绪，请重试")
                 onSessionStateRefresh?.invoke()
             }
             return
         }
-        isResolvingTrack = false
         currentUrl = "file://$path"
         onSourceReady?.invoke(song, currentUrl)
         prefetchArtworkFor(song)
@@ -1299,15 +1412,19 @@ object PlaybackController {
             .setMediaId(song.key)
             .setMediaMetadata(metadata)
             .build()
-        if (startPosition > 200L) exoPlayer.setMediaItem(item, startPosition) else exoPlayer.setMediaItem(item)
         pendingDurationGatePlay = autoPlay
         exoPlayer.playWhenReady = false
+        isResolvingTrack = false
+        if (startPosition > 200L) exoPlayer.setMediaItem(item, startPosition) else exoPlayer.setMediaItem(item)
         exoPlayer.prepare()
         onSessionStateRefresh?.invoke()
     }
 
     fun pause(fromSession: Boolean = false) {
+        seamlessSwitchPending = false
         pendingDurationGatePlay = false
+        previewRecovering = false
+        isResolvingTrack = false
         cancelActiveCrossfade()
         cancelFade()
         // 仅在系统明确处于来电/通话音频模式时将车机/系统暂停识别为通话中断，避免车机导航/HFP 提示音误触发自动续播。
@@ -1472,16 +1589,28 @@ object PlaybackController {
 
     /** 与鸿蒙 advance 同规则：顺序播放到末尾停止，单曲循环原地重播，随机复用已预选的下一首以与过渡对齐。 */
     fun advance(step: Int, completed: Boolean = false, fromAutoAdvance: Boolean = false) {
-        if (onRoamAdvance?.invoke(step, completed) == true) return
-        if (queue.isEmpty() || current == null) return
+        val roamHook = onRoamAdvance
+        if (roamHook != null) {
+            val wasEngaged = playing || autoPlay || completed
+            if (wasEngaged) seamlessSwitchPending = true
+            if (roamHook.invoke(step, completed)) return
+            seamlessSwitchPending = false
+        }
+        if (queue.isEmpty() || current == null) {
+            clearSeamlessSwitch()
+            return
+        }
         val index = queue.indexOfFirst { it.key == current?.key }.coerceAtLeast(0)
         if (completed && mode == "顺序播放" && index >= queue.lastIndex) {
+            seamlessSwitchPending = false
             playing = false
             emitState("paused")
+            onSessionStateRefresh?.invoke()
             return
         }
         if (completed && mode == "单曲循环") {
             autoPlay = true
+            seamlessSwitchPending = true
             player?.seekTo(0)
             player?.play()
             return
@@ -1519,7 +1648,7 @@ object PlaybackController {
             return "preview"
         }
         val metaDur = song.durationMs
-        if (metaDur >= 45_000L && kotlin.math.abs(realDur - metaDur) > 8_000L) {
+        if (metaDur >= 45_000L && kotlin.math.abs(realDur - metaDur) > 15_000L) {
             return "wrong"
         }
         return "ok"
@@ -1560,6 +1689,8 @@ object PlaybackController {
                 val exoPlayer = player
                 if (exoPlayer != null && !altUrl.isNullOrEmpty() && altUrl !in previewBadUrls) {
                     currentUrl = altUrl
+                    pendingDurationGatePlay = true
+                    exoPlayer.playWhenReady = false
                     previewRecovering = false
                     onSourceReady?.invoke(song, altUrl)
                     val item = MediaItem.Builder()
@@ -1572,8 +1703,6 @@ object PlaybackController {
                     } else {
                         exoPlayer.setMediaItem(item)
                     }
-                    pendingDurationGatePlay = true
-                    exoPlayer.playWhenReady = false
                     exoPlayer.prepare()
                     return@launch
                 }
@@ -1778,18 +1907,27 @@ object PlaybackController {
         lyricLines = lines
         lyricOffset = offset
         lastCarLyricText = ""
-        DesktopLyricsOverlay.updateLyrics(lines, translationLines, offset)
+        DesktopLyricsOverlay.updateLyrics(lines, rawTranslationLines, rawRomajiLines, offset)
         main.post { syncBluetoothCarLyric(force = true) }
     }
 
     fun setTranslationLines(lines: List<LyricLine>) {
         translationLines = lines
-        DesktopLyricsOverlay.updateTranslations(lines)
+    }
+
+    fun setAuxLyrics(translations: List<LyricLine>, romajis: List<LyricLine>) {
+        rawTranslationLines = translations
+        rawRomajiLines = romajis
+        DesktopLyricsOverlay.updateAuxLyrics(translations, romajis)
     }
 
     var lyricLines: List<LyricLine> = emptyList()
         private set
     var translationLines: List<LyricLine> = emptyList()
+        private set
+    var rawTranslationLines: List<LyricLine> = emptyList()
+        private set
+    var rawRomajiLines: List<LyricLine> = emptyList()
         private set
     var lyricOffset: Long = 0
         private set

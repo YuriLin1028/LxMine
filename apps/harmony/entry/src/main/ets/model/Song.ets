@@ -14,6 +14,7 @@ export interface Song {
   coverUrl: string;
   strMediaMid?: string;
   songId?: string;
+  mixSongId?: string;
 }
 
 export interface KuwoSearchResult {

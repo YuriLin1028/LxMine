@@ -25,6 +25,19 @@ type MonetPortraitImageProps = {
  * and a URL that never decodes at all (a revoked blob, the failure this component was originally
  * written for) leaves the previous cover up rather than punching a hole.
  */
+function unwrapProxyCoverUrl(raw: string): string {
+    try {
+        const parsed = new URL(raw, typeof location !== 'undefined' ? location.href : 'http://localhost');
+        if (parsed.pathname === '/api/cover') {
+            const inner = parsed.searchParams.get('url');
+            if (inner && /^https?:\/\//i.test(inner)) return inner;
+        }
+    } catch {
+        // ignore invalid URL
+    }
+    return '';
+}
+
 const MonetPortraitImage: React.FC<MonetPortraitImageProps> = ({ src, fadeMs = MONET_PORTRAIT_FADE_MS }) => {
     const [layers, setLayers] = useState<MonetPortraitLayer[]>([]);
     const layerKeyRef = useRef(0);
@@ -34,25 +47,45 @@ const MonetPortraitImage: React.FC<MonetPortraitImageProps> = ({ src, fadeMs = M
             return undefined;
         }
         let cancelled = false;
-        const stack = () => {
-            if (cancelled) return;
+        let committed = false;
+        const commitSrc = (finalSrc: string) => {
+            if (cancelled || committed || !finalSrc) return;
+            committed = true;
             layerKeyRef.current += 1;
             const key = `monet-portrait-${layerKeyRef.current}`;
-            setLayers(current => pushMonetPortraitLayer(current, src, key));
+            setLayers(current => pushMonetPortraitLayer(current, finalSrc, key));
         };
 
-        // Decoded on a detached element so the frame keeps showing the old cover until this one can
-        // be painted whole. The rendered <img> below then hits the same decoded entry.
+        const directFallback = unwrapProxyCoverUrl(src);
         const loader = new Image();
         loader.decoding = 'async';
+        loader.onload = () => commitSrc(src);
+        loader.onerror = () => {
+            if (cancelled || committed) return;
+            if (directFallback && directFallback !== src) {
+                const fb = new Image();
+                fb.decoding = 'async';
+                fb.onload = () => commitSrc(directFallback);
+                fb.onerror = () => commitSrc(directFallback);
+                fb.src = directFallback;
+            } else {
+                commitSrc(src);
+            }
+        };
         loader.src = src;
-        if (typeof loader.decode === 'function') {
-            // A rejection is a cover that cannot be shown - a dead blob URL, a 404, a truncated
-            // body. Swallowed on purpose: the stack is left as it is, which keeps the cover that is
-            // already on screen rather than fading to an empty frame.
-            loader.decode().then(stack, () => {});
-        } else {
-            loader.onload = stack;
+        if (loader.complete && loader.naturalWidth > 0) {
+            commitSrc(src);
+        } else if (typeof loader.decode === 'function') {
+            // Decode off-screen when supported, but never swallow decode rejections silently:
+            // fall back to onload / direct URL so track switches always update the right cover promptly.
+            loader.decode().then(
+                () => commitSrc(src),
+                () => {
+                    if (!cancelled && !committed && loader.complete && loader.naturalWidth > 0) {
+                        commitSrc(src);
+                    }
+                },
+            );
         }
 
         return () => {
@@ -93,6 +126,14 @@ const MonetPortraitImage: React.FC<MonetPortraitImageProps> = ({ src, fadeMs = M
                     className="absolute inset-0 h-full w-full object-cover"
                     draggable={false}
                     data-monet-portrait-image
+                    onError={(event) => {
+                        const img = event.currentTarget;
+                        const direct = unwrapProxyCoverUrl(layer.src);
+                        if (direct && img.dataset.fallbackApplied !== '1') {
+                            img.dataset.fallbackApplied = '1';
+                            img.src = direct;
+                        }
+                    }}
                 />
             ))}
         </div>

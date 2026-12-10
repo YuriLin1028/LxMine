@@ -40,14 +40,14 @@ const ICONS = {
     `<path d="M6.75 4.5A2.25 2.25 0 0 1 9 6.75v10.5a2.25 2.25 0 1 1-4.5 0V6.75A2.25 2.25 0 0 1 6.75 4.5Zm10.5 0a2.25 2.25 0 0 1 2.25 2.25v10.5a2.25 2.25 0 1 1-4.5 0V6.75a2.25 2.25 0 0 1 2.25-2.25Z"/>`
   ),
 
-  // 6. Transport: Next (sculpted prism + rounded sonic bar)
+  // 6. Transport: Next (sculpted prism + rounded sonic bar, centered at Y=12)
   ic_next: mono(
-    `<path d="M5.2 5.68c0-1.08 1.18-1.74 2.11-1.17l8.22 5.06a1.38 1.38 0 0 1 0 2.34l-8.22 5.06c-.93.57-2.11-.09-2.11-1.17V5.68Zm13.05-.43a1.25 1.25 0 0 1 1.25 1.25v11a1.25 1.25 0 1 1-2.5 0v-11a1.25 1.25 0 0 1 1.25-1.25Z" transform="translate(0 1.25)"/>`
+    `<path d="M4.8 6.84C4.8 5.76 5.98 5.1 6.91 5.67L15.13 10.83A1.38 1.38 0 0 1 15.13 13.17L6.91 18.33C5.98 18.9 4.8 18.24 4.8 17.16V6.84ZM18 5.25A1.2 1.2 0 0 1 19.2 6.45V17.55A1.2 1.2 0 0 1 16.8 17.55V6.45A1.2 1.2 0 0 1 18 5.25Z"/>`
   ),
 
-  // 7. Transport: Previous (rounded sonic bar + sculpted reverse prism)
+  // 7. Transport: Previous (rounded sonic bar + sculpted reverse prism, centered at Y=12)
   ic_previous: mono(
-    `<path d="M5.75 5.25A1.25 1.25 0 0 1 7 6.5v11a1.25 1.25 0 1 1-2.5 0v-11a1.25 1.25 0 0 1 1.25-1.25Zm13.05.43v10.12c0 1.08-1.18 1.74-2.11 1.17l-8.22-5.06a1.38 1.38 0 0 1 0-2.34l8.22-5.06c.93-.57 2.11.09 2.11 1.17Z" transform="translate(0 1.25)"/>`
+    `<path d="M6 5.25A1.2 1.2 0 0 1 7.2 6.45V17.55A1.2 1.2 0 0 1 4.8 17.55V6.45A1.2 1.2 0 0 1 6 5.25ZM19.2 6.84V17.16C19.2 18.24 18.02 18.9 17.09 18.33L8.87 13.17A1.38 1.38 0 0 1 8.87 10.83L17.09 5.67C18.02 5.1 19.2 5.76 19.2 6.84Z"/>`
   ),
 
   // 8. Play Mode: Repeat All (fluid stadium loop with twin directional arrowheads)

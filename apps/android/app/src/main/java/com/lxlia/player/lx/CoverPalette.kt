@@ -21,7 +21,19 @@ class CoverPalette(private val http: okhttp3.OkHttpClient) {
         if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return@withContext EMPTY_COVER_COLORS
         synchronized(cache) { cache[url] }?.let { return@withContext it }
         try {
-            val request = okhttp3.Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 LxMine/1.0").build()
+            val low = url.lowercase()
+            val ref = when {
+                low.contains("126.net") || low.contains("music.163.com") -> "https://music.163.com/"
+                low.contains("gtimg.cn") || low.contains("qq.com") -> "https://y.qq.com/"
+                low.contains("kugou.com") -> "https://www.kugou.com/"
+                low.contains("kuwo.cn") -> "https://www.kuwo.cn/"
+                else -> ""
+            }
+            val reqBuilder = okhttp3.Request.Builder()
+                .url(url)
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36")
+            if (ref.isNotEmpty()) reqBuilder.header("Referer", ref)
+            val request = reqBuilder.build()
             val bytes = http.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return@withContext EMPTY_COVER_COLORS
                 val body = response.body ?: return@withContext EMPTY_COVER_COLORS

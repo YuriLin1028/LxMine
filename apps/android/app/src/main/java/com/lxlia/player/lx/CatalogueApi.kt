@@ -63,7 +63,13 @@ object CatalogueApi {
         onProgress: (List<CatalogueEntity>, Long) -> Unit = { _, _ -> },
     ): CatalogueResult = withContext(Dispatchers.IO) {
         val sources = if (source == SearchSource.ALL) {
-            if (kind == "songlist") listOf("kw", "kg", "wy", "tx") else listOf("wy")
+            when {
+                kind == "songlist" -> listOf("kw", "kg", "wy", "tx")
+                kind == "lyric" -> listOf("wy", "tx")
+                (kind == "album" || kind == "artist") && HuaweiMusicService.isDigestConfigured() -> listOf("wy", "tx", "hw")
+                kind == "album" || kind == "artist" -> listOf("wy", "tx")
+                else -> listOf("wy")
+            }
         } else listOf(source.id)
         val collected = mutableListOf<CatalogueEntity>()
         val progressLock = Mutex()
@@ -80,13 +86,17 @@ object CatalogueApi {
                     while (true) {
                         if (cancelled()) break
                         val result = try {
-                            val params = JSONObject()
-                                .put("source", platform)
-                                .put("type", kind)
-                                .put("query", query)
-                                .put("page", next)
-                                .put("limit", 30)
-                            parse(host.catalogue("search", params.toString()))
+                            if (platform == "hw") {
+                                HuaweiMusicService.searchEntitiesSync(kind, query, next, 30)
+                            } else {
+                                val params = JSONObject()
+                                    .put("source", platform)
+                                    .put("type", kind)
+                                    .put("query", query)
+                                    .put("page", next)
+                                    .put("limit", 30)
+                                parse(host.catalogue("search", params.toString()))
+                            }
                         } catch (error: Throwable) {
                             if (all.isEmpty()) {
                                 failed[index] = true
@@ -134,6 +144,11 @@ object CatalogueApi {
         onProgress: (List<Song>, Long) -> Unit = { _, _ -> },
         cancelled: () -> Boolean = { false },
     ): SearchResult = withContext(Dispatchers.IO) {
+        if (entity.source == "hw" || entity.source == "huawei") {
+            val songs = HuaweiMusicService.entityTracks(entity.id, entity.kind)
+            if (!cancelled()) onProgress(songs, songs.size.toLong())
+            return@withContext SearchResult(items = songs, total = songs.size.toLong())
+        }
         val items = mutableListOf<Song>()
         val seen = mutableSetOf<String>()
         var total = 0L

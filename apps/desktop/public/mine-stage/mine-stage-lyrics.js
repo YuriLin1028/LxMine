@@ -16,34 +16,77 @@
     anchorY(height, normalized = .5) { return height * (Number.isFinite(normalized) ? normalized : .5); },
     stageLines(lines, durationMs) {
       return lines.map((line, index) => {
+        const lineTimeMs = Number(line.timeMs ?? line.time ?? 0) || 0;
+        const lineText = String(line.text || '');
         let offset = 0;
-        const words = (line.words || []).map(word => {
+        const rawWords = Array.isArray(line.words) ? line.words : [];
+        const words = rawWords.map((word, wi) => {
+          const wText = String(word.text || '');
           const c0 = offset;
-          offset += word.text.length;
-          return { text: word.text, t: word.timeMs / 1000, d: Math.max(.06, word.durationMs / 1000), c0, c1: offset };
+          offset += wText.length;
+          const rawStart = Number(word.timeMs ?? word.startTimeMs ?? word.startMs);
+          const wStartMs = Number.isFinite(rawStart) ? rawStart : lineTimeMs;
+          let rawDur = Number(word.durationMs);
+          if (!Number.isFinite(rawDur) || rawDur <= 0) {
+            const rawEnd = Number(word.endTimeMs ?? word.endMs);
+            if (Number.isFinite(rawEnd) && rawEnd > wStartMs) {
+              rawDur = rawEnd - wStartMs;
+            } else if (wi + 1 < rawWords.length) {
+              const nextStart = Number(rawWords[wi + 1].timeMs ?? rawWords[wi + 1].startTimeMs ?? rawWords[wi + 1].startMs);
+              rawDur = Number.isFinite(nextStart) && nextStart > wStartMs ? nextStart - wStartMs : 120;
+            } else {
+              rawDur = 120;
+            }
+          }
+          return { text: wText, t: wStartMs / 1000, d: Math.max(.02, rawDur / 1000), c0, c1: offset };
         });
-        return { t: line.timeMs / 1000, text: line.text, translation: String(line.translation || '').trim(), words, charCount: Array.from(line.text || '').length,
-          duration: Math.max(.1, ((lines[index + 1] ? lines[index + 1].timeMs : durationMs || line.timeMs + 4800) - line.timeMs) / 1000) };
+        const nextLineTimeMs = lines[index + 1] ? (Number(lines[index + 1].timeMs ?? lines[index + 1].time ?? 0) || 0) : 0;
+        return {
+          t: lineTimeMs / 1000,
+          text: lineText,
+          translation: String(line.translation || '').trim(),
+          words,
+          charCount: Array.from(lineText).length,
+          duration: Math.max(.1, ((lines[index + 1] ? nextLineTimeMs : durationMs || lineTimeMs + 4800) - lineTimeMs) / 1000)
+        };
       });
     },
     wordRanges(line, measure) {
       const text = String(line.text || ''), width = Math.max(1, measure(text));
-      return (line.words || []).map(word => {
-        const c0 = Math.max(0, Math.min(text.length, Math.floor(Number(word.c0) || 0)));
-        const c1 = Math.max(c0, Math.min(text.length, Math.ceil(Number(word.c1) || c0)));
-        const p0 = Math.max(0, Math.min(1, measure(text.slice(0, c0)) / width));
-        return { p0, p1: Math.max(p0, Math.min(1, measure(text.slice(0, c1)) / width)) };
+      const words = Array.isArray(line.words) ? line.words : [];
+      if (!words.length) return [];
+      const joined = words.map(w => String(w.text || '')).join('');
+      if (joined === text) {
+        return words.map(word => {
+          const c0 = Math.max(0, Math.min(text.length, Math.floor(Number(word.c0) || 0)));
+          const c1 = Math.max(c0, Math.min(text.length, Math.ceil(Number(word.c1) || c0)));
+          const p0 = Math.max(0, Math.min(1, measure(text.slice(0, c0)) / width));
+          return { p0, p1: Math.max(p0, Math.min(1, measure(text.slice(0, c1)) / width)) };
+        });
+      }
+      // Fallback alignment when words include/omit trimmed whitespace relative to line.text
+      const totalJoinW = Math.max(1, measure(joined));
+      let cursor = 0;
+      return words.map(word => {
+        const wt = String(word.text || '');
+        const p0 = Math.max(0, Math.min(1, measure(joined.slice(0, cursor)) / totalJoinW));
+        cursor += wt.length;
+        const p1 = Math.max(p0, Math.min(1, measure(joined.slice(0, cursor)) / totalJoinW));
+        return { p0, p1 };
       });
     },
     lineProgress(line, next, now, duration, ranges) {
       if (!line) return 0;
       if (line.words?.length && line.charCount > 0) {
         let previous = 0;
+        const totalChars = Math.max(1, line.words[line.words.length - 1]?.c1 || line.charCount);
         for (let i = 0; i < line.words.length; i++) {
-          const word = line.words[i], end = word.t + Math.max(.08, word.d || .24);
+          const word = line.words[i];
+          const dur = Math.max(.02, word.d || .12);
+          const end = word.t + dur;
           if (now < word.t) return previous;
-          const local = Math.max(0, Math.min(1, (now - word.t) / Math.max(.08, end - word.t)));
-          const range = ranges?.[i] || { p0: (word.c0 || 0) / line.charCount, p1: (word.c1 || 0) / line.charCount };
+          const local = Math.max(0, Math.min(1, (now - word.t) / dur));
+          const range = ranges?.[i] || { p0: (word.c0 || 0) / totalChars, p1: (word.c1 || 0) / totalChars };
           previous = Math.max(previous, range.p0 + (range.p1 - range.p0) * local);
           if (now < end) return previous;
         }
@@ -88,14 +131,29 @@
       const chars = text => typeof Intl !== 'undefined' && Intl.Segmenter
         ? Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text), item => item.segment)
         : Array.from(text);
-      const start = Number(line.timeMs) || 0;
-      const end = Math.max(start + 1, Number(next?.timeMs) || Number(duration) || start + 4800);
-      const words = Array.isArray(line.words) && line.words.map(word => word.text).join('') === line.text ? line.words : [];
+      const start = Number(line.timeMs ?? line.time) || 0;
+      const end = Math.max(start + 1, Number(next?.timeMs ?? next?.time) || Number(duration) || start + 4800);
+      const rawWords = Array.isArray(line.words) ? line.words : [];
+      const joinedNoSpace = rawWords.map(word => String(word.text || '')).join('').replace(/\s+/g, '');
+      const lineNoSpace = String(line.text || '').replace(/\s+/g, '');
+      const words = rawWords.length && joinedNoSpace && joinedNoSpace === lineNoSpace ? rawWords : [];
       const parts = words.length ? words : [{ text: line.text, timeMs: start, durationMs: end - start }];
       return parts.flatMap((word, index) => {
         const units = chars(String(word.text || ''));
-        const begin = Number.isFinite(Number(word.timeMs)) ? Number(word.timeMs) : start;
-        const finish = Math.max(begin + 1, Number(word.durationMs) > 0 ? begin + Number(word.durationMs) : Number(parts[index + 1]?.timeMs) || end);
+        if (!units.length) return [];
+        const rawBegin = Number(word.timeMs ?? word.startTimeMs ?? word.startMs);
+        const begin = Number.isFinite(rawBegin) ? rawBegin : start;
+        const rawDur = Number(word.durationMs);
+        const rawEnd = Number(word.endTimeMs ?? word.endMs);
+        const nextBegin = Number(parts[index + 1]?.timeMs ?? parts[index + 1]?.startTimeMs ?? parts[index + 1]?.startMs);
+        const finish = Math.max(
+          begin + 1,
+          Number.isFinite(rawDur) && rawDur > 0
+            ? begin + rawDur
+            : Number.isFinite(rawEnd) && rawEnd > begin
+              ? rawEnd
+              : (Number.isFinite(nextBegin) && nextBegin > begin ? nextBegin : end)
+        );
         return units.map((text, position) => ({ text, start: begin + (finish - begin) * position / units.length, end: begin + (finish - begin) * (position + 1) / units.length }));
       });
     }

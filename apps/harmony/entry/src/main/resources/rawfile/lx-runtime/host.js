@@ -338,9 +338,10 @@ function __lxBuildSongPayload(song, quality, declaredSources) {
   return { source: src, action: 'musicUrl', info: { type: type, musicInfo: musicInfo }, type: type };
 }
 
-function __lxRaceOnce(sources, activeId, song, quality, excludeSet, raceAll, excludeUrlSet) {
+function __lxRaceOnce(sources, activeId, song, quality, excludeSet, raceAll, excludeUrlSet, maxTotalMs) {
   const candidates = sources.filter(function (s) { return s && s.id && s.script && !excludeSet.has(s.id); });
   if (!candidates.length) return Promise.reject(new Error('no_sources'));
+  const deadline = Date.now() + Math.max(2500, Number(maxTotalMs) || 8500);
   const expectedDurationMs = Number(song.durationMs) || 0;
   const trySource = function (src, targetQuality, timeoutMs) {
     return __lxInitPooledSource(src).then(function (entry) {
@@ -384,10 +385,13 @@ function __lxRaceOnce(sources, activeId, song, quality, excludeSet, raceAll, exc
   const qualityChain = __lxBuildQualityChain(quality);
   let attemptChain = Promise.reject(new Error('init'));
   qualityChain.forEach(function (q, idx) {
-    const roundTimeout = idx === 0 ? 7500 : 6000;
     attemptChain = attemptChain.catch(function () {
+      const remain = deadline - Date.now();
+      if (remain < 700) throw new Error('budget_exhausted');
+      const roundTimeout = Math.min(remain, idx === 0 ? 4500 : 3000);
       return runParallel(primaryPool, q, roundTimeout).catch(function () {
-        if (restPool.length) return runParallel(restPool, q, 5500);
+        const remain2 = deadline - Date.now();
+        if (restPool.length && remain2 >= 900) return runParallel(restPool, q, Math.min(remain2, 2500));
         throw new Error('all_failed');
       });
     });
@@ -436,32 +440,36 @@ window.__lxCatalogue = function (id, operation, params) {
         return;
       }
     }
+    const overallDeadline = Date.now() + 11500;
+    const remainBudget = function () { return Math.max(0, overallDeadline - Date.now()); };
     const tryCrossPlatform = function () {
-      const io = __lxMakeIo(6500);
+      if (remainBudget() < 1500) return Promise.reject(new Error('暂未找到可用完整音源'));
+      const io = __lxMakeIo(Math.min(4500, remainBudget()));
       const orig = String(song.source || '');
       const origDur = Number(song.durationMs || 0) || 0;
-      const isVirtualPlatform = !orig || orig === 'qishui' || orig === 'mg';
+      const isVirtualPlatform = !orig || orig === 'qishui' || orig === 'mg' || orig === 'hw' || orig === 'huawei';
       const altSources = ['wy', 'tx', 'kg', 'kw'].filter(function (p) { return isVirtualPlatform || p !== orig; });
       return window.LxPlaylists.searchPlatformCandidates(song, io, altSources, 6).then(function (cands) {
         const list = Array.isArray(cands) ? cands : [];
-        if (!list.length) throw new Error('暂未找到可用完整音源');
+        if (!list.length || remainBudget() < 1200) throw new Error('暂未找到可用完整音源');
         const validStrict = list.filter(function (c) {
           if (origDur > 0) {
             return c.durationMs > 0 && Math.abs(c.durationMs - origDur) <= 5500;
           }
           return true;
         });
-        const tierA = (origDur > 0 ? validStrict.filter(function (c) { return Math.abs(c.durationMs - origDur) <= 3000; }) : validStrict).slice(0, 4);
-        const tierB = (origDur > 0 ? validStrict.filter(function (c) { return Math.abs(c.durationMs - origDur) > 3000; }) : []).slice(0, 3);
+        const tierA = (origDur > 0 ? validStrict.filter(function (c) { return Math.abs(c.durationMs - origDur) <= 3000; }) : validStrict).slice(0, 3);
+        const tierB = (origDur > 0 ? validStrict.filter(function (c) { return Math.abs(c.durationMs - origDur) > 3000; }) : []).slice(0, 2);
         const usedKeys = new Set(tierA.concat(tierB).map(function (c) { return c.source + ':' + c.id; }));
-        const tierC = list.filter(function (c) { return !usedKeys.has(c.source + ':' + c.id); }).slice(0, 4);
+        const tierC = list.filter(function (c) { return !usedKeys.has(c.source + ':' + c.id); }).slice(0, 2);
         const raceGroup = function (group) {
-          if (!group.length) return Promise.reject(new Error('empty_tier'));
+          if (!group.length || remainBudget() < 1200) return Promise.reject(new Error('empty_tier'));
+          const tierBudget = Math.min(4200, remainBudget());
           return new Promise(function (resolve, reject) {
             let remaining = group.length;
             let done = false;
             group.forEach(function (cand) {
-              __lxRaceOnce(sources, activeId, cand, quality, excludeSet, true, excludeUrlSet).then(function (hit) {
+              __lxRaceOnce(sources, activeId, cand, quality, excludeSet, true, excludeUrlSet, tierBudget).then(function (hit) {
                 if (!done && hit && hit.url) {
                   done = true;
                   hit.switchedPlatform = cand.source;
@@ -487,13 +495,15 @@ window.__lxCatalogue = function (id, operation, params) {
         });
       });
     };
-    const skipDirect = preferCross || !song.source || song.source === 'qishui' || song.source === 'mg';
+    const skipDirect = preferCross || !song.source || song.source === 'qishui' || song.source === 'mg' || song.source === 'hw' || song.source === 'huawei';
     const flow = skipDirect
       ? tryCrossPlatform().catch(function () {
-          if (!song.source || song.source === 'qishui') throw new Error('暂未找到可用完整音源');
-          return __lxRaceOnce(sources, activeId, song, quality, excludeSet, true, excludeUrlSet);
+          if (!song.source || song.source === 'qishui' || song.source === 'hw' || song.source === 'huawei' || remainBudget() < 1500) {
+            throw new Error('暂未找到可用完整音源');
+          }
+          return __lxRaceOnce(sources, activeId, song, quality, excludeSet, true, excludeUrlSet, Math.min(4200, remainBudget()));
         })
-      : __lxRaceOnce(sources, activeId, song, quality, excludeSet, raceAll, excludeUrlSet)
+      : __lxRaceOnce(sources, activeId, song, quality, excludeSet, raceAll, excludeUrlSet, Math.min(7200, remainBudget()))
           .catch(tryCrossPlatform);
     if (canDedupe) {
       __lxUrlInflight.set(cacheKey, flow);

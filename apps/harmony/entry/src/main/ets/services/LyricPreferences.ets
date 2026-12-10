@@ -25,7 +25,7 @@ export function lyricPreferences(json: string = '{}'): LyricPreferences {
     primary = '#7DD3FC';
     if (secondary.toLowerCase() === '#8fb2a6') secondary = '#A5B4FC';
   }
-  return { colorMode, primary, secondary, showTranslation: value.showTranslation !== false, showRomaji: value.showRomaji === true, scale, lineSpacing, maxLines };
+  return { colorMode, primary, secondary, showTranslation: value.showTranslation !== false, showRomaji: value.showRomaji !== false, scale, lineSpacing, maxLines };
 }
 export function lyricPrimary(value: LyricPreferences, cover: CoverColors): string { return value.colorMode.startsWith('custom') ? value.primary : cover.first; }
 export function lyricSecondary(value: LyricPreferences, cover: CoverColors): string { return value.colorMode.endsWith('gradient') ? (value.colorMode.startsWith('custom') ? value.secondary : cover.last) : lyricPrimary(value, cover); }

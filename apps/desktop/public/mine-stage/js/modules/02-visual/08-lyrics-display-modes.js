@@ -306,8 +306,8 @@ function lyricPrimaryVirtualPrefixKey() {
   var transLen = lyricsTranslationLines ? lyricsTranslationLines.length : 0;
   var first = linesLen ? lyricsLines[0] : null;
   var last = linesLen ? lyricsLines[linesLen - 1] : null;
-  var firstT = first && first.translation ? String(first.translation).slice(0, 12) : '';
-  var lastT = last && last.translation ? String(last.translation).slice(0, 12) : '';
+  var firstT = first && first.translation ? String(first.translation) : '';
+  var lastT = last && last.translation ? String(last.translation) : '';
   var m = _lyricPrefixKeyMemo;
   if (m.transActive === transActive && m.wrapBucket === wrapBucket && m.gap === gap &&
       m.scale === scale && m.spread === spread && m.linesRef === lyricsLines &&

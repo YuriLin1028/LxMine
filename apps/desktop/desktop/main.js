@@ -3935,11 +3935,11 @@ function readDesktopLyricsBounds() {
     const y = Number(value && value.y);
     const width = Number(value && value.width);
     const height = Number(value && value.height);
-    if (![x, y, width, height].every(Number.isFinite) || width < 320 || height < 180) return null;
-    // One-time migration of the old oversized interaction frame. Subsequent
-    // user resizing is retained without imposing the default dimensions.
-    const nextWidth = value.layoutVersion === 2 ? width : Math.min(width, 760);
-    const nextHeight = value.layoutVersion === 2 ? height : Math.min(height, 280);
+    if (![x, y, width, height].every(Number.isFinite) || width < 260 || height < 72) return null;
+    // One-time migration from legacy oversized frames to compact lx-music-desktop style box.
+    // Subsequent user resizing (layoutVersion === 3) is retained verbatim.
+    const nextWidth = value.layoutVersion === 3 ? width : Math.min(width, 640);
+    const nextHeight = value.layoutVersion === 3 ? height : Math.min(height, 184);
     return { x: Math.round(x + (width - nextWidth) / 2), y: Math.round(y + (height - nextHeight) / 2), width: Math.round(nextWidth), height: Math.round(nextHeight) };
   } catch (_) {
     return null;
@@ -3957,7 +3957,7 @@ function writeDesktopLyricsBounds() {
   try {
     const file = desktopLyricsBoundsPath();
     const temp = file + '.tmp';
-    fs.writeFileSync(temp, JSON.stringify({ ...desktopLyricsUserBounds, layoutVersion: 2 }) + '\n');
+    fs.writeFileSync(temp, JSON.stringify({ ...desktopLyricsUserBounds, layoutVersion: 3 }) + '\n');
     fs.renameSync(temp, file);
   } catch (error) {
     console.warn('[DesktopLyrics] bounds save failed:', error.message || error);
@@ -3997,10 +3997,10 @@ function desktopLyricsDefaultBounds(payload = desktopLyricsState) {
   const display = desktopLyricsUserBounds
     ? screen.getDisplayMatching(desktopLyricsUserBounds)
     : screen.getPrimaryDisplay();
-  const bounds = display.bounds;
-  const yRatio = clampNumber(payload.y, 0.08, 0.92, 0.76);
-  const width = Math.round(Math.min(760, bounds.width - 96));
-  const height = Math.round(Math.min(280, bounds.height - 96));
+  const bounds = display.workArea || display.bounds;
+  const yRatio = clampNumber(payload.y, 0.08, 0.92, 0.80);
+  const width = Math.round(Math.min(640, bounds.width - 96));
+  const height = Math.round(Math.min(184, bounds.height - 96));
   return {
     x: Math.round(bounds.x + (bounds.width - width) / 2),
     y: Math.round(bounds.y + bounds.height * yRatio - height / 2),
@@ -4011,11 +4011,11 @@ function desktopLyricsDefaultBounds(payload = desktopLyricsState) {
 
 function constrainDesktopLyricsBounds(bounds) {
   const display = screen.getDisplayMatching(bounds);
-  const area = display.bounds;
+  const area = display.workArea || display.bounds;
   const next = {
     ...bounds,
-    width: Math.round(Math.min(Math.max(320, bounds.width), area.width)),
-    height: Math.round(Math.min(Math.max(180, bounds.height), area.height)),
+    width: Math.round(Math.min(Math.max(260, bounds.width), area.width)),
+    height: Math.round(Math.min(Math.max(72, bounds.height), area.height)),
   };
   const maxX = area.x + Math.max(0, area.width - next.width);
   const maxY = area.y + Math.max(0, area.height - next.height);
@@ -4028,8 +4028,8 @@ function getCanonicalDesktopLyricsBounds() {
   if (desktopLyricsLogicalBounds
     && Number.isFinite(desktopLyricsLogicalBounds.x)
     && Number.isFinite(desktopLyricsLogicalBounds.y)
-    && desktopLyricsLogicalBounds.width >= 320
-    && desktopLyricsLogicalBounds.height >= 180) {
+    && desktopLyricsLogicalBounds.width >= 260
+    && desktopLyricsLogicalBounds.height >= 72) {
     return { ...desktopLyricsLogicalBounds };
   }
   const source = desktopLyricsUserBounds
@@ -4038,8 +4038,8 @@ function getCanonicalDesktopLyricsBounds() {
   desktopLyricsLogicalBounds = {
     x: Math.round(Number(source.x) || 0),
     y: Math.round(Number(source.y) || 0),
-    width: Math.max(320, Math.round(Number(source.width) || 320)),
-    height: Math.max(180, Math.round(Number(source.height) || 180)),
+    width: Math.max(260, Math.round(Number(source.width) || 260)),
+    height: Math.max(72, Math.round(Number(source.height) || 72)),
   };
   return { ...desktopLyricsLogicalBounds };
 }
@@ -4050,8 +4050,8 @@ function applyCanonicalDesktopLyricsBounds(bounds, options = {}) {
   const raw = {
     x: Math.round(Number(bounds && bounds.x) || 0),
     y: Math.round(Number(bounds && bounds.y) || 0),
-    width: Math.max(320, Math.round(Number(bounds && bounds.width) || 320)),
-    height: Math.max(180, Math.round(Number(bounds && bounds.height) || 180)),
+    width: Math.max(260, Math.round(Number(bounds && bounds.width) || 260)),
+    height: Math.max(72, Math.round(Number(bounds && bounds.height) || 72)),
   };
   const nextBounds = shouldConstrain ? constrainDesktopLyricsBounds(raw) : raw;
   const prev = desktopLyricsLogicalBounds;
@@ -4100,8 +4100,8 @@ function rememberDesktopLyricsBounds(kind = 'moved') {
     desktopLyricsLogicalBounds = {
       x: Math.round(current.x),
       y: Math.round(current.y),
-      width: Math.max(320, Math.round(current.width)),
-      height: Math.max(180, Math.round(current.height)),
+      width: Math.max(260, Math.round(current.width)),
+      height: Math.max(72, Math.round(current.height)),
     };
   }
   desktopLyricsUserBounds = { ...desktopLyricsLogicalBounds };
@@ -4130,7 +4130,9 @@ function setDesktopLyricsIgnoreMouse(shouldIgnore) {
 
 function applyDesktopLyricsMouseBehavior() {
   if (!desktopLyricsWindow || desktopLyricsWindow.isDestroyed()) return;
-  if (desktopLyricsDragActive && !isDesktopLyricsLocked()) {
+  // Match lx-music-desktop: when unlocked, the visible border box fills 100% of the BrowserWindow
+  // so OS-native window hit-testing handles clicks with zero polling lag and zero invisible skirt.
+  if (!isDesktopLyricsLocked()) {
     setDesktopLyricsIgnoreMouse(false);
     return;
   }
@@ -4245,14 +4247,15 @@ function tickDesktopLyricsCursorWatch() {
     && cursor.y <= winBounds.y + winBounds.height + 120;
   if (!locked) {
     desktopLyricsLockedEnterAt = 0;
-    // Unlocked: rely on OS cursor coordinates rather than Windows Chromium mouse-forwarding,
-    // so dragging, resizing, playback controls, lock, and close NEVER stall or freeze.
+    // Match lx-music-desktop: unlocked window always uses OS-native hit-testing (no ignore-mouse lag);
+    // visible box fills 100% x 100% of winBounds so anything 1px outside clicks straight through.
+    // Cursor watch only keeps toolbar hover state in sync when mouse leaves the window cleanly.
     const inWin = pointInBounds(cursor, winBounds);
     const active = desktopLyricsDragActive || inWin;
-    desktopLyricsPointerCapture = active;
-    setDesktopLyricsIgnoreMouse(!active);
+    desktopLyricsPointerCapture = true;
+    setDesktopLyricsIgnoreMouse(false);
     sendDesktopLyricsHover(active);
-    scheduleDesktopLyricsCursorWatch(active || nearWin ? 55 : 120);
+    scheduleDesktopLyricsCursorWatch(active || nearWin ? 60 : 140);
     return;
   }
   // Locked: stay 100% click-through over lyric body & all surrounding transparent space;
@@ -4368,13 +4371,20 @@ function createDesktopLyricsWindow(payload = {}) {
   desktopLyricsHoverActive = false;
 
   desktopLyricsWindow = new BrowserWindow({
-    width: 920,
-    height: 190,
+    width: 640,
+    height: 184,
+    minWidth: 260,
+    minHeight: 72,
+    useContentSize: true,
     frame: false,
     transparent: true,
     backgroundColor: '#00000000',
     hasShadow: false,
+    roundedCorners: false,
     resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
     movable: true,
     focusable: false,
     skipTaskbar: true,
@@ -5998,8 +6008,11 @@ ipcMain.handle('mineradio-desktop-lyrics-update', async (_event, payload) => {
   }
 });
 ipcMain.handle('mineradio-desktop-lyrics-action',(_event,action)=>{
-  if(!['prev','next','toggle'].includes(action))return {ok:false};
-  if(mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('mineradio-desktop-lyrics-action',action);
+  if(!['prev','next','toggle','show-app','open-lyrics-settings'].includes(action))return {ok:false};
+  if(action==='show-app'||action==='open-lyrics-settings'){
+    try{focusMainWindow();}catch(_){}
+  }
+  if(action!=='show-app'&&mainWindow&&!mainWindow.isDestroyed())mainWindow.webContents.send('mineradio-desktop-lyrics-action',action);
   return {ok:true};
 });
 
@@ -6120,7 +6133,7 @@ ipcMain.handle('mineradio-desktop-lyrics-resize-by', async (event, edge, dx, dy)
     if (direction.includes('s')) next.height += deltaY;
     if (direction.includes('w')) { next.x += deltaX; next.width -= deltaX; }
     if (direction.includes('n')) { next.y += deltaY; next.height -= deltaY; }
-    const minWidth = 320, minHeight = 180;
+    const minWidth = 260, minHeight = 72;
     if (next.width < minWidth) {
       if (direction.includes('w')) next.x -= minWidth - next.width;
       next.width = minWidth;

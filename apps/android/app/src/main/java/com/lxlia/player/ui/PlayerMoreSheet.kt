@@ -60,11 +60,10 @@ fun PlayerMoreSheet(
     val inLibrary = vm.isSongInUserLibrary(song)
     var autoMixTipOpen by remember { mutableStateOf(false) }
 
-    val qualityLabel = when (vm.quality) {
-        "flac" -> "无损 FLAC"
-        "320k" -> "高品质 320k"
-        else -> "标准 128k"
-    }
+    val activeBucket = vm.activeQualityBucket()
+    val activeBucketLabel = com.lxlia.player.model.QualityCatalog.bucketLabel(activeBucket)
+    val activeQualityVal = vm.effectiveQualityForSong()
+    val qualityLabel = com.lxlia.player.model.QualityCatalog.labelFor(activeBucket, activeQualityVal)
     val artistDisplay = song?.singer?.trim()?.takeIf { it.isNotEmpty() && it != "未知歌手" } ?: "未知艺人"
     val albumDisplay = song?.albumName?.trim()?.takeIf { it.isNotEmpty() } ?: (song?.name ?: "当前单曲")
     val sleepTrailing = when (vm.sleepMode) {
@@ -114,7 +113,11 @@ fun PlayerMoreSheet(
             MoreSheetItem(
                 icon = "ic_plus.svg",
                 title = "添加至歌单",
-                onClick = { song?.let { vm.closeSheet(); vm.addToPlaylist(it) } },
+                onClick = {
+                    song?.let { target ->
+                        vm.openSubSheetFromSheet("更多") { vm.addToPlaylist(target, preserveReturnParent = true) }
+                    }
+                },
             )
             // 2. 切换歌曲平台（三端统一排序）
             if (song != null && song.source != "local") {
@@ -135,7 +138,7 @@ fun PlayerMoreSheet(
             MoreSheetItem(
                 icon = if (liked) "ic_heart_fill.svg" else "ic_heart.svg",
                 title = if (liked) "已收藏" else "收藏",
-                accent = liked,
+                heartActive = liked,
                 rawNoTint = liked,
                 onClick = { song?.let { vm.like(it) } },
             )
@@ -146,14 +149,13 @@ fun PlayerMoreSheet(
                 subtitle = if (song?.source == "local") "当前已是本地音频" else "按当前音质（$qualityLabel）下载保存",
                 onClick = { song?.let { vm.closeSheet(); vm.downloadSong(it) } },
             )
-            // 6. 音质（与设置页一致的玻璃选择框弹窗）
-            val qualityOptions = listOf("128k" to "标准 128k", "320k" to "高品质 320k", "flac" to "无损 FLAC")
-            val qualitySelectLabel = qualityOptions.firstOrNull { it.first == vm.quality }?.second ?: "标准 128k"
+            // 6. 音质（按当前实际播放的官方平台或第三方音源自动切换可选音质）
+            val qualityOptions = com.lxlia.player.model.QualityCatalog.optionsFor(activeBucket)
+            val qualitySelectLabel = qualityLabel
             val qualityMenu = rememberGlassMenuTrigger {
-                qualityOptions.map { (id, label) ->
-                    GlassMenuItem(label, selected = vm.quality == id) {
-                        vm.setQuality(id)
-                        vm.notify("已切换音质为 $label", 1600)
+                qualityOptions.map { opt ->
+                    GlassMenuItem(opt.label, selected = activeQualityVal == opt.value) {
+                        vm.setQuality(opt.value, bucketOverride = activeBucket, showToast = true)
                     }
                 }
             }
@@ -167,15 +169,23 @@ fun PlayerMoreSheet(
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 AssetIcon("ic_music.svg", size = 20.dp, tint = TEXT, systemSymbol = false)
-                Text(
-                    "音质",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = TEXT,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "音质",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = TEXT,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "当前通道：${vm.activeQualityChannelLabel(activeBucket)}",
+                        fontSize = 11.sp,
+                        color = MUTED,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 GlassSurface(
                     modifier = Modifier.width(148.dp).height(40.dp).then(qualityMenu.modifier).tapNoRipple { qualityMenu.show() },
                     shape = RoundedCornerShape(20.dp),
@@ -348,14 +358,42 @@ fun PlayerMoreSheet(
                 chevron = true,
                 onClick = { vm.moreSubSheet = "定时关闭" },
             )
-            // 15. 桌面歌词快捷开关（与鸿蒙移动端对齐）
-            Row(
+            // 15. 歌词翻译/音译与桌面歌词快捷开关（与三端对齐）
+            FlowRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(17.dp))
+                        .background(if (vm.lyricPrefs.showTranslation) ACCENT else CHIP_BG)
+                        .clickable { vm.setShowTranslation(!vm.lyricPrefs.showTranslation) }
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        if (vm.lyricPrefs.showTranslation) "翻译：开" else "翻译：关",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (vm.lyricPrefs.showTranslation) ON_ACCENT else TEXT,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(17.dp))
+                        .background(if (vm.lyricPrefs.showRomaji) ACCENT else CHIP_BG)
+                        .clickable { vm.setShowRomaji(!vm.lyricPrefs.showRomaji) }
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        if (vm.lyricPrefs.showRomaji) "音译：开" else "音译：关",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (vm.lyricPrefs.showRomaji) ON_ACCENT else TEXT,
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(17.dp))
@@ -642,6 +680,7 @@ private fun MoreSheetItem(
     subtitle: String = "",
     trailing: String = "",
     accent: Boolean = false,
+    heartActive: Boolean = false,
     rawNoTint: Boolean = false,
     chevron: Boolean = false,
     modifier: Modifier = Modifier,
@@ -659,7 +698,7 @@ private fun MoreSheetItem(
         AssetIcon(
             icon,
             size = 20.dp,
-            tint = if (rawNoTint) Color.Unspecified else (if (accent) ACCENT else TEXT),
+            tint = if (rawNoTint) null else (if (accent) ACCENT else TEXT),
             systemSymbol = false,
         )
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -667,7 +706,11 @@ private fun MoreSheetItem(
                 title,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Medium,
-                color = if (accent) ACCENT else TEXT,
+                color = when {
+                    heartActive -> HEART_RED
+                    accent -> ACCENT
+                    else -> TEXT
+                },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

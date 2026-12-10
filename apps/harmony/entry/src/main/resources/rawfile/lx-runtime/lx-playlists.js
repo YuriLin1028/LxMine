@@ -2,7 +2,7 @@
  * independently normalized here; transport and encryption are injected for Node / ArkWeb. */
 (function (root) {
   'use strict';
-  const sources = ['kw', 'kg', 'wy', 'tx', 'mg', 'qishui'];
+  const sources = ['kw', 'kg', 'wy', 'tx', 'mg', 'qishui', 'hw'];
   const str = value => value == null ? '' : String(value);
   const clean = value => str(value).replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'");
   const number = value => Math.max(0, Number(value) || 0);
@@ -31,12 +31,14 @@
     for (const quality of Object.keys(qualityTypes)) if (qualityTypes[quality]?.hash) hashes[quality] = qualityTypes[quality].hash;
     const resolvedMediaMid = str(raw.strMediaMid || meta.strMediaMid || raw.file?.media_mid || (source === 'tx' ? txMid : ''));
     const resolvedSongId = str(raw.songId || meta.id || (source === 'tx' && /^\d+$/.test(str(raw.id)) ? raw.id : ''));
+    const resolvedMixSongId = source === 'kg' ? str(raw.mixSongId || raw.MixSongID || raw.albumAudioId || raw.album_audio_id || raw.Audioid || meta.mixSongId || '') : '';
     return { id, source, hash: source === 'kg' ? id : undefined, hashes,
       name: clean(raw.name || raw.title || raw.songname || raw.SONGNAME || raw.SongName), singer: clean(singer).replace(/&/g, '、'),
       albumName: clean(raw.albumName || raw.albumname || raw.AlbumName || raw.ALBUM || meta.albumName || albumInfo.name || (typeof album === 'string' ? album : '')),
       albumId, durationMs: duration, qualitys: raw.qualitys || (raw.types || meta.qualitys)?.map(t => t.type) || ['128k', '320k'],
       ...(resolvedMediaMid ? { strMediaMid: resolvedMediaMid } : {}),
       ...(resolvedSongId ? { songId: resolvedSongId } : {}),
+      ...(resolvedMixSongId ? { mixSongId: resolvedMixSongId } : {}),
       coverUrl: clean(
         raw.coverUrl || raw.img || raw.pic || raw.picUrl || raw.Image ||
         raw.trans_param?.union_cover || raw.album_img || raw.imgUrl || raw.sizable_cover ||
@@ -241,7 +243,7 @@
     return clean(value).normalize('NFKC').toLowerCase().replace(/[\s·・]/g, '').replace(/[（]/g, '(').replace(/[）]/g, ')');
   }
   async function matchSong(original, io) {
-    if (original.source !== 'qishui' && original.source !== 'mg') return original;
+    if (original.source !== 'qishui' && original.source !== 'mg' && original.source !== 'hw') return original;
     const pref = Array.isArray(original.matchSources) && original.matchSources.length ? original.matchSources : ['wy', 'tx', 'kg', 'kw'];
     return findMatchingSong(original, io, pref);
   }

@@ -34,12 +34,19 @@
     body{opacity:0;transition:opacity .22s ease;-webkit-app-region:no-drag}
     body.show{opacity:1}
     canvas{display:none}
-    .wrap{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:0 12px;pointer-events:none}
+    .wrap{position:absolute;inset:0;padding:0;pointer-events:none}
     .stage{
-      position:relative;
-      max-width:calc(100vw - 24px);
-      padding:38px 14px 18px;
+      position:absolute;
+      inset:0;
+      width:100%;
+      height:100%;
+      display:flex;
+      align-items:center;
+      justify-content:center;
+      padding:28px 10px 8px;
       box-sizing:border-box;
+      border-radius:10px;
+      overflow:hidden;
       pointer-events:auto;
       cursor:default;
       transform-style:preserve-3d;
@@ -47,35 +54,53 @@
       will-change:transform,filter;
       contain:layout style;
       backface-visibility:hidden;
+      transition:box-shadow .18s ease,background-color .18s ease;
       -webkit-app-region:no-drag;
     }
-    .stage{transition:box-shadow .18s ease,background-color .18s ease;border-radius:22px}
+    body.unlocked .stage{
+      cursor:move;
+      background:rgba(0,0,0,.20);
+      box-shadow:inset 0 0 0 1px rgba(255,255,255,.16);
+    }
     body.unlocked .stage.hover, body.unlocked .stage.resizing{
-      background:rgba(5,7,10,.10);
-      box-shadow:0 5px 18px rgba(0,0,0,.38);
+      background:rgba(0,0,0,.28);
+      box-shadow:inset 0 0 0 1px rgba(255,255,255,.28);
+    }
+    body.locked .stage{
+      background:transparent;
+      box-shadow:none;
     }
     .resize-handle{display:none;position:absolute;z-index:8;pointer-events:auto;-webkit-app-region:no-drag}
-    body.unlocked .stage.hover .resize-handle,
-    body.unlocked .stage.hint-visible .resize-handle,
-    body.unlocked .stage.resizing .resize-handle{display:block}
-    .resize-handle.n{left:16px;right:16px;top:-5px;height:8px;cursor:ns-resize}
-    .resize-handle.s{left:16px;right:16px;bottom:-5px;height:8px;cursor:ns-resize}
-    .resize-handle.e{top:16px;bottom:16px;right:-5px;width:8px;cursor:ew-resize}
-    .resize-handle.w{top:16px;bottom:16px;left:-5px;width:8px;cursor:ew-resize}
-    .resize-handle.ne{right:-6px;top:-6px;width:14px;height:14px;cursor:nesw-resize}
-    .resize-handle.nw{left:-6px;top:-6px;width:14px;height:14px;cursor:nwse-resize}
-    .resize-handle.se{right:-6px;bottom:-6px;width:14px;height:14px;cursor:nwse-resize}
-    .resize-handle.sw{left:-6px;bottom:-6px;width:14px;height:14px;cursor:nesw-resize}
-    body.unlocked .stage{cursor:move}
+    body.unlocked .resize-handle{display:block}
+    .resize-handle.n{left:6px;right:6px;top:0;height:6px;cursor:ns-resize}
+    .resize-handle.s{left:6px;right:6px;bottom:0;height:6px;cursor:ns-resize}
+    .resize-handle.e{top:6px;bottom:6px;right:0;width:6px;cursor:ew-resize}
+    .resize-handle.w{top:6px;bottom:6px;left:0;width:6px;cursor:ew-resize}
+    .resize-handle.ne{right:0;top:0;width:10px;height:10px;cursor:nesw-resize}
+    .resize-handle.nw{left:0;top:0;width:10px;height:10px;cursor:nwse-resize}
+    .resize-handle.se{right:0;bottom:0;width:10px;height:10px;cursor:nwse-resize}
+    .resize-handle.sw{left:0;bottom:0;width:10px;height:10px;cursor:nesw-resize}
     body.unlocked .stage.hint-visible{cursor:move;-webkit-app-region:no-drag}
+    .lyric-motion{
+      position:relative;
+      display:flex;
+      flex-direction:column;
+      align-items:center;
+      justify-content:center;
+      gap:2px;
+      width:100%;
+      box-sizing:border-box;
+      transform-style:preserve-3d;
+      will-change:transform,filter;
+    }
     .lyric-viewport{
       position:relative;
       z-index:2;
       display:block;
-      width:min(100%,1120px);
-      max-width:calc(100vw - 24px);
+      width:100%;
+      max-width:100%;
       margin:0 auto;
-      padding:1.24em var(--lyric-edge-width) 1.34em;
+      padding:.14em var(--lyric-edge-width) .18em;
       box-sizing:border-box;
       overflow:hidden;
       text-align:center;
@@ -87,6 +112,11 @@
       transform:translateZ(0);
       will-change:transform,filter;
     }
+    .aux-viewport{
+      padding:.06em var(--lyric-edge-width) .10em;
+      -webkit-mask-image:linear-gradient(90deg,transparent 0,#000 var(--aux-mask-edge-width, 28px),#000 calc(100% - var(--aux-mask-edge-width, 28px)),transparent 100%);
+      mask-image:linear-gradient(90deg,transparent 0,#000 var(--aux-mask-edge-width, 28px),#000 calc(100% - var(--aux-mask-edge-width, 28px)),transparent 100%);
+    }
     body.unlocked .stage.hint-visible .lyric-viewport{pointer-events:auto;cursor:move;-webkit-app-region:no-drag}
     .lyric-scroll{
       display:inline-block;
@@ -94,6 +124,12 @@
       transform-origin:center;
       will-change:transform;
       backface-visibility:hidden;
+    }
+    .aux-trans-scroll{
+      transform:translate3d(var(--aux-trans-scroll-x, 0px),0,0) scaleX(var(--aux-trans-fit-x, 1));
+    }
+    .aux-roma-scroll{
+      transform:translate3d(var(--aux-roma-scroll-x, 0px),0,0) scaleX(var(--aux-roma-fit-x, 1));
     }
     .line{
       position:relative;
@@ -136,14 +172,41 @@
       -webkit-background-clip:text;
       background-clip:text;
     }
-    .lyric-aux{position:absolute;left:0;right:0;z-index:1;text-align:center;font-family:var(--lyric-font);font-size:calc(var(--lyric-size) * .52);font-weight:500;line-height:1.22;color:var(--lyric-secondary);opacity:.46;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none;text-shadow:0 2px 14px rgba(0,0,0,.7),0 0 12px var(--lyric-shadow-soft);transition:opacity .22s ease,color .22s ease}
-    .aux-prev1{top:calc(50% - 3.0em)}
-    .aux-next1{top:calc(50% + 1.9em)}
-    .aux-prev2{top:calc(50% - 4.0em);opacity:.24;font-size:calc(var(--lyric-size) * .44)}
-    .aux-next2{top:calc(50% + 3.0em);opacity:.24;font-size:calc(var(--lyric-size) * .44)}
+    .lyric-aux{position:relative;display:none;max-width:calc(100% - 20px);z-index:1;text-align:center;font-family:var(--lyric-font);font-size:calc(var(--lyric-size) * .50);font-weight:550;line-height:1.22;color:var(--lyric-secondary);opacity:.54;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none;text-shadow:0 2px 12px rgba(0,0,0,.72),0 0 10px var(--lyric-shadow-soft);transition:opacity .22s ease,color .22s ease}
+    .aux-prev2,.aux-next2{opacity:.30;font-size:calc(var(--lyric-size) * .42)}
+    .line.aux-line{
+      padding:.12em .10em .18em;
+      margin:-.12em -.10em -.18em;
+      -webkit-text-stroke:.14px rgba(255,255,255,.60);
+      text-shadow:0 0 1px rgba(255,255,255,.28),0 0 calc(4px + var(--lyric-css-beat-glow)) var(--lyric-shadow-soft),0 0 calc(10px + var(--lyric-css-beat-glow)) var(--lyric-shadow-glow);
+    }
+    .line.aux-translation{
+      font-size:calc(var(--lyric-size) * .52);
+      font-weight:600;
+      line-height:1.18;
+    }
+    .line.aux-romaji{
+      font-size:calc(var(--lyric-size) * .46);
+      font-weight:550;
+      line-height:1.16;
+      letter-spacing:.02em;
+    }
     body.lyric-gradient .line{background:linear-gradient(90deg,var(--lyric-primary),var(--lyric-secondary));-webkit-background-clip:text;background-clip:text}
+    body.lyric-gradient.highlight .line{
+      background:linear-gradient(90deg,
+        var(--lyric-highlight) 0%,
+        var(--lyric-highlight) max(0%,calc(var(--lyric-progress) - var(--lyric-feather))),
+        var(--lyric-glow) calc(var(--lyric-progress) + 1.2%),
+        var(--lyric-primary) calc(var(--lyric-progress) + var(--lyric-feather)),
+        var(--lyric-secondary) 100%);
+      -webkit-background-clip:text;
+      background-clip:text;
+    }
     .line.in{animation:lyr-in 820ms cubic-bezier(.16,.84,.32,1.02) forwards}
+    .line.aux-translation.in{animation:lyr-in 820ms cubic-bezier(.16,.84,.32,1.02) 35ms both}
+    .line.aux-romaji.in{animation:lyr-in 820ms cubic-bezier(.16,.84,.32,1.02) 65ms both}
     body.paused .line{filter:none;opacity:.84}
+    body.paused .line.aux-line{opacity:.78}
     .lock-hint{
       position:absolute;
       z-index:4;
@@ -154,8 +217,12 @@
       justify-content:center;
       gap:7px;
       min-width:92px;
-      min-height:30px;
+      max-width:calc(100% - 12px);
+      min-height:28px;
       padding:0 11px;
+      white-space:nowrap;
+      overflow-x:auto;
+      scrollbar-width:none;
       border-radius:999px;
       border:1px solid color-mix(in srgb,var(--lyric-glow) 58%,rgba(255,255,255,.36));
       background:rgba(4,6,10,.44);
@@ -191,6 +258,7 @@
       background:transparent;
       color:rgba(255,255,255,.82);
       font:800 12px/1 "Microsoft YaHei",sans-serif;
+      white-space:nowrap;
       cursor:pointer;
       text-shadow:0 0 12px var(--lyric-primary);
       -webkit-app-region:no-drag;
@@ -212,16 +280,22 @@
   <canvas id="fx"></canvas>
   <div class="wrap">
     <div id="stage" class="stage">
-      <div id="lyricMotion" style="position:relative;transform-style:preserve-3d;will-change:transform,filter">
+      <div id="lyricMotion" class="lyric-motion">
+      <div id="auxPrev2" class="lyric-aux aux-prev2"></div>
+      <div id="auxPrev1" class="lyric-aux aux-prev1"></div>
       <div id="lyricViewport" class="lyric-viewport">
         <div id="lyricScroller" class="lyric-scroll"><div id="line" class="line" data-text="LxMine">LxMine</div></div>
       </div>
-      <div id="auxPrev2" class="lyric-aux aux-prev2"></div>
-      <div id="auxPrev1" class="lyric-aux aux-prev1"></div>
+      <div id="auxTranslationViewport" class="lyric-viewport aux-viewport" style="display:none">
+        <div id="auxTranslationScroller" class="lyric-scroll aux-trans-scroll"><div id="auxTranslation" class="line aux-line aux-translation"></div></div>
+      </div>
+      <div id="auxRomajiViewport" class="lyric-viewport aux-viewport" style="display:none">
+        <div id="auxRomajiScroller" class="lyric-scroll aux-roma-scroll"><div id="auxRomaji" class="line aux-line aux-romaji"></div></div>
+      </div>
       <div id="auxNext1" class="lyric-aux aux-next1"></div>
       <div id="auxNext2" class="lyric-aux aux-next2"></div>
       </div>
-      <div id="lockHint" class="lock-hint"><span class="lock-icon"></span><button id="lockText" class="lyrics-close" type="button" title="锁定 / 解锁桌面歌词">锁定</button><button class="lyrics-close" data-action="prev" title="上一首">上一首</button><button class="lyrics-close" data-action="toggle" title="播放 / 暂停">播放/暂停</button><button class="lyrics-close" data-action="next" title="下一首">下一首</button><button id="closeLyricsBtn" class="lyrics-close" type="button" aria-label="Close desktop lyrics">关闭</button></div>
+      <div id="lockHint" class="lock-hint"><span class="lock-icon"></span><button id="lockText" class="lyrics-close" type="button" title="锁定 / 解锁桌面歌词">锁定</button><button class="lyrics-close" data-action="prev" title="上一首">上一首</button><button class="lyrics-close" data-action="toggle" title="播放 / 暂停">播放/暂停</button><button class="lyrics-close" data-action="next" title="下一首">下一首</button><button class="lyrics-close" data-action="show-app" title="回到 LxMine 主窗口">回到软件</button><button class="lyrics-close" data-action="open-lyrics-settings" title="直达桌面歌词设置">歌词设置</button><button id="closeLyricsBtn" class="lyrics-close" type="button" aria-label="Close desktop lyrics">关闭</button></div>
       <div class="resize-handle n" data-resize="n"></div>
       <div class="resize-handle s" data-resize="s"></div>
       <div class="resize-handle e" data-resize="e"></div>
@@ -241,6 +315,10 @@
     var line = document.getElementById('line');
     var auxPrev1 = document.getElementById('auxPrev1');
     var auxPrev2 = document.getElementById('auxPrev2');
+    var auxTranslationViewport = document.getElementById('auxTranslationViewport');
+    var auxRomajiViewport = document.getElementById('auxRomajiViewport');
+    var auxTranslation = document.getElementById('auxTranslation');
+    var auxRomaji = document.getElementById('auxRomaji');
     var auxNext1 = document.getElementById('auxNext1');
     var auxNext2 = document.getElementById('auxNext2');
     var lockHint = document.getElementById('lockHint');
@@ -248,6 +326,8 @@
     var closeLyricsBtn = document.getElementById('closeLyricsBtn');
     var dpr = 1;
     var lastText = '';
+    var lastTransText = '';
+    var lastRomaText = '';
     var progressText = '';
     var displayedProgress = 0;
     var baseFontSize = 58;
@@ -265,6 +345,8 @@
     var hintTimer = 0;
     var lastPointerEvent = null;
     var scrollState = { needed:false, overflow:0, limit:0, offset:0, dir:-1, holdUntil:0, lastAt:0 };
+    var auxTransScroll = { needed:false, limit:0, offset:0, fitX:1, holdUntil:0 };
+    var auxRomaScroll = { needed:false, limit:0, offset:0, fitX:1, holdUntil:0 };
     var particles = [];
     var live = { solar:0, beat:0, bass:0, scale:1, glow:0, spark:0, lift:0 };
     var state = {
@@ -614,14 +696,17 @@
       ctx.setTransform(dpr,0,0,dpr,0,0);
       fitLyricText(true);
     }
-    function measureLineWidth(fontSize) {
+    function measureTextWidth(text, fontSize, weight, letterSpacingRatio) {
       ctx.save();
-      ctx.font = state.fontWeight + ' ' + fontSize + 'px ' + state.fontFamily;
-      var text = line.textContent || 'LxMine';
-      var width = ctx.measureText(text).width;
+      ctx.font = weight + ' ' + fontSize + 'px ' + state.fontFamily;
+      var s = String(text || '');
+      var width = ctx.measureText(s).width;
       ctx.restore();
-      width += Math.max(0, Array.from(text).length - 1) * fontSize * state.letterSpacing;
+      width += Math.max(0, Array.from(s).length - 1) * fontSize * (letterSpacingRatio || 0);
       return Math.max(1, width);
+    }
+    function measureLineWidth(fontSize) {
+      return measureTextWidth(line.textContent || 'LxMine', fontSize, state.fontWeight, state.letterSpacing);
     }
     function lyricScrollInitialHoldMs() {
       return Math.round(clamp(state.progressSpan * 130, 140, 520, 320));
@@ -630,15 +715,61 @@
       t = clamp(t, 0, 1, 0);
       return t * t * t * (t * (t * 6 - 15) + 10);
     }
+    function visibleAuxWeight() {
+      var w = 0;
+      if (auxPrev2 && auxPrev2.style.display !== 'none' && auxPrev2.textContent && auxPrev2.textContent.trim()) w += 0.50;
+      if (auxPrev1 && auxPrev1.style.display !== 'none' && auxPrev1.textContent && auxPrev1.textContent.trim()) w += 0.58;
+      if (auxTranslationViewport && auxTranslationViewport.style.display !== 'none' && auxTranslation && auxTranslation.textContent && auxTranslation.textContent.trim()) w += 0.64;
+      if (auxRomajiViewport && auxRomajiViewport.style.display !== 'none' && auxRomaji && auxRomaji.textContent && auxRomaji.textContent.trim()) w += 0.58;
+      if (auxNext1 && auxNext1.style.display !== 'none' && auxNext1.textContent && auxNext1.textContent.trim()) w += 0.58;
+      if (auxNext2 && auxNext2.style.display !== 'none' && auxNext2.textContent && auxNext2.textContent.trim()) w += 0.50;
+      return w;
+    }
+    function computeAuxScrollLayout(text, fontSize, weight, letterSpacingRatio, clearWidth, edgeWidth, scrollObj, fitVar, scrollVar) {
+      var s = String(text || '').trim();
+      if (!s) {
+        scrollObj.needed = false;
+        scrollObj.limit = 0;
+        scrollObj.offset = 0;
+        scrollObj.fitX = 1;
+        setRootVar(fitVar, '1');
+        setRootVar(scrollVar, '0px');
+        return;
+      }
+      var w = measureTextWidth(s, fontSize, weight, letterSpacingRatio);
+      var maxRendered = clearWidth * 1.82;
+      var fx = w > maxRendered ? clamp(maxRendered / w, .74, 1, 1) : 1;
+      var scaledW = w * fx;
+      var travel = Math.max(0, scaledW - clearWidth);
+      var margin = Math.max(32, Math.min(edgeWidth * 1.1, fontSize * 1.0));
+      scrollObj.fitX = fx;
+      scrollObj.limit = travel > 0 ? Math.max(travel / 2 + margin, scaledW > clearWidth * 1.28 ? Math.max(0, scaledW / 2 - clearWidth * .18) : 0) : 0;
+      scrollObj.needed = travel > Math.max(12, fontSize * .18);
+      if (!scrollObj.needed) {
+        scrollObj.offset = 0;
+        scrollObj.holdUntil = 0;
+      } else if (!isFinite(scrollObj.offset) || Math.abs(scrollObj.offset) > scrollObj.limit + 8) {
+        scrollObj.offset = 0;
+        scrollObj.holdUntil = performance.now() + lyricScrollInitialHoldMs();
+      }
+      setRootVar(fitVar, fx.toFixed(4));
+      setRootVar(scrollVar, scrollObj.offset.toFixed(2) + 'px');
+    }
     function fitLyricText(force) {
-      var safeWidth = Math.max(272, innerWidth - 48);
-      var edgeWidth = Math.round(clamp(safeWidth * .085, 54, 116, 92));
-      var viewportWidth = Math.round(Math.max(280, Math.min(safeWidth - 12, innerWidth - Math.min(240, Math.max(88, innerWidth * .13)))));
-      var clearWidth = Math.max(160, viewportWidth - edgeWidth * 2);
+      var safeWidth = Math.max(200, innerWidth - 20);
+      var edgeWidth = Math.round(clamp(safeWidth * .055, 16, 56, 32));
+      var viewportWidth = safeWidth;
+      var clearWidth = Math.max(140, viewportWidth - edgeWidth * 2);
       var readableWidth = clearWidth;
-      var maxHeight = Math.max(38, innerHeight - 112);
+      var auxWeight = visibleAuxWeight();
+      var maxHeight = Math.max(32, innerHeight - 36);
+      var transStr = auxTranslation ? (auxTranslation.textContent || '') : '';
+      var romaStr = auxRomaji ? (auxRomaji.textContent || '') : '';
       var nextLayoutKey = [
         line.textContent || '',
+        transStr,
+        romaStr,
+        auxWeight.toFixed(2),
         baseFontSize,
         state.fontFamily,
         state.fontWeight,
@@ -649,18 +780,14 @@
       ].join('|');
       if (!force && nextLayoutKey === layoutKey) return;
       layoutKey = nextLayoutKey;
-      stage.style.width = safeWidth + 'px';
-      stage.style.maxWidth = safeWidth + 'px';
-      lyricViewport.style.width = viewportWidth + 'px';
-      lyricViewport.style.maxWidth = Math.max(280, safeWidth - 12) + 'px';
       setRootVar('--lyric-edge-width', edgeWidth + 'px');
       var size = baseFontSize;
       fitScaleX = 1;
-      var minSize = Math.max(24, Math.min(32, baseFontSize * .55));
+      var minSize = Math.max(16, Math.min(28, baseFontSize * .44));
       var maxScrollableWidth = readableWidth * 1.76;
       for (var i = 0; i < 24; i++) {
         var width = measureLineWidth(size);
-        var height = size * state.lineHeight;
+        var height = size * (state.lineHeight + 0.24 + auxWeight);
         if ((width <= maxScrollableWidth && height <= maxHeight) || size <= minSize) break;
         size = Math.max(minSize, size - Math.max(1.25, size * .062));
       }
@@ -671,12 +798,12 @@
       }
       var scaledWidth = measuredWidth * fitScaleX;
       var travelWidth = Math.max(0, scaledWidth - clearWidth);
-      var clearTailMargin = Math.max(58, Math.min(edgeWidth * 1.18, size * 1.08));
+      var clearTailMargin = Math.max(40, Math.min(edgeWidth * 1.18, size * 1.05));
       var centeredTailLimit = scaledWidth > clearWidth * 1.28 ? Math.max(0, scaledWidth / 2 - clearWidth * .18) : 0;
       scrollState.limit = travelWidth > 0 ? Math.max(travelWidth / 2 + clearTailMargin, centeredTailLimit) : 0;
       scrollState.overflow = scrollState.limit * 2;
-      scrollState.needed = travelWidth > Math.max(16, size * .18);
-      var maskEdgeWidth = scrollState.needed ? Math.round(clamp(edgeWidth * .44, 26, 58, 42)) : edgeWidth;
+      scrollState.needed = travelWidth > Math.max(14, size * .18);
+      var maskEdgeWidth = scrollState.needed ? Math.round(clamp(edgeWidth * .55, 14, 38, 24)) : edgeWidth;
       if (!scrollState.needed) {
         scrollState.offset = 0;
         scrollState.dir = -1;
@@ -692,46 +819,56 @@
       }
       renderedFontSize = Math.round(size);
       setRootVar('--lyric-size', renderedFontSize + 'px');
-      setRootVar('--lyric-vertical-feather', Math.round(clamp(renderedFontSize * .92, 38, 72, 46)) + 'px');
+      setRootVar('--lyric-vertical-feather', Math.round(clamp(renderedFontSize * .92, 34, 70, 44)) + 'px');
       setRootVar('--lyric-letter-spacing', (renderedFontSize * state.letterSpacing).toFixed(2) + 'px');
       setRootVar('--lyric-fit-x', fitScaleX.toFixed(4));
       setRootVar('--lyric-mask-edge-width', maskEdgeWidth + 'px');
+      setRootVar('--aux-mask-edge-width', Math.round(clamp(edgeWidth * .55, 14, 36, 22)) + 'px');
       setRootVar('--lyric-scroll-x', scrollState.offset.toFixed(2) + 'px');
+      computeAuxScrollLayout(transStr, renderedFontSize * .52, 600, state.letterSpacing, clearWidth, edgeWidth, auxTransScroll, '--aux-trans-fit-x', '--aux-trans-scroll-x');
+      computeAuxScrollLayout(romaStr, renderedFontSize * .46, 550, 0.02, clearWidth, edgeWidth, auxRomaScroll, '--aux-roma-fit-x', '--aux-roma-scroll-x');
       sendHotBounds();
     }
-    function updateLyricScroll(nowMs, progress) {
-      if (!scrollState.needed) {
-        if (scrollState.offset !== 0) {
-          scrollState.offset = 0;
-          setRootVar('--lyric-scroll-x', '0px');
+    function applySingleScrollTrack(track, nowMs, progress, cssVar) {
+      if (!track.needed || !(track.limit > 0)) {
+        if (track.offset !== 0) {
+          track.offset = 0;
+          setRootVar(cssVar, '0px');
         }
         return;
       }
-      var limit = Math.max(0, scrollState.limit || scrollState.overflow / 2);
+      var limit = track.limit;
+      var p = clamp(progress == null ? state.progress : progress, 0, 1, 0);
+      var rawP = currentRawProgress();
+      var finalCatch = clamp((rawP - .88) / .12, 0, 1, 0);
+      p = Math.max(p, rawP - .10 * finalCatch);
+      var spanMs = Math.max(450, state.progressSpan * 1000);
+      var startGate = clamp(lyricScrollInitialHoldMs() / spanMs, .035, .18, .08);
+      var longLineBias = clamp(limit / Math.max(260, innerWidth), 0, .30, .12);
+      var shortLineBias = clamp((4.8 - state.progressSpan) / 8, 0, .16, 0);
+      var endGate = clamp(.84 - longLineBias * .38 - shortLineBias * .50, .62, .88, .78);
+      if (endGate <= startGate + .12) endGate = startGate + .12;
+      var travel = lyricScrollEase((p - startGate) / (endGate - startGate));
+      var targetOffset = -limit * travel;
+      if (p >= endGate) targetOffset = -limit;
+      if (nowMs < track.holdUntil && p < startGate) targetOffset = 0;
+      track.offset = Math.max(-limit, Math.min(0, Math.min(track.offset, targetOffset)));
+      setRootVar(cssVar, track.offset.toFixed(2) + 'px');
+    }
+    function updateLyricScroll(nowMs, progress) {
       scrollState.lastAt = nowMs;
-      if (limit > 0) {
-        var p = clamp(progress == null ? state.progress : progress, 0, 1, 0);
-        var rawP = currentRawProgress();
-        var finalCatch = clamp((rawP - .88) / .12, 0, 1, 0);
-        p = Math.max(p, rawP - .10 * finalCatch);
-        var spanMs = Math.max(450, state.progressSpan * 1000);
-        var startGate = clamp(lyricScrollInitialHoldMs() / spanMs, .035, .18, .08);
-        var longLineBias = clamp(limit / Math.max(260, innerWidth), 0, .30, .12);
-        var shortLineBias = clamp((4.8 - state.progressSpan) / 8, 0, .16, 0);
-        var endGate = clamp(.84 - longLineBias * .38 - shortLineBias * .50, .62, .88, .78);
-        if (endGate <= startGate + .12) endGate = startGate + .12;
-        var travel = lyricScrollEase((p - startGate) / (endGate - startGate));
-        var targetOffset = -limit * travel;
-        if (p >= endGate) targetOffset = -limit;
-        if (nowMs < scrollState.holdUntil && p < startGate) targetOffset = 0;
-        scrollState.offset = Math.max(-limit, Math.min(0, Math.min(scrollState.offset, targetOffset)));
-      }
-      setRootVar('--lyric-scroll-x', scrollState.offset.toFixed(2) + 'px');
+      applySingleScrollTrack(scrollState, nowMs, progress, '--lyric-scroll-x');
+      applySingleScrollTrack(auxTransScroll, nowMs, progress, '--aux-trans-scroll-x');
+      applySingleScrollTrack(auxRomaScroll, nowMs, progress, '--aux-roma-scroll-x');
+    }
+    function replayElAnimation(el) {
+      if (!el) return;
+      el.classList.remove('in');
+      void el.offsetWidth;
+      el.classList.add('in');
     }
     function replayLineAnimation() {
-      line.classList.remove('in');
-      void line.offsetWidth;
-      line.classList.add('in');
+      replayElAnimation(line);
     }
     function syncLockClasses() {
       var locked = isLocked();
@@ -788,25 +925,29 @@
         var cy = innerHeight * 0.5;
         left = cx - 56; right = cx + 56; top = cy - 16; bottom = cy + 16;
       }
-      // Include exact character glyph strokes of any visible auxiliary lines (when lineCount > 1).
+      // Include exact character glyph strokes of any visible auxiliary lines (context + translation + romaji).
       var auxSpecs = [
-        [auxPrev2, 0.44],
-        [auxPrev1, 0.52],
-        [auxNext1, 0.52],
-        [auxNext2, 0.44]
+        [auxPrev2, null, 0.42],
+        [auxPrev1, null, 0.50],
+        [auxTranslation, auxTranslationViewport, 0.52],
+        [auxRomaji, auxRomajiViewport, 0.46],
+        [auxNext1, null, 0.50],
+        [auxNext2, null, 0.42]
       ];
       for (var i = 0; i < auxSpecs.length; i++) {
         var node = auxSpecs[i][0];
-        var ratio = auxSpecs[i][1];
-        if (!node || node.style.display === 'none' || !node.textContent || !node.textContent.trim()) continue;
+        var host = auxSpecs[i][1] || node;
+        var ratio = auxSpecs[i][2];
+        if (!node || !host || host.style.display === 'none' || !node.textContent || !node.textContent.trim()) continue;
         try {
           var range = document.createRange();
           if (node.firstChild) range.selectNode(node.firstChild);
           else range.selectNodeContents(node);
           var r = range.getBoundingClientRect();
           if (r && r.width > 2 && r.height > 2) {
-            var aLeft = Math.max(vpRect.left, r.left);
-            var aRight = Math.min(vpRect.right, r.right);
+            var clipRect = host === node ? vpRect : host.getBoundingClientRect();
+            var aLeft = Math.max(clipRect.left, r.left);
+            var aRight = Math.min(clipRect.right, r.right);
             if (aRight > aLeft) {
               var aCy = (r.top + r.bottom) * 0.5;
               var aHalfH = Math.max(7, Math.min(r.height * 0.44, renderedFontSize * ratio * scaleNow * 0.38));
@@ -904,27 +1045,53 @@
         console.warn('[DesktopLyrics] custom font register failed', e);
       }
     }
-    function renderAuxLines() {
+    function renderAuxLines(mainLineChanged) {
       var lines = Array.isArray(state.lines) ? state.lines : [];
       var total = Math.max(1, Math.min(5, Number(state.lineCount) || 1));
+      var transText = String(state.translation || '').trim();
+      var romaText = String(state.romaji || '').trim();
+      function setRow(node, text, visible) {
+        if (!node) return;
+        node.textContent = visible && text ? text : '';
+        node.style.display = visible && text ? 'block' : 'none';
+      }
+      if (auxTranslationViewport && auxTranslation) {
+        var transVisible = !!transText;
+        auxTranslationViewport.style.display = transVisible ? 'block' : 'none';
+        auxTranslation.textContent = transVisible ? transText : '';
+        if (transVisible && (mainLineChanged || transText !== lastTransText)) {
+          auxTransScroll.offset = 0;
+          auxTransScroll.holdUntil = performance.now() + lyricScrollInitialHoldMs();
+          replayElAnimation(auxTranslation);
+        }
+        lastTransText = transText;
+      }
+      if (auxRomajiViewport && auxRomaji) {
+        var romaVisible = !!romaText;
+        auxRomajiViewport.style.display = romaVisible ? 'block' : 'none';
+        auxRomaji.textContent = romaVisible ? romaText : '';
+        if (romaVisible && (mainLineChanged || romaText !== lastRomaText)) {
+          auxRomaScroll.offset = 0;
+          auxRomaScroll.holdUntil = performance.now() + lyricScrollInitialHoldMs();
+          replayElAnimation(auxRomaji);
+        }
+        lastRomaText = romaText;
+      }
+      var auxCount = (transText ? 1 : 0) + (romaText ? 1 : 0);
+      var remaining = Math.max(0, total - 1 - auxCount);
       var active = Math.max(0, lines.findIndex(function(item){ return item && item.active; }));
-      if (!lines.length || total <= 1) {
+      if (!lines.length || remaining <= 0) {
         [auxPrev1, auxPrev2, auxNext1, auxNext2].forEach(function(node){ if (node) { node.textContent = ''; node.style.display = 'none'; } });
         return;
       }
-      var before = Math.floor((total - 1) / 2);
-      var after = total - 1 - before;
+      var before = Math.floor(remaining / 2);
+      var after = remaining - before;
       var previous = lines.slice(Math.max(0, active - before), active);
       var following = lines.slice(active + 1, active + 1 + after);
-      function apply(node, item, visible) {
-        if (!node) return;
-        node.textContent = item ? String(item.text || '') : '';
-        node.style.display = visible && item && item.text ? 'block' : 'none';
-      }
-      apply(auxPrev1, previous[previous.length - 1], total >= 3);
-      apply(auxPrev2, previous[previous.length - 2], total >= 5);
-      apply(auxNext1, following[0], total >= 2);
-      apply(auxNext2, following[1], total >= 5);
+      setRow(auxPrev1, previous[previous.length - 1] ? String(previous[previous.length - 1].text || '') : '', before >= 1);
+      setRow(auxPrev2, previous[previous.length - 2] ? String(previous[previous.length - 2].text || '') : '', before >= 2);
+      setRow(auxNext1, following[0] ? String(following[0].text || '') : '', after >= 1);
+      setRow(auxNext2, following[1] ? String(following[1].text || '') : '', after >= 2);
     }
     function applyState(next){
       next = next || {};
@@ -983,13 +1150,14 @@
       document.body.classList.toggle('highlight', state.highlightFollow === true);
       document.body.classList.toggle('lyric-gradient', state.gradient);
       document.body.style.opacity = state.enabled ? String(clamp(state.opacity, .28, 1, .92)) : '0';
-      renderAuxLines();
+      var mainChanged = text !== lastText;
+      renderAuxLines(mainChanged);
       syncLockClasses();
       if (!state.enabled) {
         hideInteractionHint();
         setPointerCapture(false);
       }
-      if (text !== lastText) {
+      if (mainChanged) {
         lastText = text;
         progressText = text;
         displayedProgress = state.progress;
@@ -1009,15 +1177,53 @@
       fitLyricText(false);
       requestAnimationFrame(function(){ sendHotBounds(true); });
     }
-    function currentDisplayProgress() {
+    function wordProgressAtMs(nowMs) {
+      var words = Array.isArray(state.words) ? state.words : null;
+      if (!words || words.length < 2) return null;
+      var totalLen = 0;
+      for (var i = 0; i < words.length; i++) totalLen += String(words[i].text || '').length;
+      if (totalLen <= 0) return null;
+      var cursor = 0;
+      var prev = 0;
+      for (var j = 0; j < words.length; j++) {
+        var w = words[j];
+        var wLen = String(w.text || '').length;
+        var p0 = cursor / totalLen;
+        cursor += wLen;
+        var p1 = cursor / totalLen;
+        var start = Number(w.timeMs);
+        var dur = Math.max(20, Number(w.durationMs) || 120);
+        if (!isFinite(start)) continue;
+        if (nowMs < start) return prev;
+        if (nowMs < start + dur) {
+          var local = clamp((nowMs - start) / dur, 0, 1, 0);
+          return Math.max(prev, p0 + (p1 - p0) * local);
+        }
+        prev = Math.max(prev, p1);
+      }
+      return 1;
+    }
+    function currentRawProgress() {
+      var elapsedMs = state.playing ? Math.max(0, performance.now() - (state.progressReceivedAt || performance.now())) : 0;
+      if (Array.isArray(state.words) && state.words.length > 1 && isFinite(Number(state.positionMs))) {
+        var wp = wordProgressAtMs(Number(state.positionMs) + elapsedMs);
+        if (wp !== null) return clamp(wp, 0, 1, wp);
+      }
       var target = clamp(state.progress, 0, 1, 0);
       if (state.playing && state.progressSpan > 0) {
-        target += Math.max(0, performance.now() - (state.progressReceivedAt || performance.now())) / (state.progressSpan * 1000);
+        target += elapsedMs / (state.progressSpan * 1000);
       }
-      target = clamp(target, 0, 1, target);
+      return clamp(target, 0, 1, target);
+    }
+    function currentDisplayProgress() {
+      var target = currentRawProgress();
       if (progressText !== lastText) {
         progressText = lastText;
         displayedProgress = target;
+      }
+      if (Array.isArray(state.words) && state.words.length > 1) {
+        displayedProgress = target;
+        return displayedProgress;
       }
       var delta = target - displayedProgress;
       if (delta < -0.018 && target > 0.035 && displayedProgress < 0.985) {
@@ -1027,13 +1233,6 @@
       var ease = delta >= 0 ? Math.min(.30, .074 + Math.abs(delta) * .50) : Math.min(.030, .008 + Math.abs(delta) * .045);
       displayedProgress = clamp(displayedProgress + delta * ease, 0, 1, displayedProgress);
       return displayedProgress;
-    }
-    function currentRawProgress() {
-      var target = clamp(state.progress, 0, 1, 0);
-      if (state.playing && state.progressSpan > 0) {
-        target += Math.max(0, performance.now() - (state.progressReceivedAt || performance.now())) / (state.progressSpan * 1000);
-      }
-      return clamp(target, 0, 1, target);
     }
     function drawCanvasText(text, x, y, fontSize, spacing, stroke) {
       var chars = Array.from(text || '');
@@ -1265,8 +1464,7 @@
       if (!state.enabled || !evt) return false;
       if (dragging || resizing) return true;
       if (!isLocked()) {
-        var stageRect = stage.getBoundingClientRect();
-        return pointInRect(evt, stageRect, 8, 8);
+        return evt.clientX >= 0 && evt.clientX <= innerWidth && evt.clientY >= 0 && evt.clientY <= innerHeight;
       }
       var textRect = measureVisibleLyricBounds();
       if (evt.clientX >= textRect.left && evt.clientX <= textRect.right && evt.clientY >= textRect.top && evt.clientY <= textRect.bottom) return true;

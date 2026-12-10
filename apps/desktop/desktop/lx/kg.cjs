@@ -62,6 +62,8 @@ function mapKugouItems(lists) {
       singer: formatSinger(raw.SingerName),
       albumName: decodeName(raw.AlbumName || ''),
       albumId: String(raw.AlbumID ?? ''),
+      mixSongId: String(raw.MixSongID || raw.Audioid || ''),
+      albumAudioId: String(raw.MixSongID || raw.Audioid || ''),
       durationMs: Number.isFinite(duration) ? duration * 1000 : 0,
       qualitys,
       source: 'kg',

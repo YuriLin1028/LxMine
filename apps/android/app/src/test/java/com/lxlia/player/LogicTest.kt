@@ -339,4 +339,46 @@ class LogicTest {
         assertEquals("lx-trapped", healed[1].id)
         assertEquals(1, healed[1].songs.size)
     }
+
+    @Test
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun softwareAudioFxRapidSwitchingNeverSilencesOrOutputsNaN() {
+        val processor = com.lxlia.player.audio.SoftwareAudioFxProcessor()
+        val fmt = androidx.media3.common.audio.AudioProcessor.AudioFormat(
+            48000,
+            2,
+            androidx.media3.common.C.ENCODING_PCM_16BIT,
+        )
+        processor.configure(fmt)
+        processor.flush()
+
+        val configs = listOf(
+            com.lxlia.player.audio.AudioFxConfig(preset = "off"),
+            com.lxlia.player.audio.AudioFxConfig(preset = "bass", spatial = true, reverb = "hall", spatialMode = "binaural"),
+            com.lxlia.player.audio.AudioFxConfig(preset = "custom", customBands = listOf(12, -12, 12, -12, 12), spatial = true, reverb = "small"),
+            com.lxlia.player.audio.AudioFxConfig(preset = "vocal", spatial = false, reverb = "none", spatialMode = "system"),
+            com.lxlia.player.audio.AudioFxConfig(preset = "off", spatial = false, reverb = "none", spatialMode = "off"),
+        )
+        val frames = 512
+        val input = java.nio.ByteBuffer.allocate(frames * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        for (cfg in configs) {
+            processor.updateConfig(cfg)
+            input.clear()
+            for (i in 0 until frames) {
+                val sample = (kotlin.math.sin(2.0 * kotlin.math.PI * 440.0 * i / 48000.0) * 14000.0).toInt().toShort()
+                input.putShort(sample)
+                input.putShort(sample)
+            }
+            input.flip()
+            processor.queueInput(input)
+            val out = processor.output
+            assertEquals("output frame byte size must match input for ${cfg.preset}", frames * 4, out.remaining())
+            var energy = 0L
+            while (out.remaining() >= 2) {
+                val s = out.short.toInt()
+                energy += kotlin.math.abs(s)
+            }
+            assertTrue("DSP output must remain audible (non-zero) after switching to ${cfg.preset}/${cfg.reverb}", energy > 10_000L)
+        }
+    }
 }

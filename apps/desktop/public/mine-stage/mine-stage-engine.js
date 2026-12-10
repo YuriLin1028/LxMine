@@ -9643,8 +9643,8 @@ function lyricPrimaryVirtualPrefixKey() {
   var transLen = lyricsTranslationLines ? lyricsTranslationLines.length : 0;
   var first = linesLen ? lyricsLines[0] : null;
   var last = linesLen ? lyricsLines[linesLen - 1] : null;
-  var firstT = first && first.translation ? String(first.translation).slice(0, 12) : '';
-  var lastT = last && last.translation ? String(last.translation).slice(0, 12) : '';
+  var firstT = first && first.translation ? String(first.translation) : '';
+  var lastT = last && last.translation ? String(last.translation) : '';
   var m = _lyricPrefixKeyMemo;
   if (m.transActive === transActive && m.wrapBucket === wrapBucket && m.gap === gap &&
       m.scale === scale && m.spread === spread && m.linesRef === lyricsLines &&
@@ -10256,6 +10256,28 @@ function finalizeLyricMaskLayoutBuild(state) {
   var wrapBandBotY = wrapBandTopY + wrappedSubLines * singleSubStep;
   var wrapTopV = clampRange(1 - wrapBandTopY / Math.max(1, H), 0, 1);
   var wrapBotV = clampRange(1 - wrapBandBotY / Math.max(1, H), 0, 1);
+  var wrapFrac = [1, 0, 0];
+  var wrapSpan = [Math.max(0.001, activeWidth / Math.max(1, W)), 0, 0];
+  if (lines.length === 1 && wrappedSubLines > 1) {
+    var subWidths = [];
+    var totalSubW = 0;
+    for (var sbi = 0; sbi < Math.min(3, wrappedSubLines); sbi++) {
+      var sw = Math.max(1, lyricMeasureEntryWidthAtSize(ctx, singleEntrySubLines[sbi] || '', activeEntry, activeDrawFontSize, lyricEntryWeight(activeEntry)) * fitScaleX);
+      subWidths.push(sw);
+      totalSubW += sw;
+    }
+    totalSubW = Math.max(1, totalSubW);
+    wrapFrac = [
+      (subWidths[0] || 0) / totalSubW,
+      (subWidths[1] || 0) / totalSubW,
+      (subWidths[2] || 0) / totalSubW
+    ];
+    wrapSpan = [
+      clampRange((subWidths[0] || activeWidth) / Math.max(1, W), 0.01, 1),
+      clampRange((subWidths[1] || activeWidth) / Math.max(1, W), 0.01, 1),
+      clampRange((subWidths[2] || activeWidth) / Math.max(1, W), 0.01, 1)
+    ];
+  }
   state.result = {
     payload: payload,
     entries: entries,
@@ -10275,6 +10297,8 @@ function finalizeLyricMaskLayoutBuild(state) {
     wrappedSubLinesByEntry: wrappedSubLinesByEntry,
     wrapTopV: wrapTopV,
     wrapBotV: wrapBotV,
+    wrapFrac: wrapFrac,
+    wrapSpan: wrapSpan,
     textMin: (W / 2 - activeWidth / 2) / W,
     textMax: (W / 2 + activeWidth / 2) / W
   };
@@ -10481,7 +10505,9 @@ function makeLyricMask(input, layoutOverride) {
     wrappedSubLines: layout.wrappedSubLines || 1,
     wrappedSubLinesByEntry: layout.wrappedSubLinesByEntry || [],
     wrapTopV: layout.wrapTopV != null ? layout.wrapTopV : 1,
-    wrapBotV: layout.wrapBotV != null ? layout.wrapBotV : 0
+    wrapBotV: layout.wrapBotV != null ? layout.wrapBotV : 0,
+    wrapFrac: layout.wrapFrac || [1, 0, 0],
+    wrapSpan: layout.wrapSpan || [Math.max(0.01, (layout.textMax || 1) - (layout.textMin || 0)), 0, 0]
   };
 }
 
@@ -11164,6 +11190,8 @@ function makeLyricShaderMaterial(mask, pal, motionProfile) {
       uWrapLines: { value: Math.max(1, Number(mask.wrappedSubLines) || 1) },
       uWrapTopV: { value: mask.wrapTopV != null ? Number(mask.wrapTopV) : 1.0 },
       uWrapBotV: { value: mask.wrapBotV != null ? Number(mask.wrapBotV) : 0.0 },
+      uWrapFrac: { value: new THREE.Vector3(mask.wrapFrac ? mask.wrapFrac[0] : 1, mask.wrapFrac ? mask.wrapFrac[1] : 0, mask.wrapFrac ? mask.wrapFrac[2] : 0) },
+      uWrapSpan: { value: new THREE.Vector3(mask.wrapSpan ? mask.wrapSpan[0] : Math.max(0.01, mask.textMax - mask.textMin), mask.wrapSpan ? mask.wrapSpan[1] : Math.max(0.01, mask.textMax - mask.textMin), mask.wrapSpan ? mask.wrapSpan[2] : Math.max(0.01, mask.textMax - mask.textMin)) },
       uOpacity: { value: 0 },
       uThemeLight: typeof LxMineAppearance !== 'undefined' ? LxMineAppearance.uniform : { value: 0 },
       uMaskTexel: { value: new THREE.Vector2(2 / Math.max(1, Number(mask.width) || 1), 2 / Math.max(1, Number(mask.height) || 1)) },
@@ -11189,7 +11217,7 @@ function makeLyricShaderMaterial(mask, pal, motionProfile) {
       'precision highp float;',
       'uniform sampler2D uMap;',
       'uniform float uTime,uProgress,uTextMin,uTextMax,uWrapLines,uWrapTopV,uWrapBotV,uOpacity,uFeather,uSolar,uSweep,uShimmer,uGlitch,uGlitchSlice,uGlitchChroma,uGlitchRate,uGlitchSeed,uGlitchBurst,uEdgeBoost,uActiveMix;',
-      'uniform vec3 uBaseColor,uHiColor,uGlowColor,uSolarColor;',
+      'uniform vec3 uBaseColor,uHiColor,uGlowColor,uSolarColor,uWrapFrac,uWrapSpan;',
       'uniform float uThemeLight;',
       'uniform vec2 uMaskTexel;',
       'varying vec2 vUv;',
@@ -11221,7 +11249,12 @@ function makeLyricShaderMaterial(mask, pal, motionProfile) {
       '    if (uWrapLines > 1.5) {',
       '      float bandH = max(0.001, (uWrapTopV - uWrapBotV) / uWrapLines);',
       '      float subIdx = clamp(floor((uWrapTopV - uv.y) / bandH), 0.0, uWrapLines - 1.0);',
-      '      p = (subIdx + lineP) / uWrapLines;',
+      '      float subSpan = subIdx < 0.5 ? uWrapSpan.x : (subIdx < 1.5 ? uWrapSpan.y : uWrapSpan.z);',
+      '      float subMin = 0.5 - subSpan * 0.5;',
+      '      float subP = clamp((uv.x - subMin) / max(0.001, subSpan), 0.0, 1.0);',
+      '      float subStart = subIdx < 0.5 ? 0.0 : (subIdx < 1.5 ? uWrapFrac.x : (uWrapFrac.x + uWrapFrac.y));',
+      '      float subFrac = subIdx < 0.5 ? uWrapFrac.x : (subIdx < 1.5 ? uWrapFrac.y : uWrapFrac.z);',
+      '      p = subStart + subP * subFrac;',
       '    }',
       '    float filled = (1.0-smoothstep(uProgress,uProgress+uFeather,p))*clamp(uActiveMix,0.0,1.0);',
       '    vec3 ink = mix(uBaseColor,uHiColor,filled*0.88);',
@@ -11235,7 +11268,12 @@ function makeLyricShaderMaterial(mask, pal, motionProfile) {
       '  if (uWrapLines > 1.5) {',
       '    float bandH = max(0.001, (uWrapTopV - uWrapBotV) / uWrapLines);',
       '    float subIdx = clamp(floor((uWrapTopV - uv.y) / bandH), 0.0, uWrapLines - 1.0);',
-      '    p = (subIdx + lineP) / uWrapLines;',
+      '    float subSpan = subIdx < 0.5 ? uWrapSpan.x : (subIdx < 1.5 ? uWrapSpan.y : uWrapSpan.z);',
+      '    float subMin = 0.5 - subSpan * 0.5;',
+      '    float subP = clamp((uv.x - subMin) / max(0.001, subSpan), 0.0, 1.0);',
+      '    float subStart = subIdx < 0.5 ? 0.0 : (subIdx < 1.5 ? uWrapFrac.x : (uWrapFrac.x + uWrapFrac.y));',
+      '    float subFrac = subIdx < 0.5 ? uWrapFrac.x : (subIdx < 1.5 ? uWrapFrac.y : uWrapFrac.z);',
+      '    p = subStart + subP * subFrac;',
       '  }',
       '  float filled = (1.0 - smoothstep(uProgress, uProgress + uFeather, p)) * activeMix;',
       '  float edge = (1.0 - smoothstep(0.0, uFeather * 2.8, abs(p - uProgress))) * activeMix;',
@@ -13964,7 +14002,18 @@ function stageLyricWarmupPending() {
   var now = stageLyricNowMs();
   var until = Number(stageLyricWarmup.until) || 0;
   if (until > 0 && now > until + 900) return false;
-  if (stageLyricPrewarm.timer || stageLyricPrewarm.workTimer || stageLyricPrewarm.workRaf || stageLyricPrewarm.build) return true;
+  if (stageLyricPrewarm.timer || stageLyricPrewarm.workTimer || stageLyricPrewarm.workRaf || stageLyricPrewarm.build) {
+    var dueAt = Number(stageLyricPrewarm.dueAt) || 0;
+    if (dueAt > 0 && now > dueAt + 1400) {
+      if (typeof disposeStageLyricPrewarmMesh === 'function') disposeStageLyricPrewarmMesh();
+      return false;
+    }
+    if (until <= 0 && dueAt <= 0) {
+      if (!stageLyricPrewarm.dueAt) stageLyricPrewarm.dueAt = now + 450;
+      else if (now > stageLyricPrewarm.dueAt + 1400) return false;
+    }
+    return true;
+  }
   if (normalizeLyricDisplayMode(fx && fx.lyricDisplayMode) === 'single') {
     var singleLineIndex = stageLyricSingleLineBootstrapIndex();
     if (singleLineIndex >= 0 && stageLyricSingleLineIndexPrewarmReady(singleLineIndex)) return false;
@@ -16516,8 +16565,8 @@ function stageLyricTrackKeyForMode(mode) {
     first ? normalizeStageLyricText(first.text).slice(0, 16) : '',
     last ? normalizeStageLyricText(last.text).slice(0, 16) : '',
     lyricsTranslationLines ? lyricsTranslationLines.length : 0,
-    first ? normalizeLyricTranslationText(first.translation).slice(0, 16) : '',
-    last ? normalizeLyricTranslationText(last.translation).slice(0, 16) : ''
+    first ? normalizeLyricTranslationText(first.translation) : '',
+    last ? normalizeLyricTranslationText(last.translation) : ''
   ].join('|');
 }
 var stageLyricTrackCache = { key: '', entries: null, lineMap: null, start: 0, end: -1 };

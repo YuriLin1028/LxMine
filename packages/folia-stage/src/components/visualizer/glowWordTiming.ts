@@ -33,12 +33,15 @@ export const resolveGlowWordRenderProfile = (line: Line | null | undefined): Glo
 };
 
 export const getGlowWordActiveEndTime = (word: WordType, renderProfile: GlowWordRenderProfile) => {
+    if (word.endTime > word.startTime) {
+        return Math.min(renderProfile.lineRenderEndTime, word.endTime);
+    }
     if (renderProfile.wordRevealMode === 'instant') {
         return renderProfile.lineRenderEndTime;
     }
 
     if (renderProfile.wordRevealMode === 'fast') {
-        return Math.min(renderProfile.lineRenderEndTime, Math.max(word.endTime, word.startTime + 0.12));
+        return Math.min(renderProfile.lineRenderEndTime, Math.max(word.endTime, word.startTime + 0.08));
     }
 
     return word.endTime;

@@ -166,7 +166,7 @@ test('large playlist import renews its idle deadline after successful pages and 
 test('aggregated native search appends delayed provider pages without inserting before displayed results', async () => {
   const source = fs.readFileSync(new URL('../entry/src/main/ets/services/SearchApi.ets', import.meta.url), 'utf8');
   const fn = stripTypeScriptTypes(source.slice(source.indexOf('export async function searchAllLx')).replace('export ', ''), { mode: 'transform' });
-  const search = vm.runInNewContext(fn + ';searchAllLx', { searchLx: async (platform, _, page) => {
+  const search = vm.runInNewContext(fn + ';searchAllLx', { huaweiMusic: { isDigestConfigured: () => false }, searchLx: async (platform, _, page) => {
     await new Promise(resolve => setTimeout(resolve, platform === 'kw' ? 8 : 1));
     return { items: [{ source: platform, id: String(page) }], total: 100, hasMore: page < 2 };
   } });

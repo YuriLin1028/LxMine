@@ -279,6 +279,28 @@ function finalizeLyricMaskLayoutBuild(state) {
   var wrapBandBotY = wrapBandTopY + wrappedSubLines * singleSubStep;
   var wrapTopV = clampRange(1 - wrapBandTopY / Math.max(1, H), 0, 1);
   var wrapBotV = clampRange(1 - wrapBandBotY / Math.max(1, H), 0, 1);
+  var wrapFrac = [1, 0, 0];
+  var wrapSpan = [Math.max(0.001, activeWidth / Math.max(1, W)), 0, 0];
+  if (lines.length === 1 && wrappedSubLines > 1) {
+    var subWidths = [];
+    var totalSubW = 0;
+    for (var sbi = 0; sbi < Math.min(3, wrappedSubLines); sbi++) {
+      var sw = Math.max(1, lyricMeasureEntryWidthAtSize(ctx, singleEntrySubLines[sbi] || '', activeEntry, activeDrawFontSize, lyricEntryWeight(activeEntry)) * fitScaleX);
+      subWidths.push(sw);
+      totalSubW += sw;
+    }
+    totalSubW = Math.max(1, totalSubW);
+    wrapFrac = [
+      (subWidths[0] || 0) / totalSubW,
+      (subWidths[1] || 0) / totalSubW,
+      (subWidths[2] || 0) / totalSubW
+    ];
+    wrapSpan = [
+      clampRange((subWidths[0] || activeWidth) / Math.max(1, W), 0.01, 1),
+      clampRange((subWidths[1] || activeWidth) / Math.max(1, W), 0.01, 1),
+      clampRange((subWidths[2] || activeWidth) / Math.max(1, W), 0.01, 1)
+    ];
+  }
   state.result = {
     payload: payload,
     entries: entries,
@@ -298,6 +320,8 @@ function finalizeLyricMaskLayoutBuild(state) {
     wrappedSubLinesByEntry: wrappedSubLinesByEntry,
     wrapTopV: wrapTopV,
     wrapBotV: wrapBotV,
+    wrapFrac: wrapFrac,
+    wrapSpan: wrapSpan,
     textMin: (W / 2 - activeWidth / 2) / W,
     textMax: (W / 2 + activeWidth / 2) / W
   };
@@ -504,7 +528,9 @@ function makeLyricMask(input, layoutOverride) {
     wrappedSubLines: layout.wrappedSubLines || 1,
     wrappedSubLinesByEntry: layout.wrappedSubLinesByEntry || [],
     wrapTopV: layout.wrapTopV != null ? layout.wrapTopV : 1,
-    wrapBotV: layout.wrapBotV != null ? layout.wrapBotV : 0
+    wrapBotV: layout.wrapBotV != null ? layout.wrapBotV : 0,
+    wrapFrac: layout.wrapFrac || [1, 0, 0],
+    wrapSpan: layout.wrapSpan || [Math.max(0.01, (layout.textMax || 1) - (layout.textMin || 0)), 0, 0]
   };
 }
 

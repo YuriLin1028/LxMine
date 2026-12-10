@@ -44,6 +44,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
@@ -240,6 +241,7 @@ fun DockLayer(
                         size = coverSize,
                         positionMsProvider = positionMsProvider,
                         duration = duration,
+                        colorFirst = colorFirst,
                         colorLast = colorLast,
                         onClick = onPlayer,
                     )
@@ -600,6 +602,7 @@ private fun DockCover(
     size: Float,
     positionMsProvider: () -> Long,
     duration: Long,
+    colorFirst: Color,
     colorLast: Color,
     onClick: () -> Unit,
 ) {
@@ -614,7 +617,16 @@ private fun DockCover(
             }
         }
     }
-    val ringBrush = remember(colorLast) { Brush.sweepGradient(listOf(ACCENT, colorLast)) }
+    // 纯封面取色平滑闭合渐变（去除了主题色混入，rotate(-90f) 使 0.0 对齐 12 点钟起笔，0.0 -> 0.5 -> 1.0 首尾同色零断层）。
+    val ringC1 = remember(colorFirst, AppAppearance.light) { adaptProgressColor(colorFirst, onDark = !AppAppearance.light) }
+    val ringC2 = remember(colorLast, AppAppearance.light) { adaptProgressColor(colorLast, onDark = !AppAppearance.light) }
+    val ringBrush = remember(ringC1, ringC2) {
+        Brush.sweepGradient(
+            0.0f to ringC1,
+            0.5f to ringC2,
+            1.0f to ringC1,
+        )
+    }
     val coverGrad = remember(song?.name) { Brush.linearGradient(glacialGradFor(song?.name.orEmpty())) }
     Box(
         modifier = Modifier
@@ -637,15 +649,17 @@ private fun DockCover(
                 style = Stroke(width = stroke),
             )
             if (progress > 0f) {
-                drawArc(
-                    brush = ringBrush,
-                    startAngle = -90f,
-                    sweepAngle = progress * 360f,
-                    useCenter = false,
-                    topLeft = Offset(inset, inset),
-                    size = Size(this.size.width - stroke, this.size.height - stroke),
-                    style = Stroke(width = stroke, cap = StrokeCap.Round),
-                )
+                rotate(degrees = -90f) {
+                    drawArc(
+                        brush = ringBrush,
+                        startAngle = 0f,
+                        sweepAngle = progress * 360f,
+                        useCenter = false,
+                        topLeft = Offset(inset, inset),
+                        size = Size(this.size.width - stroke, this.size.height - stroke),
+                        style = Stroke(width = stroke, cap = StrokeCap.Round),
+                    )
+                }
             }
         }
         Box(

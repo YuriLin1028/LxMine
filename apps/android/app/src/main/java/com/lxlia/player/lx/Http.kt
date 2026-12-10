@@ -17,9 +17,29 @@ object Http {
 
     private val userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
-    fun get(url: String, referer: String = "", timeoutMs: Long = 15000): String {
+    fun get(url: String, referer: String = "", timeoutMs: Long = 15000, cookie: String = ""): String {
         val builder = Request.Builder().url(url).header("User-Agent", userAgent)
         if (referer.isNotEmpty()) builder.header("Referer", referer)
+        if (cookie.isNotEmpty()) builder.header("Cookie", cookie)
+        val client = if (timeoutMs != 15000L) {
+            client.newBuilder()
+                .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                .build()
+        } else client
+        client.newCall(builder.build()).execute().use { response ->
+            if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code}")
+            return response.body?.string() ?: ""
+        }
+    }
+
+    fun postJson(url: String, jsonBody: String, referer: String = "", cookie: String = "", timeoutMs: Long = 15000): String {
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", userAgent)
+            .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        if (referer.isNotEmpty()) builder.header("Referer", referer)
+        if (cookie.isNotEmpty()) builder.header("Cookie", cookie)
         val client = if (timeoutMs != 15000L) {
             client.newBuilder()
                 .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)

@@ -9,7 +9,7 @@ export function formatTime(ms: number): string {
 }
 export function platformName(source: string): string {
   if (source === 'all') return '聚合';
-  return source === 'wy' ? '网易云' : source === 'tx' ? 'QQ 音乐' : source === 'kg' ? '酷狗' : source === 'qishui' ? '汽水' : source === 'mg' ? '咪咕' : source === 'local' ? '本地' : '酷我';
+  return source === 'wy' ? '网易云音乐' : source === 'tx' ? 'QQ 音乐' : source === 'kg' ? '酷狗音乐' : source === 'qishui' ? '汽水音乐' : source === 'mg' ? '咪咕音乐' : (source === 'hw' || source === 'huawei') ? '华为音乐' : source === 'local' ? '本地' : '酷我音乐';
 }
 export function devicePlatformName(platform: string): string {
   switch (platform) {
@@ -29,6 +29,7 @@ export function sourceBadge(source: string | undefined | null): Resource | null 
   if (source === 'tx') return $r('app.media.ic_src_tx');
   if (source === 'kg') return $r('app.media.ic_src_kg');
   if (source === 'kw') return $r('app.media.ic_src_kw');
+  if (source === 'hw' || source === 'huawei') return $r('app.media.ic_src_hw');
   return null;
 }
 export function formatPlayCount(count: number): string {

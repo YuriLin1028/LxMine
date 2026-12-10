@@ -3,6 +3,7 @@ import { Song } from '../model/Song';
 import { searchLx } from './SearchApi';
 import { LxHost } from './LxRuntime';
 import { MusicPlaylist } from './MusicLibrary';
+import { huaweiMusic } from './HuaweiMusicService';
 
 export interface FeedPlaylist {
   source?: string;
@@ -202,6 +203,23 @@ export async function loadMergedHome(
         reasons.push(`${platform}: ${error.message}`);
         return null;
       })));
+  try {
+    const hwSlice = await huaweiMusic.buildHomeFeedSlice();
+    if (hwSlice) {
+      const firstCover = hwSlice.recommend.find((p) => p.cover.length > 0)?.cover
+        ?? hwSlice.hot.find((p) => p.cover.length > 0)?.cover
+        ?? hwSlice.newSongs.find((s) => s.coverUrl.length > 0)?.coverUrl ?? '';
+      const hwLite: PlatformLite = {
+        source: 'hw',
+        recommend: hwSlice.recommend.map((p): FeedPlaylist => ({ id: p.id, name: p.name, cover: p.cover, count: p.count, playCount: p.playCount, source: 'hw', kind: p.kind })),
+        hot: hwSlice.hot.map((p): FeedPlaylist => ({ id: p.id, name: p.name, cover: p.cover, count: p.count, playCount: p.playCount, source: 'hw', kind: p.kind })),
+        charts: hwSlice.charts.map((p): FeedPlaylist => ({ id: p.id, name: p.name, cover: p.cover, count: p.count, playCount: p.playCount, source: 'hw', kind: p.kind })),
+        newSongs: hwSlice.newSongs,
+        categories: firstCover ? [{ id: 'hw', name: '华为音乐' }] : [],
+      };
+      parts.push(hwLite);
+    }
+  } catch (_) {}
   const ok = parts.filter((part: PlatformLite | null) => part !== null) as PlatformLite[];
   if (!ok.length) throw new Error(`所有平台的首页都暂不可用 ${reasons.join(' | ')}`);
   const sanitizeList = (list: FeedPlaylist[]): FeedPlaylist[] => list.map((p: FeedPlaylist): FeedPlaylist => {
@@ -577,9 +595,11 @@ export async function enrichPersonalizedHome(
   habitPlatformStats.forEach((count: number, src: string) => {
     platformAffinity.set(src, (platformAffinity.get(src) ?? 0) + count * 1.5);
   });
-  // 2. 最近播放（前 6 首短期避让，其余按近因衰减加权；已屏蔽/不感兴趣不参与口味画像）
-  for (let i = 0; i < Math.min(recentSongs.length, 50); i += 1) {
-    const song = recentSongs[i];
+  // 2. 最近播放（前 6 首短期避让，其余按近因衰减加权；融合华为最近播放种子）
+  const hwRecent = huaweiMusic.effectiveRecent();
+  const mergedRecent: Song[] = recentSongs.concat(hwRecent);
+  for (let i = 0; i < Math.min(mergedRecent.length, 60); i += 1) {
+    const song = mergedRecent[i];
     if (isHidden(song)) continue;
     if (i < 6) recentBlocked.add(canonicalSongKey(song));
     addArtistWeight(song.singer, Math.max(0.8, 3.4 - i * 0.05));
@@ -587,8 +607,17 @@ export async function enrichPersonalizedHome(
       platformAffinity.set(song.source, (platformAffinity.get(song.source) ?? 0) + 1);
     }
   }
-  // 3. 收藏与自建歌单（对数饱和封顶，避免静态老收藏永久压制实时听歌画像）
+  // 3. 收藏与自建歌单（对数饱和封顶，融合华为收藏种子）
   const favArtistCounts = new Map<string, number>();
+  for (const hwFav of huaweiMusic.effectiveFavorites().slice(0, 120)) {
+    if (isHidden(hwFav)) continue;
+    for (const name of splitArtists(hwFav.singer)) {
+      const norm = normArtistToken(name);
+      if (!norm || blockedNorms.has(norm)) continue;
+      if (!displayNames.has(norm)) displayNames.set(norm, name);
+      favArtistCounts.set(norm, (favArtistCounts.get(norm) ?? 0) + 1);
+    }
+  }
   for (const list of playlists) {
     for (const song of (list.songs ?? []).slice(0, 120)) {
       if (isHidden(song)) continue;

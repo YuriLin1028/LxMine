@@ -45,7 +45,7 @@ val HOME_CHIP_ITEMS: List<HomeChipItem> = listOf(
     HomeChipItem("歌单分类", "分类", "category", "chip_more.svg", "chip_more_on.svg"),
 )
 
-val HOME_CHIPS_VERTICAL_PAD: Dp = 0.dp
+val HOME_CHIPS_VERTICAL_PAD: Dp = 12.dp
 private const val HOME_CHIP_MIN_WIDTH_DP = 104f
 private const val HOME_CHIP_GAP_DP = 10f
 
@@ -134,7 +134,7 @@ fun HomeChips(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = horizontalPadding),
+                    .padding(horizontal = horizontalPadding, vertical = HOME_CHIPS_VERTICAL_PAD),
                 horizontalArrangement = Arrangement.spacedBy(HOME_CHIP_GAP_DP.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -149,7 +149,7 @@ fun HomeChips(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(hScroll)
-                        .padding(horizontal = horizontalPadding),
+                        .padding(horizontal = horizontalPadding, vertical = HOME_CHIPS_VERTICAL_PAD),
                     horizontalArrangement = Arrangement.spacedBy(HOME_CHIP_GAP_DP.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {

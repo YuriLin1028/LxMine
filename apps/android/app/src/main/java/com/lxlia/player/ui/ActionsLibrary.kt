@@ -214,6 +214,7 @@ fun AppViewModel.removeSongFromPlaylist(playlistId: String, song: Song) {
     if (openedPlaylist?.id == updated.id) openedPlaylist = updated
     save()
     scheduleAutoPlaylistSync()
+    syncCloudPlaylistSongIfNeeded(current.id, song, add = false)
     notify("已从「${current.name}」移除", 1500)
 }
 
@@ -309,6 +310,7 @@ fun AppViewModel.deleteOpenedPlaylist() {
 fun AppViewModel.confirmDeletePlaylist() {
     val list = pendingDeletePlaylist ?: return
     pendingDeletePlaylist = null
+    syncCloudPlaylistDeleteIfNeeded(list.id)
     playlists = playlists.filter { it.id != list.id }
     if (openedPlaylist?.id == list.id) closeOpenedPlaylist()
     save()

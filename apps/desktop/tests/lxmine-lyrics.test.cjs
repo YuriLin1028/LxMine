@@ -86,10 +86,17 @@ test('both lyric renderers use measured word widths, identical timing gaps and t
   const dynamic = vm.runInNewContext(dynamicSource.slice(start, end) + ';getLyricLineProgress', {
     LxMineLyrics: lyrics, audio: { duration: 8 }, lyricKaraokeWordRanges: () => ranges
   });
-  for (const [time, expected] of [[1, 0], [1.5, .125], [2.5, .25], [3.04, .625], [3.08, 1]]) {
+  for (const [time, expected] of [[1, 0], [1.5, .125], [2.5, .25], [3.02, .625], [3.04, 1]]) {
     assert(Math.abs(dynamic(lines[0], lines[1], time) - expected) < 1e-9);
     assert.equal(dynamic(lines[0], lines[1], time), lyrics.lineProgress(lines[0], lines[1], time, 8, ranges));
   }
+  const desktopSchemaLines = lyrics.stageLines([{ timeMs: 1000, text: 'AB', words: [
+    { text: 'A', startMs: 1000, endMs: 1200 }, { text: 'B', startMs: 1500, endMs: 1700 }
+  ] }, { timeMs: 4000, text: 'C' }], 6000);
+  assert.equal(desktopSchemaLines[0].words[0].t, 1);
+  assert.equal(desktopSchemaLines[0].words[0].d, 0.2);
+  assert.equal(desktopSchemaLines[0].words[1].t, 1.5);
+  assert.equal(desktopSchemaLines[0].words[1].d, 0.2);
   assert(Math.abs(lyrics.karaokeCoverage(.4, .415, lyrics.feather(true)) - .5) < 1e-12);
   assert.equal(lyrics.karaokeCoverage(.4, .6, lyrics.feather(true)), 0);
   assert.equal(lyrics.karaokeCoverage(.4, .2, lyrics.feather(true)), 1);

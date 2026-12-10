@@ -205,6 +205,130 @@ data class LanPushResult(
     val acceptedIntroducedIds: List<String> = emptyList(),
 )
 
+data class LanPlaybackSummary(
+    val rev: Long,
+    val songKey: String,
+    val source: String,
+    val id: String,
+    val name: String,
+    val singer: String,
+    val albumName: String = "",
+    val albumId: String = "",
+    val coverUrl: String = "",
+    val durationMs: Long = 0L,
+    val positionMs: Long = 0L,
+    val playing: Boolean = false,
+    val updatedAt: Long = 0L,
+    val receivedAt: Long = System.currentTimeMillis(),
+    val peerClockAgeMs: Long = 0L,
+    val hash: String = "",
+    val strMediaMid: String = "",
+    val songId: String = "",
+) {
+    fun livePositionMs(now: Long = System.currentTimeMillis()): Long {
+        if (!playing) return positionMs.coerceAtLeast(0L)
+        val raw = positionMs + peerClockAgeMs + (now - receivedAt).coerceAtLeast(0L)
+        return if (durationMs > 0L) raw.coerceIn(0L, durationMs) else raw.coerceAtLeast(0L)
+    }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("rev", rev)
+        put("songKey", songKey)
+        put("source", source)
+        put("id", id)
+        put("name", name)
+        put("singer", singer)
+        put("albumName", albumName)
+        if (albumId.isNotEmpty()) put("albumId", albumId)
+        put("coverUrl", coverUrl)
+        put("durationMs", durationMs)
+        put("positionMs", positionMs)
+        put("playing", playing)
+        put("updatedAt", updatedAt)
+        if (hash.isNotEmpty()) put("hash", hash)
+        if (strMediaMid.isNotEmpty()) put("strMediaMid", strMediaMid)
+        if (songId.isNotEmpty()) put("songId", songId)
+    }
+
+    fun toSong(): com.lxlia.player.model.Song = com.lxlia.player.model.Song(
+        source = source.ifEmpty { "wy" },
+        hash = hash.ifEmpty { null },
+        id = id,
+        name = name,
+        singer = singer,
+        albumName = albumName,
+        albumId = albumId,
+        durationMs = durationMs,
+        coverUrl = coverUrl,
+        strMediaMid = strMediaMid,
+        songId = songId,
+    )
+
+    companion object {
+        fun fromJson(obj: JSONObject?, msgTs: Long = System.currentTimeMillis()): LanPlaybackSummary? {
+            if (obj == null) return null
+            val id = obj.optString("id").trim()
+            val source = obj.optString("source").trim().ifEmpty { "wy" }
+            val name = obj.optString("name").trim()
+            if (id.isEmpty() || name.isEmpty() || source == "local" || id.startsWith("local:")) return null
+            val now = System.currentTimeMillis()
+            val updatedAt = obj.optLong("updatedAt", msgTs).takeIf { it > 0L } ?: now
+            val refTs = if (msgTs > 0L) msgTs else now
+            val peerClockAgeMs = (refTs - updatedAt).coerceIn(0L, 5000L)
+            val cover = obj.optString("coverUrl").trim().takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }.orEmpty()
+            return LanPlaybackSummary(
+                rev = obj.optLong("rev", updatedAt),
+                songKey = obj.optString("songKey").trim().ifEmpty { "$source:$id" }.take(120),
+                source = source.take(24),
+                id = id.take(100),
+                name = name.take(96),
+                singer = obj.optString("singer").take(80),
+                albumName = obj.optString("albumName").take(80),
+                albumId = obj.optString("albumId").take(64),
+                coverUrl = cover.take(260),
+                durationMs = obj.optLong("durationMs", 0L).coerceAtLeast(0L),
+                positionMs = obj.optLong("positionMs", 0L).coerceAtLeast(0L),
+                playing = obj.optBoolean("playing", false),
+                updatedAt = updatedAt,
+                receivedAt = now,
+                peerClockAgeMs = peerClockAgeMs,
+                hash = obj.optString("hash").take(80),
+                strMediaMid = obj.optString("strMediaMid").take(80),
+                songId = obj.optString("songId").take(64),
+            )
+        }
+
+        fun changed(prev: LanPlaybackSummary?, next: LanPlaybackSummary?): Boolean {
+            if (prev == null && next == null) return false
+            if (prev == null || next == null) return true
+            if (prev.songKey != next.songKey || prev.playing != next.playing) return true
+            if (prev.name != next.name || prev.singer != next.singer || prev.coverUrl != next.coverUrl) return true
+            if (prev.rev != next.rev) return true
+            val prevLive = prev.livePositionMs(next.receivedAt)
+            val nextLive = next.positionMs + next.peerClockAgeMs
+            return kotlin.math.abs(nextLive - prevLive) >= 2500L
+        }
+    }
+}
+
+data class LanHandoffClaimRequest(
+    val peerId: String,
+    val peerName: String,
+    val peerPlatform: String,
+    val songKey: String,
+    val pausePeer: Boolean = true,
+    val viaUdp: Boolean = false,
+)
+
+data class LanHandoffClaimResult(
+    val accepted: Boolean,
+    val paused: Boolean = false,
+    val song: com.lxlia.player.model.Song? = null,
+    val queue: List<com.lxlia.player.model.Song> = emptyList(),
+    val positionMs: Long = 0L,
+    val playing: Boolean = false,
+)
+
 data class LanDevice(
     val id: String,
     val name: String,
@@ -217,6 +341,7 @@ data class LanDevice(
     val pullRequests: List<String> = emptyList(),
     val autoSyncPlaylists: Boolean = false,
     val syncDigest: String = "",
+    val playback: LanPlaybackSummary? = null,
 )
 
 data class AutoSyncExchangeResult(
@@ -392,6 +517,7 @@ class LanSyncServer(private val confirmationTimeoutMs: Long = 120000) {
     var onAcceptVouch: ((voucherId: String, introduced: IntroducedPeer) -> LanPushResult)? = null
     var onUnpair: ((peerId: String) -> Unit)? = null
     var onPeerAnnounce: ((JSONObject, String) -> Unit)? = null
+    var onHandoffClaim: ((LanHandoffClaimRequest) -> JSONObject?)? = null
     var onAutoPlaylists: ((peerId: String, peerName: String, peerDigest: String, playlists: List<MusicPlaylist>) -> AutoSyncExchangeResult)? = null
 
     private fun isTrusted(peerId: String, token: String): Boolean =
@@ -754,6 +880,32 @@ class LanSyncServer(private val confirmationTimeoutMs: Long = 120000) {
         }
         if (method == "POST" && path == "/lxlia-sync/unpair") {
             handleUnpair(socket, body)
+            return
+        }
+        if (method == "POST" && path == "/lxlia-sync/handoff-claim") {
+            val obj = runCatching { JSONObject(body) }.getOrNull()
+            val dev = obj?.optJSONObject("device")
+            val peerId = dev?.optString("id").orEmpty()
+            if (obj == null || obj.optString("protocol") != SYNC_PROTOCOL || peerId.isEmpty() || peerId == this.deviceId) {
+                reply(socket, 400, """{"accepted":false,"message":"invalid handoff claim"}""")
+                return
+            }
+            val res = runCatching {
+                onHandoffClaim?.invoke(
+                    LanHandoffClaimRequest(
+                        peerId = peerId,
+                        peerName = dev?.optString("name").orEmpty().ifEmpty { "LxMine" },
+                        peerPlatform = dev?.optString("platform").orEmpty().ifEmpty { "unknown" },
+                        songKey = obj.optString("songKey"),
+                        pausePeer = obj.optBoolean("pausePeer", true),
+                    ),
+                )
+            }.getOrNull()
+            if (res == null || !res.optBoolean("accepted", false)) {
+                reply(socket, 404, """{"accepted":false,"message":"no active playback"}""")
+            } else {
+                reply(socket, 200, res.toString())
+            }
             return
         }
         if (method == "POST" && path == "/lxlia-sync/auto-playlists") {
@@ -1145,6 +1297,50 @@ object LanSyncClient {
 
     fun pushAutoPlaylists(device: LanDevice, bundle: JSONObject): Boolean =
         exchangeAutoPlaylists(device, bundle).accepted
+
+    fun claimHandoff(device: LanDevice, selfId: String, selfName: String, songKey: String): LanHandoffClaimResult? {
+        if (device.address.isEmpty() || device.port !in 1..65535) return null
+        val payload = JSONObject()
+            .put("protocol", SYNC_PROTOCOL)
+            .put("type", "handoff-claim")
+            .put("device", JSONObject().put("id", selfId).put("name", selfName).put("platform", "android"))
+            .put("songKey", songKey)
+            .put("pausePeer", true)
+        val req = Request.Builder()
+            .url("http://${device.address}:${device.port}/lxlia-sync/handoff-claim")
+            .header("content-type", "application/json; charset=utf-8")
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        val handoffClient = fastClient.newBuilder()
+            .connectTimeout(1500, TimeUnit.MILLISECONDS)
+            .readTimeout(1800, TimeUnit.MILLISECONDS)
+            .build()
+        return runCatching {
+            handoffClient.newCall(req).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val obj = JSONObject(response.body?.string().orEmpty())
+                if (!obj.optBoolean("accepted", false)) return@use null
+                val songObj = obj.optJSONObject("song") ?: return@use null
+                val song = com.lxlia.player.model.Song.fromJson(songObj) ?: return@use null
+                val qArr = obj.optJSONArray("queue")
+                val queue = buildList {
+                    if (qArr != null) {
+                        for (i in 0 until qArr.length()) {
+                            qArr.optJSONObject(i)?.let { com.lxlia.player.model.Song.fromJson(it) }?.let { add(it) }
+                        }
+                    }
+                }
+                LanHandoffClaimResult(
+                    accepted = true,
+                    paused = obj.optBoolean("paused", false),
+                    song = song,
+                    queue = queue,
+                    positionMs = obj.optLong("positionMs", 0L).coerceAtLeast(0L),
+                    playing = obj.optBoolean("playing", false),
+                )
+            }
+        }.getOrNull()
+    }
 }
 
 /**
@@ -1206,6 +1402,8 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
     var pullRequests: () -> JSONArray = { JSONArray() }
     var autoSyncProvider: () -> Boolean = { false }
     var syncDigestProvider: () -> String = { "" }
+    var playbackProvider: () -> LanPlaybackSummary? = { null }
+    var onHandoffClaimUdp: ((LanHandoffClaimRequest) -> Unit)? = null
     @Volatile private var broadcasts: Set<String> = setOf("255.255.255.255")
     @Volatile private var gatewayTargets: Set<String> = emptySet()
     @Volatile private var lastBroadcastRefreshAt: Long = 0L
@@ -1344,7 +1542,7 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
         if (directAddress == null && System.currentTimeMillis() - lastBroadcastRefreshAt > 15000L) {
             refreshBroadcasts()
         }
-        val payload = JSONObject()
+        val payloadObj = JSONObject()
             .put("protocol", SYNC_PROTOCOL)
             .put("type", "announce")
             .put("id", deviceId)
@@ -1357,6 +1555,12 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
             .put("port", port)
             .put("ssid", ssid)
             .put("ts", System.currentTimeMillis())
+        playbackProvider()?.let { pb ->
+            if (pb.id.isNotEmpty() && pb.name.isNotEmpty() && pb.source != "local" && !pb.id.startsWith("local:")) {
+                payloadObj.put("playback", pb.toJson())
+            }
+        }
+        val payload = payloadObj
             .toString()
             .toByteArray(Charsets.UTF_8)
         val targets = if (directAddress != null) {
@@ -1376,9 +1580,24 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
 
     fun injectPeer(parsed: JSONObject, address: String, replyUdp: Boolean = true) {
         if (parsed.optString("protocol") != SYNC_PROTOCOL) return
+        val type = parsed.optString("type").ifEmpty { "announce" }
+        if (type == "handoff-claim") {
+            if (parsed.optString("targetId") == deviceId && parsed.optString("fromId").let { it.isNotEmpty() && it != deviceId }) {
+                onHandoffClaimUdp?.invoke(
+                    LanHandoffClaimRequest(
+                        peerId = parsed.optString("fromId"),
+                        peerName = parsed.optString("fromName").ifEmpty { "LxMine" },
+                        peerPlatform = parsed.optString("fromPlatform").ifEmpty { "unknown" },
+                        songKey = parsed.optString("songKey"),
+                        pausePeer = true,
+                        viaUdp = true,
+                    ),
+                )
+            }
+            return
+        }
         val id = parsed.optString("id")
         if (id.isEmpty() || id == deviceId) return
-        val type = parsed.optString("type").ifEmpty { "announce" }
         if (type == "bye") {
             if (devices.remove(id) != null) {
                 onDevices?.invoke(devices.values.sortedBy { it.name })
@@ -1400,6 +1619,7 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
         }
         val now = System.currentTimeMillis()
         val previous = devices[id]
+        val nextPlayback = LanPlaybackSummary.fromJson(parsed.optJSONObject("playback"), parsed.optLong("ts", now))
         val device = LanDevice(
             id = id,
             name = parsed.optString("name").ifEmpty { "LxMine" },
@@ -1412,6 +1632,7 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
             pullRequests = pullIds,
             autoSyncPlaylists = parsed.optBoolean("autoSyncPlaylists", false),
             syncDigest = parsed.optString("syncDigest"),
+            playback = nextPlayback,
         )
         devices[id] = device
         val lastReplied = lastReplyAt[id] ?: 0L
@@ -1427,7 +1648,8 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
             previous.receiveMode != device.receiveMode ||
             previous.autoSyncPlaylists != device.autoSyncPlaylists ||
             previous.syncDigest != device.syncDigest ||
-            previous.pullRequests != device.pullRequests
+            previous.pullRequests != device.pullRequests ||
+            LanPlaybackSummary.changed(previous.playback, device.playback)
         if (changed) {
             onDevices?.invoke(devices.values.sortedBy { it.name })
         }
@@ -1451,5 +1673,24 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
     fun announceTo(address: String) {
         if (address.isNotEmpty()) announce(address)
         announce(null)
+    }
+
+    fun sendUdpHandoffClaim(address: String, targetId: String, songKey: String) {
+        val udp = socket ?: return
+        if (address.isEmpty() || targetId.isEmpty()) return
+        val bytes = JSONObject()
+            .put("protocol", SYNC_PROTOCOL)
+            .put("type", "handoff-claim")
+            .put("fromId", deviceId)
+            .put("fromName", deviceName)
+            .put("fromPlatform", "android")
+            .put("targetId", targetId)
+            .put("songKey", songKey)
+            .put("ts", System.currentTimeMillis())
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+        runCatching {
+            udp.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName(address), DISCOVERY_PORT))
+        }
     }
 }

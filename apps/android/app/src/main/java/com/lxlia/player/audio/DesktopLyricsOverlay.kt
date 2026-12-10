@@ -43,6 +43,8 @@ data class DesktopLyricsConfig(
     val locked: Boolean = false,
     val fontScale: Float = 1.0f,
     val lineCount: Int = 1,
+    val showTranslation: Boolean = true,
+    val showRomaji: Boolean = true,
     val colorMode: String = "cover-gradient",
     val primaryHex: String = "#7DD3FC",
     val secondaryHex: String = "#A5B4FC",
@@ -98,6 +100,7 @@ object DesktopLyricsOverlay {
     private var currentSong: Song? = null
     private var lyricLines: List<LyricLine> = emptyList()
     private var translationLines: List<LyricLine> = emptyList()
+    private var romajiLines: List<LyricLine> = emptyList()
     private var lyricOffsetMs: Long = 0L
     private var playing: Boolean = false
     private var anchorPositionMs: Long = 0L
@@ -169,19 +172,23 @@ object DesktopLyricsOverlay {
         }
     }
 
-    fun updateLyrics(lines: List<LyricLine>, translations: List<LyricLine>, offsetMs: Long) {
+    fun updateLyrics(lines: List<LyricLine>, translations: List<LyricLine>, romajis: List<LyricLine>, offsetMs: Long) {
         main.post {
             lyricLines = lines
             translationLines = translations
+            romajiLines = romajis
             lyricOffsetMs = offsetMs
-            lyricView?.setLyrics(lines, translations, offsetMs)
+            lyricView?.setLyrics(lines, translations, romajis, offsetMs)
+            applyWindowParamsLocked()
         }
     }
 
-    fun updateTranslations(translations: List<LyricLine>) {
+    fun updateAuxLyrics(translations: List<LyricLine>, romajis: List<LyricLine>) {
         main.post {
             translationLines = translations
-            lyricView?.setLyrics(lyricLines, translations, lyricOffsetMs)
+            romajiLines = romajis
+            lyricView?.setLyrics(lyricLines, translations, romajis, lyricOffsetMs)
+            applyWindowParamsLocked()
         }
     }
 
@@ -363,7 +370,7 @@ object DesktopLyricsOverlay {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
             )
             setSong(currentSong)
-            setLyrics(lyricLines, translationLines, lyricOffsetMs)
+            setLyrics(lyricLines, translationLines, romajiLines, lyricOffsetMs)
             applyStyle(config)
             syncClock(playing, anchorPositionMs, anchorElapsedRealtimeMs, lyricOffsetMs, forceRedraw = true)
         }
@@ -975,12 +982,22 @@ object DesktopLyricsOverlay {
             color = Color.argb(232, 240, 244, 248)
             typeface = Typeface.DEFAULT
         }
+        private val subSungPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#7DD3FC")
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+
+        private data class SubRowItem(val text: String, val isActiveAux: Boolean)
 
         private var song: Song? = null
         private var lines: List<LyricLine> = emptyList()
         private var translations: List<LyricLine> = emptyList()
+        private var romajis: List<LyricLine> = emptyList()
         private var offsetMs: Long = 0L
         private var lineCount: Int = 1
+        private var showTranslation: Boolean = true
+        private var showRomaji: Boolean = true
         private var fontScale: Float = 1.0f
         private var useGradient: Boolean = true
         private var sungPrimaryColor: Int = Color.parseColor("#7DD3FC")
@@ -996,6 +1013,8 @@ object DesktopLyricsOverlay {
         private var cachedWordStarts: FloatArray = FloatArray(0)
         private var cachedWordWidths: FloatArray = FloatArray(0)
         private var smoothScrollX: Float = 0f
+        private val subSmoothScrollX: FloatArray = FloatArray(2)
+        private var lineEnterAtMs: Long = 0L
         private var frameScheduled: Boolean = false
 
         private var cachedGradX: Float = Float.NaN
@@ -1003,6 +1022,11 @@ object DesktopLyricsOverlay {
         private var cachedGradC1: Int = 0
         private var cachedGradC2: Int = 0
         private var cachedShader: LinearGradient? = null
+        private val subGradX: FloatArray = floatArrayOf(Float.NaN, Float.NaN)
+        private val subGradW: FloatArray = floatArrayOf(Float.NaN, Float.NaN)
+        private val subGradC1: IntArray = IntArray(2)
+        private val subGradC2: IntArray = IntArray(2)
+        private val subShaders: Array<LinearGradient?> = arrayOfNulls(2)
 
         private val frameRunnable = Runnable {
             frameScheduled = false
@@ -1018,6 +1042,8 @@ object DesktopLyricsOverlay {
         fun applyStyle(cfg: DesktopLyricsConfig) {
             fontScale = cfg.fontScale.coerceIn(MIN_FONT_SCALE, MAX_FONT_SCALE)
             lineCount = if (cfg.lineCount >= 2) 2 else 1
+            showTranslation = cfg.showTranslation
+            showRomaji = cfg.showRomaji
             val mainSize = 20f * fontScale * sp
             val subSize = 13.5f * fontScale * sp
             mainStrokePaint.textSize = mainSize
@@ -1034,12 +1060,17 @@ object DesktopLyricsOverlay {
             if (!useGradient) {
                 mainSungPaint.shader = null
                 mainSungPaint.color = sungPrimaryColor
+                subSungPaint.shader = null
+                subSungPaint.color = sungPrimaryColor
             }
             cachedGradX = Float.NaN
+            subGradX[0] = Float.NaN
+            subGradX[1] = Float.NaN
 
             subStrokePaint.textSize = subSize
             subStrokePaint.strokeWidth = (subSize * 0.14f).coerceIn(1.3f * dp, 2.3f * dp)
             subFillPaint.textSize = subSize
+            subSungPaint.textSize = subSize
             cachedLineIdx = -2
             requestLayout()
             invalidate()
@@ -1052,12 +1083,14 @@ object DesktopLyricsOverlay {
             invalidate()
         }
 
-        fun setLyrics(nextLines: List<LyricLine>, nextTranslations: List<LyricLine>, nextOffset: Long) {
+        fun setLyrics(nextLines: List<LyricLine>, nextTranslations: List<LyricLine>, nextRomajis: List<LyricLine>, nextOffset: Long) {
             lines = nextLines
             translations = nextTranslations
+            romajis = nextRomajis
             offsetMs = nextOffset
             cachedLineIdx = -2
             smoothScrollX = 0f
+            requestLayout()
             invalidate()
         }
 
@@ -1098,12 +1131,20 @@ object DesktopLyricsOverlay {
             postOnAnimation(frameRunnable)
         }
 
+        private fun subRowSlotCount(): Int {
+            val auxSlots = (if (showTranslation && translations.isNotEmpty()) 1 else 0) +
+                (if (showRomaji && romajis.isNotEmpty()) 1 else 0)
+            return maxOf(if (lineCount >= 2) 1 else 0, auxSlots)
+        }
+
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val w = MeasureSpec.getSize(widthMeasureSpec).coerceAtLeast((120 * dp).roundToInt())
             val mainFm = mainUnsungPaint.fontMetrics
             val mainH = mainFm.descent - mainFm.ascent
             val subFm = subFillPaint.fontMetrics
-            val subH = if (lineCount >= 2) (subFm.descent - subFm.ascent) + 2f * dp else 0f
+            val slots = subRowSlotCount()
+            val singleSubH = (subFm.descent - subFm.ascent) + 3f * dp
+            val subH = singleSubH * slots
             val h = (mainH + subH + 2f * dp).roundToInt().coerceAtLeast((18f * dp).roundToInt())
             setMeasuredDimension(w, h)
         }
@@ -1119,6 +1160,9 @@ object DesktopLyricsOverlay {
             if (idx == cachedLineIdx) return
             cachedLineIdx = idx
             smoothScrollX = 0f
+            subSmoothScrollX[0] = 0f
+            subSmoothScrollX[1] = 0f
+            lineEnterAtMs = SystemClock.uptimeMillis()
             val text = line?.text?.replace('\n', ' ')?.trim().orEmpty()
             cachedLineText = text
             cachedLineWidth = if (text.isNotEmpty()) mainUnsungPaint.measureText(text) else 0f
@@ -1155,7 +1199,7 @@ object DesktopLyricsOverlay {
                         word.durationMs > 0L -> word.durationMs
                         nextStart != null && nextStart > startMs -> nextStart - startMs
                         else -> 320L
-                    }.coerceAtLeast(40L)
+                    }.coerceAtLeast(20L)
                     if (effectiveMs <= startMs) {
                         break
                     }
@@ -1175,22 +1219,67 @@ object DesktopLyricsOverlay {
             return cachedLineWidth * frac
         }
 
-        private fun resolveSubText(idx: Int, activeLine: LyricLine?): String {
-            if (lineCount < 2) return ""
-            if (activeLine != null && translations.isNotEmpty()) {
-                var best: LyricLine? = null
-                var bestDiff = Long.MAX_VALUE
-                for (tr in translations) {
-                    val diff = abs(tr.timeMs - activeLine.timeMs)
-                    if (diff <= 650L && diff < bestDiff) {
-                        bestDiff = diff
-                        best = tr
-                    }
+        private fun matchAuxLine(source: List<LyricLine>, activeLine: LyricLine?): String {
+            if (activeLine == null || source.isEmpty()) return ""
+            var best: LyricLine? = null
+            var bestDiff = Long.MAX_VALUE
+            for (tr in source) {
+                val diff = abs(tr.timeMs - activeLine.timeMs)
+                if (diff <= 650L && diff < bestDiff) {
+                    bestDiff = diff
+                    best = tr
                 }
-                val trText = best?.text?.replace('\n', ' ')?.trim().orEmpty()
-                if (trText.isNotEmpty()) return trText
             }
-            return lines.getOrNull(idx + 1)?.text?.replace('\n', ' ')?.trim().orEmpty()
+            return best?.text?.replace('\n', ' ')?.trim().orEmpty()
+        }
+
+        private fun resolveSubRows(idx: Int, activeLine: LyricLine?): List<SubRowItem> {
+            val rows = mutableListOf<SubRowItem>()
+            if (showTranslation) {
+                val trans = matchAuxLine(translations, activeLine)
+                if (trans.isNotEmpty()) rows.add(SubRowItem(trans, isActiveAux = true))
+            }
+            if (showRomaji) {
+                val roma = matchAuxLine(romajis, activeLine)
+                if (roma.isNotEmpty()) rows.add(SubRowItem(roma, isActiveAux = true))
+            }
+            val remaining = (lineCount - 1 - rows.size).coerceAtLeast(0)
+            if (remaining > 0) {
+                val next = lines.getOrNull(idx + 1)?.text?.replace('\n', ' ')?.trim().orEmpty()
+                if (next.isNotEmpty()) rows.add(SubRowItem(next, isActiveAux = false))
+            }
+            return rows
+        }
+
+        private fun applySubSungShaderIfNeeded(slot: Int, drawX: Float, textWidth: Float) {
+            if (!useGradient) {
+                subSungPaint.shader = null
+                subSungPaint.color = sungPrimaryColor
+                return
+            }
+            val s = slot.coerceIn(0, 1)
+            val safeW = textWidth.coerceAtLeast(1f)
+            if (subShaders[s] == null ||
+                abs(drawX - subGradX[s]) > 0.5f ||
+                abs(safeW - subGradW[s]) > 0.5f ||
+                sungPrimaryColor != subGradC1[s] ||
+                sungSecondaryColor != subGradC2[s]
+            ) {
+                subGradX[s] = drawX
+                subGradW[s] = safeW
+                subGradC1[s] = sungPrimaryColor
+                subGradC2[s] = sungSecondaryColor
+                subShaders[s] = LinearGradient(
+                    drawX,
+                    0f,
+                    drawX + safeW,
+                    0f,
+                    sungPrimaryColor,
+                    sungSecondaryColor,
+                    Shader.TileMode.CLAMP,
+                )
+            }
+            subSungPaint.shader = subShaders[s]
         }
 
         private fun applySungShaderIfNeeded(drawX: Float, textWidth: Float) {
@@ -1230,7 +1319,9 @@ object DesktopLyricsOverlay {
             val mainFm = mainUnsungPaint.fontMetrics
             val mainH = mainFm.descent - mainFm.ascent
             val subFm = subFillPaint.fontMetrics
-            val subH = if (lineCount >= 2) (subFm.descent - subFm.ascent) + 2f * dp else 0f
+            val singleSubH = (subFm.descent - subFm.ascent) + 3f * dp
+            val subSlots = subRowSlotCount()
+            val subH = singleSubH * subSlots
             val totalTextH = mainH + subH
             val topY = ((height - totalTextH) * 0.5f).coerceAtLeast(0.5f * dp)
             val mainBaseline = topY - mainFm.ascent
@@ -1273,29 +1364,103 @@ object DesktopLyricsOverlay {
                 drawX = sidePad - smoothScrollX
             }
 
+            val enterRaw = if (lineEnterAtMs > 0L) {
+                ((SystemClock.uptimeMillis() - lineEnterAtMs).toFloat() / 260f).coerceIn(0f, 1f)
+            } else 1f
+            val invEnter = 1f - enterRaw
+            val enterEase = 1f - invEnter * invEnter * invEnter
+            val enterShiftY = (1f - enterEase) * 5.5f * dp
+            val enterAlpha = (0.28f + 0.72f * enterEase).coerceIn(0f, 1f)
+            if (enterRaw < 1f && active) {
+                postInvalidateOnAnimation()
+            }
+
+            val prevMainStrokeAlpha = mainStrokePaint.alpha
+            val prevMainUnsungAlpha = mainUnsungPaint.alpha
+            val prevMainSungAlpha = mainSungPaint.alpha
+            mainStrokePaint.alpha = (188f * enterAlpha).roundToInt()
+            mainUnsungPaint.alpha = (244f * enterAlpha).roundToInt()
+            mainSungPaint.alpha = (255f * enterAlpha).roundToInt()
+
+            val mainDrawBaseline = mainBaseline + enterShiftY
             canvas.save()
             canvas.clipRect(sidePad, 0f, sidePad + availWidth, height.toFloat())
-            canvas.drawText(displayText, drawX, mainBaseline, mainStrokePaint)
-            canvas.drawText(displayText, drawX, mainBaseline, mainUnsungPaint)
+            canvas.drawText(displayText, drawX, mainDrawBaseline, mainStrokePaint)
+            canvas.drawText(displayText, drawX, mainDrawBaseline, mainUnsungPaint)
             if (sungPx > 0.5f) {
                 applySungShaderIfNeeded(drawX, cachedLineWidth)
                 canvas.save()
                 val clipRight = (drawX + sungPx).coerceAtLeast(sidePad)
-                canvas.clipRect(sidePad, 0f, clipRight, mainBaseline + mainFm.descent + 4f * dp)
-                canvas.drawText(displayText, drawX, mainBaseline, mainSungPaint)
+                canvas.clipRect(sidePad, 0f, clipRight, mainDrawBaseline + mainFm.descent + 4f * dp)
+                canvas.drawText(displayText, drawX, mainDrawBaseline, mainSungPaint)
                 canvas.restore()
             }
             canvas.restore()
+            mainStrokePaint.alpha = prevMainStrokeAlpha
+            mainUnsungPaint.alpha = prevMainUnsungAlpha
+            mainSungPaint.alpha = prevMainSungAlpha
 
-            if (lineCount >= 2) {
-                val subRaw = resolveSubText(idx, activeLine)
-                if (subRaw.isNotEmpty()) {
-                    val subBaseline = mainBaseline + mainFm.descent + 3f * dp - subFm.ascent
-                    val subEllipsized = TextUtils.ellipsize(subRaw, subFillPaint, availWidth, TextUtils.TruncateAt.END).toString()
-                    val subW = subFillPaint.measureText(subEllipsized)
-                    val subX = sidePad + ((availWidth - subW) * 0.5f).coerceAtLeast(0f)
-                    canvas.drawText(subEllipsized, subX, subBaseline, subStrokePaint)
-                    canvas.drawText(subEllipsized, subX, subBaseline, subFillPaint)
+            val lineProgressFrac = if (cachedLineWidth > 0.5f) (sungPx / cachedLineWidth).coerceIn(0f, 1f) else 0f
+            val subRows = resolveSubRows(idx, activeLine)
+            if (subRows.isNotEmpty()) {
+                var rowTop = mainBaseline + mainFm.descent + 3f * dp
+                var auxSlot = 0
+                for (subRow in subRows) {
+                    val subRaw = subRow.text
+                    if (subRow.isActiveAux) {
+                        val slot = auxSlot.coerceIn(0, 1)
+                        auxSlot++
+                        val subBaseline = rowTop - subFm.ascent + enterShiftY
+                        val subFullW = subFillPaint.measureText(subRaw)
+                        val subSungPx = subFullW * lineProgressFrac
+                        val subDrawX: Float
+                        if (subFullW <= availWidth) {
+                            subDrawX = sidePad + (availWidth - subFullW) * 0.5f
+                            subSmoothScrollX[slot] = 0f
+                        } else {
+                            val maxScroll = subFullW - availWidth
+                            val targetScroll = (subSungPx - availWidth * 0.42f).coerceIn(0f, maxScroll)
+                            subSmoothScrollX[slot] += (targetScroll - subSmoothScrollX[slot]) * 0.28f
+                            if (abs(targetScroll - subSmoothScrollX[slot]) < 0.5f) subSmoothScrollX[slot] = targetScroll
+                            subDrawX = sidePad - subSmoothScrollX[slot]
+                        }
+                        val prevSubStrokeAlpha = subStrokePaint.alpha
+                        val prevSubFillAlpha = subFillPaint.alpha
+                        val prevSubSungAlpha = subSungPaint.alpha
+                        subStrokePaint.alpha = (176f * enterAlpha).roundToInt()
+                        subFillPaint.alpha = (232f * enterAlpha).roundToInt()
+                        subSungPaint.alpha = (248f * enterAlpha).roundToInt()
+                        canvas.save()
+                        canvas.clipRect(sidePad, 0f, sidePad + availWidth, height.toFloat())
+                        canvas.drawText(subRaw, subDrawX, subBaseline, subStrokePaint)
+                        canvas.drawText(subRaw, subDrawX, subBaseline, subFillPaint)
+                        if (subSungPx > 0.5f) {
+                            applySubSungShaderIfNeeded(slot, subDrawX, subFullW)
+                            canvas.save()
+                            val clipRight = (subDrawX + subSungPx).coerceAtLeast(sidePad)
+                            canvas.clipRect(sidePad, 0f, clipRight, subBaseline + subFm.descent + 4f * dp)
+                            canvas.drawText(subRaw, subDrawX, subBaseline, subSungPaint)
+                            canvas.restore()
+                        }
+                        canvas.restore()
+                        subStrokePaint.alpha = prevSubStrokeAlpha
+                        subFillPaint.alpha = prevSubFillAlpha
+                        subSungPaint.alpha = prevSubSungAlpha
+                    } else {
+                        val subBaseline = rowTop - subFm.ascent
+                        val subEllipsized = TextUtils.ellipsize(subRaw, subFillPaint, availWidth, TextUtils.TruncateAt.END).toString()
+                        val subW = subFillPaint.measureText(subEllipsized)
+                        val subX = sidePad + ((availWidth - subW) * 0.5f).coerceAtLeast(0f)
+                        val prevSubStrokeAlpha = subStrokePaint.alpha
+                        val prevSubFillAlpha = subFillPaint.alpha
+                        subStrokePaint.alpha = 136
+                        subFillPaint.alpha = 186
+                        canvas.drawText(subEllipsized, subX, subBaseline, subStrokePaint)
+                        canvas.drawText(subEllipsized, subX, subBaseline, subFillPaint)
+                        subStrokePaint.alpha = prevSubStrokeAlpha
+                        subFillPaint.alpha = prevSubFillAlpha
+                    }
+                    rowTop += singleSubH
                 }
             }
         }
