@@ -144,9 +144,11 @@ private fun AppViewModel.collectTasteSeed(seedOffset: Int = algoRefreshSeed): Tr
     val blockedList = blockedArtists
     val blockedNorms = blockedList.map { HomeFeedApi.normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
     val habitMap = currentArtistHabitScores()
+    val combinedRecent = mergeSongsDistinct(recentSongs, huaweiRecentTracks)
+    val favoriteSongs = mergeSongsDistinct(playlists.firstOrNull { it.isFavorite }?.songs.orEmpty(), huaweiFavoriteTracks)
     val artists = HomeFeedApi.extractTopTasteArtists(
         playlists = playlists,
-        recentSongs = recentSongs,
+        recentSongs = combinedRecent,
         currentSong = selected,
         maxArtists = 4,
         seedOffset = seedOffset,
@@ -154,11 +156,10 @@ private fun AppViewModel.collectTasteSeed(seedOffset: Int = algoRefreshSeed): Tr
         blockedArtists = blockedList,
         artistHabitScores = habitMap,
     )
-    val favoriteSongs = playlists.firstOrNull { it.isFavorite }?.songs.orEmpty()
     val liveKnown = loadLiveRecExclusions(includeHomeShown = true)
     val known = buildSet {
         addAll(liveKnown)
-        recentSongs.take(15).forEach {
+        combinedRecent.take(15).forEach {
             add(it.key)
             add(HomeFeedApi.canonicalSongKey(it))
         }
@@ -167,8 +168,8 @@ private fun AppViewModel.collectTasteSeed(seedOffset: Int = algoRefreshSeed): Tr
             add(HomeFeedApi.canonicalSongKey(it))
         }
     }
-    // 协同过滤种子曲目：优先当前曲目 + 最近实时播放 + 按时段轮换收藏曲目，避免每天固定前几首老收藏
-    val cleanRecent = recentSongs.filter { it.source != "local" && !HomeFeedApi.isSongHidden(it, dislikedSet, blockedNorms) }
+    // 协同过滤种子曲目：优先当前曲目 + 最近实时播放 + 按时段轮换收藏曲目（全面融合华为音乐种子）
+    val cleanRecent = combinedRecent.filter { it.source != "local" && !HomeFeedApi.isSongHidden(it, dislikedSet, blockedNorms) }
     val cleanFavs = favoriteSongs.filter { it.source != "local" && !HomeFeedApi.isSongHidden(it, dislikedSet, blockedNorms) }
     val timeSlot = (System.currentTimeMillis() / 7_200_000L).toInt() + seedOffset * 3
     val rotatedFavs = if (cleanFavs.size > 6) {
@@ -404,11 +405,11 @@ fun AppViewModel.adjustLibraryTileShape(tileKey: String, action: String, fallbac
 }
 
 fun AppViewModel.resetLibraryLayout() {
-    libraryViewMode = "mosaic"
+    libraryViewMode = "list"
     libraryOrder = emptyList()
     libraryShapes = emptyMap()
     save()
-    notify("已恢复默认曲库布局", 1600)
+    notify("已恢复默认列表曲库布局", 1600)
 }
 
 // ---- 板块详情 / 歌单详情 ----
@@ -630,6 +631,9 @@ fun AppViewModel.openFeedPlaylist(item: FeedPlaylist, autoplay: Boolean = false)
             var songs: List<Song> = emptyList()
             when {
                 item.parts.isNotEmpty() -> songs = HomeFeedApi.loadMergedChartSongs(host, item)
+                item.source == "hw" || item.source == "huawei" -> {
+                    songs = com.lxlia.player.lx.HuaweiMusicService.entityTracks(item.id, item.kind?.ifBlank { "album" } ?: "album")
+                }
                 item.source != null -> {
                     val result = HomeFeedApi.platformFeedSongs(host, item)
                     if (!result.warning.isNullOrEmpty()) message = result.warning!!

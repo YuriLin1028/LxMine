@@ -47,6 +47,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -230,13 +231,47 @@ fun AppScreen(
     LaunchedEffect(viewModel.foreground, viewModel.showPlayer, effectiveStyle, viewModel.dynamicStageFailed) {
         if (viewModel.foreground && viewModel.showPlayer) {
             viewModel.stageMounted = true
+            // 严格单活 WebGL 舞台策略：切换动效类型时立即卸载非活跃 WebGL WebView，根治低配机多 WebView 堆积 OOM 闪退。
             when {
-                effectiveStyle == "off" || viewModel.dynamicStageFailed -> viewModel.plainStageMounted = true
-                effectiveStyle.startsWith("folia-") -> viewModel.foliaStageMounted = true
-                else -> viewModel.mineStageMounted = true
+                effectiveStyle == "off" || viewModel.dynamicStageFailed -> {
+                    viewModel.plainStageMounted = true
+                    viewModel.mineStageMounted = false
+                    viewModel.mineStageReady = false
+                    viewModel.foliaStageMounted = false
+                    viewModel.foliaStageReady = false
+                }
+                effectiveStyle.startsWith("folia-") -> {
+                    viewModel.foliaStageMounted = true
+                    viewModel.mineStageMounted = false
+                    viewModel.mineStageReady = false
+                    if (com.lxlia.player.LxMineApp.instance.isLowMemoryDevice) {
+                        viewModel.plainStageMounted = false
+                    }
+                }
+                else -> {
+                    viewModel.mineStageMounted = true
+                    viewModel.foliaStageMounted = false
+                    viewModel.foliaStageReady = false
+                    if (com.lxlia.player.LxMineApp.instance.isLowMemoryDevice) {
+                        viewModel.plainStageMounted = false
+                    }
+                }
+            }
+            viewModel.syncDynamicStageReady()
+        } else if (!viewModel.showPlayer && com.lxlia.player.LxMineApp.instance.isLowMemoryDevice) {
+            // 低配机离开播放页 4 秒后释放后台 WebGL 舞台，浏览首页/曲库/设置保持低内存零闪退。
+            kotlinx.coroutines.delay(4000)
+            if (!viewModel.showPlayer) {
+                viewModel.mineStageMounted = false
+                viewModel.mineStageReady = false
+                viewModel.foliaStageMounted = false
+                viewModel.foliaStageReady = false
+                viewModel.dynamicStageReady = false
             }
         }
     }
+    var islandVisible by remember { mutableStateOf(false) }
+    var stableStatusInsetDp by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(light, view) {
         AppAppearance.light = light
         (view.context as? android.app.Activity)?.window?.let { window ->
@@ -246,10 +281,27 @@ fun AppScreen(
             }
         }
     }
+    LaunchedEffect(islandVisible, view) {
+        (view.context as? android.app.Activity)?.window?.let { window ->
+            val controller = WindowCompat.getInsetsController(window, view)
+            if (islandVisible) {
+                controller.systemBarsBehavior =
+                    androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(androidx.core.view.WindowInsetsCompat.Type.statusBars())
+            } else {
+                controller.show(androidx.core.view.WindowInsetsCompat.Type.statusBars())
+            }
+        }
+    }
     DisposableEffect(Unit) {
         val window = (view.context as? android.app.Activity)?.window
         if (window != null) WindowCompat.setDecorFitsSystemWindows(window, false)
-        onDispose { }
+        onDispose {
+            if (window != null) {
+                WindowCompat.getInsetsController(window, view)
+                    .show(androidx.core.view.WindowInsetsCompat.Type.statusBars())
+            }
+        }
     }
 
     val density = LocalDensity.current
@@ -278,8 +330,12 @@ fun AppScreen(
     // 菜单/弹窗走应用内宿主，才能拿到主窗口 backdrop 做真玻璃。
     val glassOverlay = remember { GlassOverlayState() }
     val pageStates = rememberSaveableStateHolder()
-    // 传给状态层的全部是 dp（与鸿蒙 vp 同一语义），界面直接用 .dp 落位。
-    val statusInsetDp = maxOf(statusInset.value, cutoutPadding.calculateTopPadding().value)
+    // 传给状态层的全部是 dp（与鸿蒙 vp 同一语义），界面直接用 .dp 落位；灵动岛隐藏状态栏期间锁住顶距防止整页上下抖动。
+    val rawStatusInsetDp = maxOf(statusInset.value, cutoutPadding.calculateTopPadding().value)
+    if (!islandVisible && rawStatusInsetDp > 0f) {
+        stableStatusInsetDp = rawStatusInsetDp
+    }
+    val statusInsetDp = if (islandVisible) maxOf(rawStatusInsetDp, stableStatusInsetDp) else rawStatusInsetDp
     val bottomInsetDp = navInset.value
 
     BackHandler {
@@ -476,7 +532,7 @@ fun AppScreen(
                                 }
                                 if (!showPlayer && viewModel.pageBgImagePath.isEmpty()) Box(Modifier.fillMaxSize().background(INK))
                             }
-                            val homeScrollState = androidx.compose.foundation.rememberScrollState()
+                            val homeListState = androidx.compose.foundation.lazy.rememberLazyListState()
                             val homeRubberTarget = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
                             val homeRubberOffset = androidx.compose.animation.core.animateFloatAsState(
                                 targetValue = homeRubberTarget.floatValue,
@@ -487,17 +543,21 @@ fun AppScreen(
                             val hasHomeChips = chromeVisible && viewModel.tab == "发现" && !viewModel.showPlayer && !viewModel.searchOpen &&
                                 viewModel.feedSection.isEmpty() && viewModel.openedPlaylist == null && viewModel.homeFeed != null &&
                                 HOME_CHIP_ITEMS.any { it.anchor !in viewModel.hiddenHomeSections }
+                            val hasLibraryChips = chromeVisible && viewModel.tab == "资料库" && !viewModel.showPlayer &&
+                                viewModel.openedPlaylist == null && !viewModel.downloadsOpen && viewModel.feedSection.isEmpty()
+                            val hasAccountChips = chromeVisible && viewModel.tab == "设置" && !viewModel.showPlayer &&
+                                !viewModel.sourcesOpen && viewModel.feedSection.isEmpty() &&
+                                (viewModel.settingsPanel == "accounts" || viewModel.settingsPanel == "huawei")
                             val homeStickyTop = viewModel.statusInset + 74f
                             val homeHasBanners = viewModel.homeFeed?.let {
                                 it.daily != null || it.bannerCharts.isNotEmpty() || it.charts.isNotEmpty()
                             } == true
                             val homeSlotRestY = viewModel.homeExpandedHeaderHeight() + 12f + if (homeHasBanners) (238f + 24f) else 0f
-                            val chipsDockedAtTop by remember(hasHomeChips, homeSlotRestY, homeStickyTop, densityPx) {
-                                derivedStateOf {
-                                    hasHomeChips && (homeSlotRestY - (homeScrollState.value / densityPx)) <= homeStickyTop + 4f
-                                }
+                            val topBlurHeight = when {
+                                hasHomeChips -> viewModel.statusInset + 124f
+                                hasLibraryChips || hasAccountChips -> viewModel.headerHeight() + 56f
+                                else -> viewModel.headerHeight() + 20f
                             }
-                            val topBlurHeight = if (chipsDockedAtTop) viewModel.statusInset + 122f else viewModel.headerHeight() + 20f
                             val allowDockSwipe by rememberUpdatedState(
                                 !showPlayer && !viewModel.secondaryDock() && !viewModel.searchOpen &&
                                     !viewModel.commentsOpen && !viewModel.showSheet &&
@@ -569,15 +629,15 @@ fun AppScreen(
                                             },
                                             label = "root-tab",
                                         ) { currentTab ->
-                                            val sidePad = if (currentTab == "发现") {
-                                                if (viewModel.searchOpen) 20.dp else 0.dp
-                                            } else {
-                                                if (viewModel.wide) 32.dp else 20.dp
+                                            val sidePad = when (currentTab) {
+                                                "发现" -> if (viewModel.searchOpen) 20.dp else 0.dp
+                                                "资料库", "设置" -> 0.dp
+                                                else -> if (viewModel.wide) 32.dp else 20.dp
                                             }
                                             Box(Modifier.fillMaxSize().padding(horizontal = sidePad)) {
                                                 pageStates.SaveableStateProvider(currentTab) {
                                                     when (currentTab) {
-                                                        "发现" -> DiscoverTab(viewModel, homeScrollState, homeRubberTarget, homeRubberOffset)
+                                                        "发现" -> DiscoverTab(viewModel, homeListState, homeRubberTarget, homeRubberOffset)
                                                         "随心听" -> RoamTab(viewModel)
                                                         "资料库" -> LibraryTab(viewModel)
                                                         else -> SettingsTab(viewModel)
@@ -599,31 +659,51 @@ fun AppScreen(
                             }
                             // 顶栏
                             if (chromeVisible && viewModel.feedSection.isEmpty()) AppHeader(viewModel)
-                            // 快捷胶囊（同步直读 homeScrollState + 橡皮筋位移，与首页内容同一帧合成 0 延迟无跳动）
+                            // 快捷胶囊（独立作用域隔离 homeChipAnchor 重组，graphicsLayer 零重组同步直读列表位置）
                             if (hasHomeChips) {
+                                HomeStickyChipsOverlay(
+                                    viewModel = viewModel,
+                                    homeListState = homeListState,
+                                    homeRubberOffset = homeRubberOffset,
+                                    homeStickyTop = homeStickyTop,
+                                    homeSlotRestY = homeSlotRestY,
+                                )
+                            }
+                            // 曲库与音乐平台账号顶部平台切换胶囊：置顶悬浮在顶栏下方、渐进模糊之上，滚动时始终吸顶。
+                            if (hasLibraryChips) {
                                 Box(
-                                    Modifier
+                                    modifier = Modifier
                                         .fillMaxWidth()
-                                        .graphicsLayer {
-                                            val liveScrollDp = homeScrollState.value / density.density
-                                            val liveRubberDp = homeRubberOffset.value
-                                            val visualTop = maxOf(homeStickyTop, homeSlotRestY - liveScrollDp + liveRubberDp)
-                                            val hostTopDp = visualTop - HOME_CHIPS_VERTICAL_PAD.value
-                                            translationY = hostTopDp * density.density
-                                        },
+                                        .padding(top = (viewModel.headerHeight() + 4 - LIBRARY_CHIPS_VERTICAL_PAD.value).dp),
                                 ) {
-                                    HomeChips(
-                                        active = viewModel.homeChipAnchor,
-                                        hiddenSections = viewModel.hiddenHomeSections,
+                                    LibraryPlatformChips(
+                                        active = viewModel.libraryPlatformTab.takeIf { it == "lm" || it in ACCOUNT_PLATFORM_ORDER } ?: "lm",
                                         horizontalPadding = if (viewModel.wide) 32.dp else 20.dp,
-                                        initialWidthDp = viewModel.viewportWidth.toFloat(),
-                                        onChip = { anchor -> viewModel.onHomeChip(anchor); viewModel.requestScrollToAnchor(anchor) },
+                                        initialWidthDp = widthDp,
+                                        onSelect = { viewModel.libraryPlatformTab = it },
+                                    )
+                                }
+                            }
+                            if (hasAccountChips) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = (viewModel.headerHeight() + 4 - ACCOUNTS_CHIPS_VERTICAL_PAD.value).dp),
+                                ) {
+                                    AccountsPlatformChips(
+                                        vm = viewModel,
+                                        horizontalPadding = if (viewModel.wide) 32.dp else 20.dp,
+                                        initialWidthDp = widthDp,
                                     )
                                 }
                             }
                             // 首页搜索入口（胶囊 ↔ 圆球同一个节点）
                             if (chromeVisible && viewModel.tab == "发现" && !viewModel.showPlayer && viewModel.feedSection.isEmpty()) {
                                 HomeSearchEntry(viewModel)
+                            }
+                            // 曲库 / 歌单 / 本地音乐顶部悬浮搜索框（复用首页弹性变形动画，无需回滚顶部）
+                            if (chromeVisible && !viewModel.showPlayer && viewModel.feedSection.isEmpty()) {
+                                FloatingPageSearchEntry(viewModel)
                             }
                             // 错误提示
                             if (viewModel.error.isNotEmpty() && !viewModel.showSheet) {
@@ -642,46 +722,18 @@ fun AppScreen(
                             if (viewModel.selected != null) {
                                 PlayerOverlay(viewModel, playerControlsReveal)
                             }
-                            // 底栏永远在最上层（板块浮层/详情之上），与鸿蒙 DockLayer 同层级。
-                            // 鸿蒙版弹键盘时底栏不随输入法上浮，这里也只按系统导航栏 inset 固定。
-                            val likedSet = viewModel.likedKeys
+                            // 底栏永远在最上层（板块浮层/详情之上），独立作用域隔离 dockCollapsed / likedKeys / playing 重组。
                             Box(Modifier.align(Alignment.BottomCenter).padding(bottom = navInset + 8.dp)
                                 .playerChromeVisibility(playerControlsVisible, playerControlsReveal, 24.dp)) {
-                                DockLayer(
-                                    song = viewModel.selected,
-                                    tab = viewModel.tab,
-                                    playing = viewModel.playing,
-                                    busy = viewModel.resolving,
-                                    availableWidth = liveWidth,
-                                    landscape = liveLandscape,
-                                    searchOpen = viewModel.searchOpen,
-                                    secondary = viewModel.secondaryDock(),
-                                    detail = viewModel.showPlayer,
-                                    chromeVisible = playerControlsVisible,
-                                    compact = viewModel.dockCollapsed || liveHeight < 500,
-                                    mode = viewModel.mode,
-                                    positionMsProvider = { viewModel.positionMs },
-                                    duration = viewModel.duration,
+                                RootDockOverlay(
+                                    viewModel = viewModel,
+                                    liveWidth = liveWidth,
+                                    liveHeight = liveHeight,
+                                    liveLandscape = liveLandscape,
+                                    playerControlsVisible = playerControlsVisible,
                                     colorFirst = colorFirst,
                                     colorLast = colorLast,
                                     stageDark = !light || (effectiveStyle != "off" && !effectiveStyle.startsWith("folia-") && !viewModel.dynamicStageFailed),
-                                    liked = viewModel.selected?.let { it.key in likedSet } == true,
-                                    onTab = { viewModel.navigateTab(it) },
-                                    onPlayer = {
-                                        if (viewModel.selected != null) {
-                                            viewModel.showPlayer = true
-                                        } else {
-                                            viewModel.tab = "发现"
-                                            viewModel.openSearch()
-                                        }
-                                    },
-                                    onToggle = { viewModel.togglePlayback() },
-                                    onNext = { step -> viewModel.advance(step) },
-                                    onQueue = { viewModel.openSheet("播放队列") },
-                                    onMode = { viewModel.cycleField("mode") },
-                                    onMore = { viewModel.openSheet("更多") },
-                                    onExpand = { viewModel.expandDock() },
-                                    onSeek = { viewModel.seek(it) },
                                 )
                             }
                             if (viewModel.commentsOpen) {
@@ -841,6 +893,13 @@ fun AppScreen(
                                 viewModel.openSheet("耳返监听")
                             }
                             SoundfieldInviteDialog(viewModel)
+                            HandoffIslandOverlay(
+                                vm = viewModel,
+                                viewportWidthDp = widthDp,
+                                statusInsetDp = statusInsetDp,
+                                landscape = liveLandscape,
+                                onActiveChanged = { islandVisible = it },
+                            )
                             viewModel.switchPlatformTarget?.let { target ->
                                 SwitchPlatformDialog(
                                     vm = viewModel,
@@ -967,6 +1026,7 @@ fun AppScreen(
                                     lxRuntime(Modifier.fillMaxSize())
                                 }
                             }
+                            HuaweiSilentReloginHost(viewModel)
                         }
                     }
                 }
@@ -998,9 +1058,98 @@ private fun ErrorToast(text: String, bottomPadding: androidx.compose.ui.unit.Dp,
 }
 
 @Composable
+private fun HomeStickyChipsOverlay(
+    viewModel: AppViewModel,
+    homeListState: androidx.compose.foundation.lazy.LazyListState,
+    homeRubberOffset: androidx.compose.runtime.State<Float>,
+    homeStickyTop: Float,
+    homeSlotRestY: Float,
+) {
+    val density = LocalDensity.current
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+                val layoutInfo = homeListState.layoutInfo
+                val slotItem = layoutInfo.visibleItemsInfo.firstOrNull { it.key == "chipsSlot" }
+                val liveRubberDp = homeRubberOffset.value
+                val visualTop = if (slotItem != null) {
+                    val slotTopDp = (layoutInfo.beforeContentPadding + slotItem.offset) / density.density
+                    maxOf(homeStickyTop, slotTopDp + liveRubberDp)
+                } else if (homeListState.firstVisibleItemIndex == 0) {
+                    val liveScrollDp = homeListState.firstVisibleItemScrollOffset / density.density
+                    maxOf(homeStickyTop, homeSlotRestY - liveScrollDp + liveRubberDp)
+                } else {
+                    homeStickyTop
+                }
+                val hostTopDp = visualTop - HOME_CHIPS_VERTICAL_PAD.value
+                translationY = hostTopDp * density.density
+            },
+    ) {
+        HomeChips(
+            active = viewModel.homeChipAnchor,
+            hiddenSections = viewModel.hiddenHomeSections,
+            horizontalPadding = if (viewModel.wide) 32.dp else 20.dp,
+            initialWidthDp = viewModel.viewportWidth.toFloat(),
+            onChip = { anchor -> viewModel.onHomeChip(anchor); viewModel.requestScrollToAnchor(anchor) },
+        )
+    }
+}
+
+@Composable
+private fun RootDockOverlay(
+    viewModel: AppViewModel,
+    liveWidth: Int,
+    liveHeight: Int,
+    liveLandscape: Boolean,
+    playerControlsVisible: Boolean,
+    colorFirst: Color,
+    colorLast: Color,
+    stageDark: Boolean,
+) {
+    val likedSet = viewModel.likedKeys
+    DockLayer(
+        song = viewModel.selected,
+        tab = viewModel.tab,
+        playing = viewModel.playing,
+        busy = viewModel.resolving,
+        availableWidth = liveWidth,
+        landscape = liveLandscape,
+        searchOpen = viewModel.searchOpen,
+        secondary = viewModel.secondaryDock(),
+        detail = viewModel.showPlayer,
+        chromeVisible = playerControlsVisible,
+        compact = viewModel.dockCollapsed || liveHeight < 500,
+        mode = viewModel.mode,
+        positionMsProvider = { viewModel.positionMs },
+        duration = viewModel.duration,
+        colorFirst = colorFirst,
+        colorLast = colorLast,
+        stageDark = stageDark,
+        liked = viewModel.selected?.let { it.key in likedSet } == true,
+        onTab = { viewModel.navigateTab(it) },
+        onPlayer = {
+            if (viewModel.selected != null) {
+                viewModel.showPlayer = true
+            } else {
+                viewModel.tab = "发现"
+                viewModel.openSearch()
+            }
+        },
+        onToggle = { viewModel.togglePlayback() },
+        onNext = { step -> viewModel.advance(step) },
+        onQueue = { viewModel.openSheet("播放队列") },
+        onMode = { viewModel.cycleField("mode") },
+        onMore = { viewModel.openSheet("更多") },
+        onExpand = { viewModel.expandDock() },
+        onSeek = { viewModel.seek(it) },
+    )
+}
+
+@Composable
 private fun DiscoverTab(
     viewModel: AppViewModel,
-    homeScrollState: androidx.compose.foundation.ScrollState,
+    homeListState: androidx.compose.foundation.lazy.LazyListState,
     homeRubberTarget: androidx.compose.runtime.MutableFloatState,
     homeRubberOffset: androidx.compose.runtime.State<Float>,
 ) {
@@ -1037,10 +1186,9 @@ private fun DiscoverTab(
                     vm = viewModel,
                     contentTop = viewModel.homeExpandedHeaderHeight(),
                     wide = viewModel.wide,
-                    scroll = homeScrollState,
+                    listState = homeListState,
                     rubberTarget = homeRubberTarget,
                     rubberOffset = homeRubberOffset,
-                    onAnchorOffset = { anchor, y -> viewModel.storeAnchorOffset(anchor, y) },
                     onScrollOffset = { offset, moving -> viewModel.homeScroll(offset, canTrackDock = moving) },
                     onEdgeBottom = { atBottom -> viewModel.homeAtBottom = atBottom },
                 )

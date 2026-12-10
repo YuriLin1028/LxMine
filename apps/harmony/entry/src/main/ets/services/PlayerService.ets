@@ -4,16 +4,19 @@ import { avSession } from '@kit.AVSessionKit';
 import { common, wantAgent } from '@kit.AbilityKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { Song } from '../model/Song';
 import { fileIo } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { http } from '@kit.NetworkKit';
 import { equalPowerGains } from './AutoMixPlanner';
-import { AudioFxConfig, defaultAudioFxConfig, effectiveAudioFxBands } from './AudioFxPresets';
+import { AudioFxConfig, audioFxPresetById, defaultAudioFxConfig, effectiveAudioFxBands } from './AudioFxPresets';
 import { isStoreEdition } from './AppUpdater';
 import { isHarmonyPc } from './HarmonyPcWindowService';
+import { StageAudioProxy } from './StageAudioProxy';
+import nativeFx, { NativeFxStatus } from 'liblxmine_fx_player.so';
 
-export interface SessionLyricLine { timeMs: number; text: string; }
+export interface SessionLyricLine { timeMs: number; text: string; auxLines?: string[]; }
 
 interface PreloadedDeck {
   song: Song;
@@ -66,6 +69,11 @@ export class PlayerService {
   private autoPlay: boolean = true;
   private intentId: number = 0;
   private switching: boolean = false;
+  // 切歌 / 试听兜底 / 随心听自动切歌期间维持 AVSession 处于 PLAY 态，彻底杜绝系统实况窗瞬间退出再重弹。
+  private switchingKeepPlaying: boolean = false;
+  private sessionActivated: boolean = false;
+  private lastCommittedAssetId: string = '';
+  private committedFullMetaSig: string = '';
   private localArtwork: Map<string, Promise<image.PixelMap>> = new Map();
   private chain: Promise<void> = Promise.resolve();
   private requestId: number = 0;
@@ -76,6 +84,7 @@ export class PlayerService {
   private defaultArtwork: Promise<image.PixelMap> | null = null;
   private localFile: fileIo.File | null = null;
   private lyricLines: SessionLyricLine[] = [];
+  private lyricVersion: number = 0;
   private lyricText: string = '';
   private lyricOffset: number = 0;
   private lyricIndex: number = -1;
@@ -105,6 +114,16 @@ export class PlayerService {
   private mixActive: boolean = false;
   private fadeTimer: number = -1;
   private playPauseFadeEnabled: boolean = true;
+  private fxProxy: StageAudioProxy = new StageAudioProxy(true);
+  private fxProxyStarted: boolean = false;
+  private nativeFxMode: boolean = false;
+  private nativeFxPollTimer: number = -1;
+  private nativeFxLastState: string = 'idle';
+  private nativeFxDurationMs: number = 0;
+  private nativeFxStartedPlaying: boolean = false;
+  private nativeFxLoadStartAt: number = 0;
+  private nativeFxCheckedDur: boolean = false;
+  private nativeFxSessionToken: number = 0;
   private ppFadeTimer: number = -1;
   private ppFadeDirection: string = '';
   private ppFadeVolume: number = 1.0;
@@ -204,7 +223,7 @@ export class PlayerService {
     }
     this.pendingPlayAfterInitialSeek = false;
   }
-  beginSwitch(autoPlay: boolean): number {
+  beginSwitch(autoPlay: boolean, nextSong?: Song): number {
     this.clearCallInterruptState();
     this.lastInterruptResumeAt = 0;
     this.cancelAutoMix();
@@ -214,33 +233,302 @@ export class PlayerService {
     this.loadedSongKey = '';
     this.seekGuardUntil = 0;
     this.seekGuardTarget = -1;
+    const wasEngaged = this.state === 'playing' || this.switchingKeepPlaying || this.mixActive || this.autoPlay;
     this.autoPlay = autoPlay;
     this.switching = true;
+    this.switchingKeepPlaying = autoPlay && wasEngaged;
+    if (nextSong) {
+      this.current = nextSong;
+      this.position = 0;
+      this.lastFullMetaSig = '';
+      this.committedFullMetaSig = '';
+      this.updateMetadata(false);
+      if (this.switchingKeepPlaying) {
+        this.updateSession(true);
+      }
+    }
     this.requestId++;
     return ++this.intentId;
+  }
+  keepPlayingDuringSwitch(): void {
+    if (this.state === 'playing' || this.switchingKeepPlaying || this.mixActive || this.autoPlay) {
+      this.switchingKeepPlaying = true;
+    }
+  }
+  endSwitchFailed(): void {
+    this.switching = false;
+    if (this.switchingKeepPlaying) {
+      this.switchingKeepPlaying = false;
+      this.updateSession(true);
+    }
+  }
+  clearLyricsQuietly(offset: number = this.lyricOffset): void {
+    this.lyricLines = [];
+    this.lyricOffset = offset;
+    this.lyricText = '';
+    this.lyricVersion++;
+    this.lyricIndex = -1;
+    this.lastSentSingleLyric = '';
+    this.lastFullMetaSig = '';
+    this.committedFullMetaSig = '';
   }
   async pauseForSwitch(): Promise<void> {
     this.cancelAutoMix();
     this.cancelPlayPauseFade(false);
+    if (this.nativeFxMode) {
+      this.stopNativeFx();
+      return;
+    }
     if (this.player?.state === 'playing') await this.player.pause();
   }
   setMixWithOthers(enabled: boolean): void {
     this.mixWithOthers = enabled;
     this.applyAudioConcurrency();
   }
+  private isAudioFxActive(): boolean {
+    return this.audioFx.preset !== 'off' || this.audioFx.spatial || this.audioFx.reverb !== 'none';
+  }
+  private pushNativeFxParams(): void {
+    try {
+      const bands = effectiveAudioFxBands(this.audioFx);
+      const presetObj = audioFxPresetById(this.audioFx.preset);
+      const eqActive = this.audioFx.preset !== 'off';
+      const bassBoost = !eqActive
+        ? 0
+        : (this.audioFx.preset === 'custom'
+          ? Math.max(0, Math.min(10, Math.round(Math.max(0, bands[0] ?? 0) * 0.8)))
+          : presetObj.bassBoost);
+      const revMode = this.audioFx.reverb === 'hall' ? 2 : (this.audioFx.reverb === 'small' ? 1 : 0);
+      nativeFx.setFx(
+        eqActive,
+        bands[0] ?? 0,
+        bands[1] ?? 0,
+        bands[2] ?? 0,
+        bands[3] ?? 0,
+        bands[4] ?? 0,
+        bassBoost,
+        this.audioFx.spatial,
+        revMode
+      );
+      nativeFx.setVolume(this.effectiveGain());
+    } catch (_) {}
+  }
+  private stopNativeFx(): void {
+    this.nativeFxSessionToken++;
+    if (this.nativeFxPollTimer >= 0) {
+      clearInterval(this.nativeFxPollTimer);
+      this.nativeFxPollTimer = -1;
+    }
+    this.fxProxy.cancelActive();
+    if (this.nativeFxMode) {
+      try { nativeFx.stop(); } catch (_) {}
+    }
+    this.nativeFxMode = false;
+    this.nativeFxLastState = 'idle';
+    this.nativeFxDurationMs = 0;
+    this.nativeFxStartedPlaying = false;
+    this.nativeFxCheckedDur = false;
+  }
+  private async ensureFxProxy(): Promise<void> {
+    if (this.fxProxyStarted) return;
+    await this.fxProxy.start(this.context?.filesDir ?? '');
+    this.fxProxyStarted = true;
+  }
+  private async fallbackNativeFxToAvPlayer(
+    urlOrPath: string,
+    isFile: boolean,
+    song: Song,
+    startMs: number,
+    autoPlay: boolean,
+    requestId: number
+  ): Promise<void> {
+    if (requestId !== this.requestId) return;
+    this.stopNativeFx();
+    try {
+      const player = await this.ensurePlayer();
+      if (requestId !== this.requestId) return;
+      await player.reset();
+      if (requestId !== this.requestId) return;
+      this.initialPosition = Math.max(0, startMs);
+      this.position = this.initialPosition;
+      this.autoPlay = autoPlay;
+      if (isFile) {
+        if (this.localFile) { try { fileIo.closeSync(this.localFile); } catch (_) {} this.localFile = null; }
+        this.localFile = fileIo.openSync(urlOrPath, fileIo.OpenMode.READ_ONLY);
+        const fileSize = fileIo.statSync(urlOrPath).size;
+        player.fdSrc = { fd: this.localFile.fd, offset: 0, length: fileSize };
+      } else {
+        await this.setPlayerMediaUrl(player, urlOrPath);
+      }
+    } catch (e) {
+      hilog.warn(0x0000, 'LxMine', '[NativeFx] avplayer fallback err=%{public}s', String((e as Error).message || '').slice(0, 80));
+    }
+  }
+  private async startNativeFxPlayback(
+    urlOrPath: string,
+    isFile: boolean,
+    song: Song,
+    startMs: number,
+    autoPlay: boolean,
+    requestId: number
+  ): Promise<boolean> {
+    try {
+      this.stopNativeFx();
+      this.pushNativeFxParams();
+      await this.ensureSession();
+      this.session?.activate().catch(() => {});
+      if (autoPlay) {
+        await this.beforePlayCallback?.();
+        await this.startBackground();
+      }
+      if (requestId !== this.requestId) return true;
+      let opened = false;
+      if (isFile) {
+        if (this.localFile) { try { fileIo.closeSync(this.localFile); } catch (_) {} this.localFile = null; }
+        this.localFile = fileIo.openSync(urlOrPath, fileIo.OpenMode.READ_ONLY);
+        const fileSize = fileIo.statSync(urlOrPath).size;
+        opened = nativeFx.openFd(this.localFile.fd, 0, fileSize, Math.max(0, Math.round(startMs)), autoPlay);
+      } else {
+        await this.ensureFxProxy();
+        const proxyUrl = this.fxProxy.source(urlOrPath);
+        if (!proxyUrl) return false;
+        opened = nativeFx.openUrl(proxyUrl, Math.max(0, Math.round(startMs)), autoPlay);
+      }
+      if (!opened) return false;
+      this.nativeFxMode = true;
+      this.nativeFxLastState = 'loading';
+      this.nativeFxDurationMs = 0;
+      this.nativeFxStartedPlaying = false;
+      this.nativeFxCheckedDur = false;
+      this.nativeFxLoadStartAt = Date.now();
+      const fxToken = ++this.nativeFxSessionToken;
+      this.nativeFxPollTimer = setInterval(() => {
+        if (!this.nativeFxMode || fxToken !== this.nativeFxSessionToken || requestId !== this.requestId) {
+          if (this.nativeFxPollTimer >= 0) {
+            clearInterval(this.nativeFxPollTimer);
+            this.nativeFxPollTimer = -1;
+          }
+          return;
+        }
+        const st: NativeFxStatus = nativeFx.getStatus();
+        if (st.durationMs > 0) {
+          this.nativeFxDurationMs = st.durationMs;
+          if (!this.nativeFxCheckedDur) {
+            this.nativeFxCheckedDur = true;
+            if (this.beforePreparedPlayCallback && !this.beforePreparedPlayCallback(st.durationMs)) {
+              this.stopNativeFx();
+              return;
+            }
+          }
+        }
+        const loadTimedOut = st.state === 'loading' && !this.nativeFxStartedPlaying && (Date.now() - this.nativeFxLoadStartAt > 7500);
+        if (st.state === 'error' || loadTimedOut) {
+          hilog.warn(0x0000, 'LxMine', '[NativeFx] fallback_avplayer reason=%{public}s', loadTimedOut ? 'timeout' : st.error);
+          this.fallbackNativeFxToAvPlayer(urlOrPath, isFile, song, Math.max(startMs, this.position), this.autoPlay, requestId).catch(() => {});
+          return;
+        }
+        if (st.state === 'playing') {
+          this.nativeFxStartedPlaying = true;
+          if (this.nativeFxLastState !== 'playing') {
+            this.nativeFxLastState = 'playing';
+            this.state = 'playing';
+            this.switchingKeepPlaying = false;
+            this.stateCallback?.('playing');
+            this.updateMetadata(true);
+            this.updateSession(true);
+            this.startBackground().catch(() => {});
+          }
+          const nextPos = Math.max(0, st.positionMs);
+          if (this.seekGuardUntil > 0 && Date.now() < this.seekGuardUntil && Math.abs(nextPos - this.seekGuardTarget) > 2500) {
+            return;
+          }
+          if (this.seekGuardUntil > 0) {
+            this.seekGuardUntil = 0;
+            this.seekGuardTarget = -1;
+          }
+          this.position = nextPos;
+          this.timeCallback?.(nextPos);
+          this.updateSingleLyric(false);
+          if (Date.now() - this.lastSessionTick >= 2500) this.updateSession();
+        } else if (st.state === 'paused') {
+          if (this.nativeFxLastState !== 'paused') {
+            this.nativeFxLastState = 'paused';
+            this.state = 'paused';
+            this.stateCallback?.('paused');
+            this.updateSession(true);
+          }
+        } else if (st.state === 'completed') {
+          if (this.nativeFxLastState !== 'completed') {
+            this.nativeFxLastState = 'completed';
+            this.state = 'completed';
+            this.stopNativeFx();
+            this.stateCallback?.('completed');
+            this.updateSession(true);
+          }
+        }
+      }, 120);
+      hilog.info(0x0000, 'LxMine', '[NativeFx] active for song=%{public}s isFile=%{public}s', song.id, String(isFile));
+      return true;
+    } catch (e) {
+      hilog.warn(0x0000, 'LxMine', '[NativeFx] open failed: %{public}s', String((e as Error).message || '').slice(0, 80));
+      this.stopNativeFx();
+      return false;
+    }
+  }
   setAudioEffect(config: AudioFxConfig): void {
     this.audioFx = config;
+    this.pushNativeFxParams();
+    if (this.nativeFxMode) {
+      // 已在原生软件 DSP 管线中运行：参数 <5ms 实时生效（即使切回原声也保持无损直通，A/B 切换零卡顿）
+      return;
+    }
+    if (
+      this.isAudioFxActive() &&
+      !this.mixActive &&
+      !this.switching &&
+      this.current &&
+      (this.lastPlayUrl || this.lastPlayFilePath) &&
+      (this.state === 'playing' || this.state === 'paused')
+    ) {
+      const song = this.current;
+      const isFile = Boolean(this.lastPlayFilePath);
+      const src = isFile ? this.lastPlayFilePath : this.lastPlayUrl;
+      const resumePos = Math.max(0, this.position);
+      const wasPlaying = this.state === 'playing';
+      const reqId = ++this.requestId;
+      this.autoPlay = wasPlaying;
+      this.chain = this.chain.catch(() => {}).then(async () => {
+        if (reqId !== this.requestId) return;
+        if (this.player && this.player.state === 'playing') {
+          try { await this.player.pause(); } catch (_) {}
+        }
+        if (reqId !== this.requestId) return;
+        const ok = await this.startNativeFxPlayback(src, isFile, song, resumePos, wasPlaying, reqId);
+        if (!ok && reqId === this.requestId && wasPlaying && this.player && this.player.state === 'paused') {
+          try { await this.player.play(); } catch (_) {}
+        }
+      });
+      return;
+    }
     if (this.player) this.applyAudioEffectToPlayer(this.player);
     if (this.preloaded?.player) this.applyAudioEffectToPlayer(this.preloaded.player);
   }
   setMusicMonitorGain(gain: number): void {
     this.musicMonitorGain = Math.max(0, Math.min(1, Number.isFinite(gain) ? gain : 1));
+    if (this.nativeFxMode) {
+      try { nativeFx.setVolume(this.effectiveGain()); } catch (_) {}
+      return;
+    }
     if (this.player && !this.mixActive) {
       try { this.player.setVolume(this.effectiveGain()); } catch (_) {}
     }
   }
   setVolume(volume: number): void {
     this.userVolume = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 1));
+    if (this.nativeFxMode) {
+      try { nativeFx.setVolume(this.effectiveGain()); } catch (_) {}
+      return;
+    }
     if (this.player && !this.mixActive && this.ppFadeDirection === '') {
       try { this.player.setVolume(this.effectiveGain()); } catch (_) {}
     }
@@ -305,30 +593,69 @@ export class PlayerService {
     this.bluetoothAudioConnected = this.detectBluetoothOutput();
     this.updateSingleLyric(true);
   }
+  private audioHeadersForUrl(url: string): Record<string, string> {
+    const low = (url || '').toLowerCase();
+    const headers: Record<string, string> = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    };
+    if (low.includes('163.com') || low.includes('126.net')) headers['Referer'] = 'https://music.163.com/';
+    else if (low.includes('qq.com') || low.includes('qqmusic')) headers['Referer'] = 'https://y.qq.com/';
+    else if (low.includes('kugou.com')) headers['Referer'] = 'https://www.kugou.com/';
+    else if (low.includes('kuwo.cn') || low.includes('kwcdn')) headers['Referer'] = 'https://www.kuwo.cn/';
+    else if (low.includes('migu.cn')) headers['Referer'] = 'https://music.migu.cn/';
+    else if (low.includes('dbankcdn') || low.includes('tingmall')) {
+      headers['User-Agent'] = 'model=HBN-AL00,brand=HUAWEI,rom=0,emui=0,os=12,apilevel=31,manufacturer=HUAWEI,useBrandCust=false,harmonyApiLevel=0,huaweiOsBrand=';
+    }
+    return headers;
+  }
+
+  private async setPlayerMediaUrl(target: media.AVPlayer, url: string): Promise<void> {
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      try {
+        const mediaSource = media.createMediaSourceWithUrl(url, this.audioHeadersForUrl(url));
+        if (mediaSource) {
+          await target.setMediaSource(mediaSource);
+          return;
+        }
+      } catch (_) {}
+    }
+    target.url = url;
+  }
+
+  private effectModePlayer: media.AVPlayer | null = null;
+  private lastAppliedLoudness: number = 0;
   private applyAudioEffectToPlayer(target: media.AVPlayer): void {
     // 严格保持 1.2.1 原生默认音效行为：始终保留系统 EFFECT_DEFAULT（避免关闭 Huawei Sound / Histen 外放调音），
-    // 仅在用户主动启用非原声预设/环绕/混响时施加响度增益；切回原声时归零。
+    // 仅在播放器 prepared 时配置一次 audioEffectMode，绝不在 playing 中反复覆写导致 AVPlayer 音频渲染器重置静音。
     const fxActive = this.audioFx.preset !== 'off' || this.audioFx.spatial || this.audioFx.reverb !== 'none';
     const bands = effectiveAudioFxBands(this.audioFx);
     const bassLift = bands[0] * 0.34 + bands[1] * 0.24;
     const midLift = bands[2] * 0.22 + bands[3] * 0.20 + bands[4] * 0.14;
     const spatialBoost = this.audioFx.spatial ? 1.4 : 0;
     const reverbBoost = this.audioFx.reverb === 'hall' ? 1.1 : (this.audioFx.reverb === 'small' ? 0.6 : 0);
-    const loudnessGain = fxActive
+    const rawLoudness = fxActive
       ? Math.max(-8, Math.min(8, Number(((bassLift + midLift) * 0.62 + spatialBoost + reverbBoost).toFixed(2))))
       : 0;
-    try {
-      if (target.state === 'prepared' || target.state === 'playing' || target.state === 'paused') {
+    const loudnessGain = Number.isFinite(rawLoudness) ? rawLoudness : 0;
+    if (target.state === 'prepared' && this.effectModePlayer !== target) {
+      try {
         target.audioEffectMode = audio.AudioEffectMode.EFFECT_DEFAULT;
-      }
-    } catch (_) {}
-    if (fxActive || this.loudnessModified) {
+        this.effectModePlayer = target;
+      } catch (_) {}
+    }
+    const needLoudnessUpdate = (fxActive || this.loudnessModified) &&
+      (target.state === 'prepared' || Math.abs(loudnessGain - this.lastAppliedLoudness) > 0.05 || (!fxActive && this.loudnessModified));
+    if (needLoudnessUpdate) {
       this.loudnessModified = fxActive && Math.abs(loudnessGain) > 0.01;
+      this.lastAppliedLoudness = loudnessGain;
       try {
         if (target.state === 'prepared' || target.state === 'playing' || target.state === 'paused') {
           target.setLoudnessGain(loudnessGain).catch(() => {});
         }
       } catch (_) {}
+    }
+    if (target === this.player && target.state === 'playing' && !this.mixActive && this.ppFadeDirection === '') {
+      try { target.setVolume(this.effectiveGain()); } catch (_) {}
     }
   }
   private applyAudioConcurrency(): void {
@@ -365,8 +692,10 @@ export class PlayerService {
     this.lyricLines = lines ?? [];
     this.lyricOffset = offset;
     this.lyricText = this.buildLyricText(this.lyricLines);
+    this.lyricVersion++;
     this.lyricIndex = -1;
     this.lastFullMetaSig = '';
+    this.committedFullMetaSig = '';
     this.updateMetadata(false);
     this.updateSingleLyric(true);
   }
@@ -374,12 +703,15 @@ export class PlayerService {
     if (!this.current || this.current.id !== song.id || this.current.source !== song.source) return;
     this.current = song;
     this.lastFullMetaSig = '';
+    this.committedFullMetaSig = '';
     this.updateMetadata(false);
   }
   setLyricOffset(offset: number): void {
     this.lyricOffset = offset;
     this.lyricText = this.buildLyricText(this.lyricLines);
+    this.lyricVersion++;
     this.lastFullMetaSig = '';
+    this.committedFullMetaSig = '';
     this.updateMetadata(false);
     this.updateSingleLyric(true);
   }
@@ -460,6 +792,7 @@ export class PlayerService {
           } catch (error) { console.info(`[HiCar] extras: ${(error as BusinessError).message}`); }
         }
         await session.activate();
+        this.sessionActivated = true;
         this.session = session;
         if (!isHarmonyPc()) {
           try {
@@ -497,6 +830,8 @@ export class PlayerService {
   private attachMainListeners(player: media.AVPlayer): void {
     player.on('stateChange', (state: string) => {
       if (this.player !== player) return;
+      // 双轨混音交接前 1-35ms 旧主轨若抢先报 completed，绝不向系统实况窗上报 COMPLETED。
+      if (state === 'completed' && this.mixActive) return;
       this.state = state;
       if (state === 'initialized') {
         try { player.audioRendererInfo = { usage: audio.StreamUsage.STREAM_USAGE_MUSIC, rendererFlags: 0 }; } catch (_) {}
@@ -547,15 +882,27 @@ export class PlayerService {
         this.updateMetadata(false);
       }
       if (state === 'playing') {
+        this.switchingKeepPlaying = false;
         if (this.mixWithOthers) this.applyAudioConcurrency();
+        if (!this.mixActive && this.ppFadeDirection === '') {
+          try { player.setVolume(this.effectiveGain()); } catch (_) {}
+        }
         this.applyAudioEffectToPlayer(player);
-        this.session?.activate().catch((e: BusinessError) => console.warn(`[Session] activate ${e.message}`));
+        if (!this.sessionActivated && this.session) {
+          this.session.activate().then(() => { this.sessionActivated = true; })
+            .catch((e: BusinessError) => console.warn(`[Session] activate ${e.message}`));
+        }
         this.startBackground();
+      }
+      if (state === 'error' || state === 'released') {
+        this.switchingKeepPlaying = false;
       }
       if (!(this.ppFadeDirection === 'out' && state === 'playing')) {
         this.stateCallback?.(state);
       }
-      this.updateSession();
+      if (!this.switchingKeepPlaying || state === 'playing' || state === 'error' || state === 'released') {
+        this.updateSession();
+      }
       this.updateSingleLyric(true);
     });
     player.on('seekDone', (seekDoneTime: number) => {
@@ -668,6 +1015,7 @@ export class PlayerService {
     });
     player.on('error', (error: BusinessError) => {
       if (this.player !== player) return;
+      hilog.warn(0x0000, 'LxMine', '[OfficialPlay] avplayer_err code=%{public}d msg=%{public}s', Number(error.code) || 0, String(error.message || '').slice(0, 90));
       if (Date.now() - this.lastInterruptResumeAt < 6500 && this.current && (this.lastPlayFilePath || this.lastPlayUrl)) {
         this.lastInterruptResumeAt = 0;
         const song = this.current;
@@ -798,7 +1146,9 @@ export class PlayerService {
             deck.localFile = nextFile;
             nextPlayer.fdSrc = { fd: nextFile.fd, offset: 0, length: fileIo.statSync(urlOrPath).size };
           } else {
-            nextPlayer.url = urlOrPath;
+            this.setPlayerMediaUrl(nextPlayer, urlOrPath).catch(() => {
+              try { nextPlayer.url = urlOrPath; } catch (_) { clearTimeout(timeout); done(false); }
+            });
           }
         } catch (_) { clearTimeout(timeout); done(false); }
       });
@@ -815,6 +1165,7 @@ export class PlayerService {
 
   /** 启动双轨等功率曲线播放过渡，确认副轨已真正出声推进后再开始衰减主轨，结束时无缝晋升副轨为主轨。 */
   async startAutoMix(crossfadeMs: number, style: string): Promise<boolean> {
+    if (this.nativeFxMode) return false;
     const deck = this.preloaded;
     const oldPlayer = this.player;
     if (!deck || !deck.ready || !oldPlayer || this.mixActive) return false;
@@ -912,8 +1263,9 @@ export class PlayerService {
         if (this.mixWithOthers) this.applyAudioConcurrency();
         else restoreAudioSession();
         this.lastFullMetaSig = '';
+        this.committedFullMetaSig = '';
         this.updateMetadata(false);
-        this.updateSession();
+        this.updateSession(true);
         // 释放旧主轨
         try { oldPlayer.stop().catch(() => {}).finally(() => { oldPlayer.release().catch(() => {}); }); } catch (_) { oldPlayer.release().catch(() => {}); }
         if (oldFile) { try { fileIo.closeSync(oldFile); } catch (_) {} }
@@ -1016,6 +1368,7 @@ export class PlayerService {
     if (intentId === undefined) this.autoPlay = autoPlay;
     const operation = this.chain.catch(() => {}).then(async () => {
       if (requestId !== this.requestId) return;
+      this.stopNativeFx();
       const player = await this.ensurePlayer();
       if (requestId !== this.requestId) return;
       await player.reset();
@@ -1031,12 +1384,17 @@ export class PlayerService {
         this.seekGuardUntil = 0;
       }
       this.lastFullMetaSig = '';
+      this.committedFullMetaSig = '';
       this.timeCallback?.(this.position);
       this.updateMetadata(false);
       this.updateSession();
       this.updateSingleLyric(true);
       this.switching = false;
-      player.url = url;
+      if (this.isAudioFxActive()) {
+        const startedFx = await this.startNativeFxPlayback(url, false, song, this.initialPosition, autoPlay, requestId);
+        if (startedFx) return;
+      }
+      await this.setPlayerMediaUrl(player, url);
     });
     this.chain = operation;
     await operation;
@@ -1051,14 +1409,13 @@ export class PlayerService {
     if (intentId === undefined) this.autoPlay = autoPlay;
     const operation = this.chain.catch(() => {}).then(async () => {
       if (requestId !== this.requestId) return;
+      this.stopNativeFx();
       const player = await this.ensurePlayer();
       if (requestId !== this.requestId) return;
       await player.reset();
       if (requestId !== this.requestId) return;
       if (this.localFile) { try { fileIo.closeSync(this.localFile); } catch (_) {} this.localFile = null; }
       this.clearInitialSeekTimer();
-      this.localFile = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
-      const fileSize = fileIo.statSync(path).size;
       this.current = song; this.lastPlayFilePath = path; this.lastPlayUrl = ''; this.loadedSongKey = `${song.source ?? 'kw'}:${song.id}`; this.initialPosition = Math.max(0, startMs); this.position = this.initialPosition;
       if (this.initialPosition > 200) {
         this.seekGuardTarget = this.initialPosition;
@@ -1068,15 +1425,23 @@ export class PlayerService {
         this.seekGuardUntil = 0;
       }
       this.lastFullMetaSig = '';
+      this.committedFullMetaSig = '';
       this.timeCallback?.(this.position);
       this.updateMetadata(false); this.updateSession(); this.updateSingleLyric(true);
       this.switching = false;
+      if (this.isAudioFxActive()) {
+        const startedFx = await this.startNativeFxPlayback(path, true, song, this.initialPosition, autoPlay, requestId);
+        if (startedFx) return;
+      }
+      this.localFile = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+      const fileSize = fileIo.statSync(path).size;
       player.fdSrc = { fd: this.localFile.fd, offset: 0, length: fileSize };
     });
     this.chain = operation; await operation;
   }
   async pause(fromSession: boolean = false): Promise<void> {
     // 暂停仅终止进行中的混音，不丢弃已预缓冲的下一首副轨
+    this.switchingKeepPlaying = false;
     this.cancelActiveCrossfade();
     this.cancelFade();
     this.clearInitialSeekTimer();
@@ -1087,6 +1452,15 @@ export class PlayerService {
     } else {
       this.clearCallInterruptState();
       this.autoPlay = false;
+    }
+    if (this.nativeFxMode) {
+      this.cancelPlayPauseFade(false);
+      try { nativeFx.pause(); } catch (_) {}
+      this.nativeFxLastState = 'paused';
+      this.state = 'paused';
+      this.stateCallback?.('paused');
+      if (this.current) this.updateSession(true);
+      return;
     }
     const target = this.player;
     if (this.playPauseFadeEnabled && target && target.state === 'playing') {
@@ -1137,6 +1511,17 @@ export class PlayerService {
     if (this.switching) return false;
     if (expectedSongKey && this.loadedSongKey !== expectedSongKey) return false;
     this.session?.activate().catch(() => {});
+    if (this.nativeFxMode) {
+      await this.beforePlayCallback?.();
+      this.pushNativeFxParams();
+      try { nativeFx.resume(); } catch (_) {}
+      this.nativeFxLastState = 'playing';
+      this.state = 'playing';
+      this.stateCallback?.('playing');
+      this.updateSession(true);
+      this.startBackground().catch(() => {});
+      return true;
+    }
     const target = this.player;
     if (!target) return false;
     if (target.state === 'playing' && this.ppFadeDirection === 'out') {
@@ -1168,6 +1553,16 @@ export class PlayerService {
     if (this.switching) return false;
     if (expectedSongKey && this.loadedSongKey !== expectedSongKey) return false;
     this.session?.activate().catch(() => {});
+    if (this.nativeFxMode) {
+      await this.beforePlayCallback?.();
+      this.pushNativeFxParams();
+      try { nativeFx.resume(); } catch (_) {}
+      this.nativeFxLastState = 'playing';
+      this.state = 'playing';
+      this.stateCallback?.('playing');
+      this.updateSession(true);
+      return true;
+    }
     const target = this.player;
     if (!target) return false;
     try { target.setVolume(this.effectiveGain()); } catch (_) {}
@@ -1189,6 +1584,17 @@ export class PlayerService {
     this.cancelActiveCrossfade();
     this.clearInitialSeekTimer();
     this.initialPosition = 0;
+    if (this.nativeFxMode) {
+      const target = Math.max(0, Math.min(Math.round(time), this.durationMs()));
+      this.seekGuardTarget = target;
+      this.seekGuardUntil = Date.now() + 1400;
+      try { nativeFx.seek(target); } catch (_) {}
+      this.position = target;
+      this.timeCallback?.(target);
+      this.updateSession();
+      this.updateSingleLyric(true);
+      return;
+    }
     if (this.player && ['playing', 'paused', 'prepared', 'completed'].includes(this.player.state)) {
       const target = Math.max(0, Math.min(Math.round(time), this.durationMs()));
       this.seekGuardTarget = target;
@@ -1202,8 +1608,18 @@ export class PlayerService {
       this.updateSingleLyric(true);
     }
   }
-  durationMs(): number { const duration = this.player?.duration ?? 0; return duration > 0 ? duration : this.current?.durationMs ?? 0; }
-  rawDurationMs(): number { const duration = this.player?.duration ?? 0; return duration > 0 ? duration : 0; }
+  durationMs(): number {
+    if (this.nativeFxMode) {
+      return this.nativeFxDurationMs > 0 ? this.nativeFxDurationMs : (this.current?.durationMs ?? 0);
+    }
+    const duration = this.player?.duration ?? 0;
+    return duration > 0 ? duration : this.current?.durationMs ?? 0;
+  }
+  rawDurationMs(): number {
+    if (this.nativeFxMode) return this.nativeFxDurationMs;
+    const duration = this.player?.duration ?? 0;
+    return duration > 0 ? duration : 0;
+  }
   currentPositionMs(): number { return Math.max(0, this.position || 0); }
   private utf8ByteLength(text: string): number {
     let bytes = 0;
@@ -1234,11 +1650,25 @@ export class PlayerService {
       const minutes = Math.floor(totalCs / 6000);
       const secs = Math.floor((totalCs % 6000) / 100);
       const cs = totalCs % 100;
-      const row = `[${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(2, '0')}]${clean}`;
+      const stampStr = `[${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(2, '0')}]`;
+      const row = `${stampStr}${clean}`;
       const rowBytes = this.utf8ByteLength(row) + (rows.length ? 1 : 0);
       if (totalBytes + rowBytes > MAX_BYTES) break;
       rows.push(row);
       totalBytes += rowBytes;
+      if (line.auxLines && line.auxLines.length > 0) {
+        let exceeded = false;
+        for (const aux of line.auxLines) {
+          const auxClean = (aux || '').replace(/\r?\n/g, ' ').trim();
+          if (!auxClean) continue;
+          const auxRow = `${stampStr}${auxClean}`;
+          const auxBytes = this.utf8ByteLength(auxRow) + 1;
+          if (totalBytes + auxBytes > MAX_BYTES) { exceeded = true; break; }
+          rows.push(auxRow);
+          totalBytes += auxBytes;
+        }
+        if (exceeded) break;
+      }
     }
     return rows.join('\n');
   }
@@ -1311,13 +1741,15 @@ export class PlayerService {
     const artist = fields[1];
     const album = fields[2];
     const overrideNow = fields[3];
-    const fullSig = `${assetId}|${cover}|${this.durationMs()}|${this.lyricText.length}`;
-    if (lyricLineOnly && this.lastFullMetaSig === fullSig) {
-      const light: avSession.AVMetadata = (overrideNow || this.carLyricOverrideActive)
-        ? { assetId, title, artist, album, singleLyricText: singleLyric }
-        : { assetId, singleLyricText: singleLyric };
-      this.carLyricOverrideActive = overrideNow;
-      session.setAVMetadata(light).catch(() => {});
+    const fullSig = `${assetId}|${cover}|${this.durationMs()}|${this.lyricVersion}|${this.lyricText.length}`;
+    if (lyricLineOnly) {
+      if (this.committedFullMetaSig === fullSig) {
+        const light: avSession.AVMetadata = (overrideNow || this.carLyricOverrideActive)
+          ? { assetId, title, artist, album, singleLyricText: singleLyric }
+          : { assetId, singleLyricText: singleLyric };
+        this.carLyricOverrideActive = overrideNow;
+        session.setAVMetadata(light).catch(() => {});
+      }
       return;
     }
     this.carLyricOverrideActive = overrideNow;
@@ -1334,9 +1766,17 @@ export class PlayerService {
     };
     const nextChain = this.metadataChain.catch(() => {}).then(async () => {
       if (metadataId !== this.metadataId || this.session !== session) return;
+      // 切歌首帧立刻推送歌名/歌手/时长，不等待远程封面下载，随后补传封面图；避免实况窗空白或延迟。
+      if (this.lastCommittedAssetId !== assetId) {
+        await session.setAVMetadata(base).catch(() => {});
+        if (metadataId !== this.metadataId || this.session !== session) return;
+        this.lastCommittedAssetId = assetId;
+      }
       base.mediaImage = await this.artwork(cover);
       if (metadataId !== this.metadataId || this.session !== session) return;
       await session.setAVMetadata(base);
+      this.lastCommittedAssetId = assetId;
+      this.committedFullMetaSig = fullSig;
     }).catch((error: BusinessError) => console.error(`[Session] metadata ${error.code} ${error.message}`));
     this.metadataChain = nextChain;
   }
@@ -1398,15 +1838,18 @@ export class PlayerService {
     finally { await source.release(); }
   }
   private sessionState(): avSession.PlaybackState {
-    if (this.state === 'playing') return avSession.PlaybackState.PLAYBACK_STATE_PLAY;
+    if (this.state === 'playing' || this.mixActive || this.switchingKeepPlaying) {
+      return avSession.PlaybackState.PLAYBACK_STATE_PLAY;
+    }
     if (this.state === 'paused') return avSession.PlaybackState.PLAYBACK_STATE_PAUSE;
     if (this.state === 'prepared' && !this.autoPlay) return avSession.PlaybackState.PLAYBACK_STATE_PAUSE;
     if (this.state === 'completed') return avSession.PlaybackState.PLAYBACK_STATE_COMPLETED;
     if (this.state === 'error' || this.state === 'released' || !this.current) return avSession.PlaybackState.PLAYBACK_STATE_STOP;
     return avSession.PlaybackState.PLAYBACK_STATE_PREPARE;
   }
-  private updateSession(): void {
+  private updateSession(force: boolean = false): void {
     if (!this.session) return;
+    if (!force && this.switchingKeepPlaying && this.state !== 'playing') return;
     this.lastSessionTick = Date.now();
     this.session.setAVPlaybackState({ state: this.sessionState(), speed: 1,
       position: { elapsedTime: Math.max(0, this.position), updateTime: Date.now() }
@@ -1428,6 +1871,11 @@ export class PlayerService {
     } catch (error) { this.background = false; this.errorCallback?.(`后台播放：${(error as BusinessError).message}`); }
   }
   async release(): Promise<void> {
+    this.stopNativeFx();
+    if (this.fxProxyStarted) {
+      this.fxProxy.stop().catch(() => {});
+      this.fxProxyStarted = false;
+    }
     this.cancelAutoMix();
     this.cancelFade();
     this.clearInitialSeekTimer();
@@ -1441,6 +1889,10 @@ export class PlayerService {
       try { this.session.offDesktopLyricStateChanged(this.handleDesktopLyricState); } catch (_) {}
     }
     this.desktopLyricFeatureEnabled = false;
+    this.sessionActivated = false;
+    this.switchingKeepPlaying = false;
+    this.lastCommittedAssetId = '';
+    this.committedFullMetaSig = '';
     await this.session?.destroy(); this.session = null;
     for (const artwork of this.localArtwork.values()) await artwork.then((map: image.PixelMap) => map.release()).catch(() => {});
     this.localArtwork.clear();

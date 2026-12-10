@@ -165,6 +165,46 @@ function createLanSync(deps) {
   const vouchBackoffUntil = new Map();
   const exchangedPairs = new Map();
   const peerBackoffUntil = new Map();
+  let currentPlayback = null;
+  let currentPlaybackQueue = [];
+  let playbackAnnounceTimer = null;
+  let lastPlaybackAnnounceAt = 0;
+
+  const compactHandoffSong = (song) => {
+    if (!song || typeof song !== 'object') return null;
+    const id = String(song.id || '').trim();
+    const source = String(song.source || song.lxSource || '').trim();
+    const name = String(song.name || '').trim();
+    if (!id || !name || source === 'local' || id.startsWith('local:')) return null;
+    const out = {
+      source: source || 'wy',
+      id: id.slice(0, 100),
+      name: name.slice(0, 120),
+      singer: String(song.singer || song.artist || '').slice(0, 100),
+      albumName: String(song.albumName || song.album || '').slice(0, 100),
+      albumId: String(song.albumId || '').slice(0, 64),
+      durationMs: Math.max(0, Math.round(Number(song.durationMs) || 0)),
+      coverUrl: /^https?:\/\//i.test(String(song.coverUrl || song.cover || '')) ? String(song.coverUrl || song.cover).slice(0, 260) : '',
+    };
+    if (Array.isArray(song.qualitys) && song.qualitys.length) out.qualitys = song.qualitys.slice(0, 4);
+    if (song.hash) out.hash = String(song.hash).slice(0, 80);
+    if (song.strMediaMid) out.strMediaMid = String(song.strMediaMid).slice(0, 80);
+    if (song.songId) out.songId = String(song.songId).slice(0, 64);
+    return out;
+  };
+
+  const getLivePlaybackSummary = () => {
+    if (!currentPlayback || !currentPlayback.id) return null;
+    const now = Date.now();
+    const elapsed = currentPlayback.playing ? Math.max(0, now - (currentPlayback.updatedAt || now)) : 0;
+    const dur = currentPlayback.durationMs || 0;
+    const pos = dur > 0 ? Math.min(dur, currentPlayback.positionMs + elapsed) : (currentPlayback.positionMs + elapsed);
+    return {
+      ...currentPlayback,
+      positionMs: Math.max(0, Math.round(pos)),
+      updatedAt: now,
+    };
+  };
 
   const persistTrusted = () => saveTrustedState(deps.userDataPath, trustedMap, trustCircleTransitive, pendingVouches);
 
@@ -322,6 +362,30 @@ function createLanSync(deps) {
     platform: process.platform,
     verifyTrust,
     getSyncDigest: () => deps.data.getSyncDigest(),
+    getPlayback: () => getLivePlaybackSummary(),
+    onHandoffClaim(claim) {
+      const live = getLivePlaybackSummary();
+      if (!live || !live.id) return null;
+      if (claim?.songKey && claim.songKey !== live.songKey && claim.viaUdp) return null;
+      const wasPlaying = live.playing === true;
+      if (claim?.pausePeer !== false && wasPlaying) {
+        currentPlayback = { ...live, playing: false, rev: Date.now(), updatedAt: Date.now() };
+        broadcastToWindows('lansync-handoff-claimed', {
+          peerId: claim.peerId,
+          peerName: claim.peerName,
+          peerPlatform: claim.peerPlatform,
+          songKey: live.songKey,
+        });
+        transport.announceNow();
+      }
+      return {
+        paused: wasPlaying && claim?.pausePeer !== false,
+        song: compactHandoffSong(live),
+        queue: currentPlaybackQueue,
+        positionMs: live.positionMs,
+        playing: wasPlaying,
+      };
+    },
     onDevicesChanged: devices => {
       let nameUpdated = false;
       for (const dev of devices) {
@@ -756,6 +820,68 @@ function createLanSync(deps) {
       };
     },
     applyBundle,
+    updatePlayback(payload) {
+      if (!payload || !payload.song || !payload.song.id) {
+        const had = Boolean(currentPlayback);
+        currentPlayback = null;
+        currentPlaybackQueue = [];
+        if (had && started) transport.announceNow();
+        return { ok: true };
+      }
+      const song = compactHandoffSong(payload.song);
+      if (!song) {
+        const had = Boolean(currentPlayback);
+        currentPlayback = null;
+        currentPlaybackQueue = [];
+        if (had && started) transport.announceNow();
+        return { ok: true };
+      }
+      const now = Date.now();
+      const songKey = `${song.source}:${song.id}`;
+      const playing = payload.playing === true;
+      const positionMs = Math.max(0, Math.round(Number(payload.positionMs) || 0));
+      const prev = currentPlayback;
+      const significant = !prev || prev.songKey !== songKey || prev.playing !== playing || payload.force === true ||
+        Math.abs(positionMs - (prev.playing ? prev.positionMs + Math.max(0, now - prev.updatedAt) : prev.positionMs)) >= 2500;
+      const rev = significant ? now : (prev?.rev || now);
+      currentPlayback = {
+        rev,
+        songKey,
+        ...song,
+        positionMs,
+        playing,
+        updatedAt: now,
+      };
+      if (Array.isArray(payload.queue)) {
+        const compacted = payload.queue.map(compactHandoffSong).filter(Boolean);
+        const idx = Math.max(0, compacted.findIndex(item => `${item.source}:${item.id}` === songKey));
+        const start = Math.max(0, idx - 20);
+        const slice = compacted.slice(start, start + 40);
+        if (!slice.some(item => `${item.source}:${item.id}` === songKey)) slice.unshift(song);
+        currentPlaybackQueue = slice;
+      } else if (!currentPlaybackQueue.some(item => `${item.source}:${item.id}` === songKey)) {
+        currentPlaybackQueue = [song];
+      }
+      if (significant && started) {
+        const elapsed = now - lastPlaybackAnnounceAt;
+        clearTimeout(playbackAnnounceTimer);
+        if (elapsed >= 320) {
+          lastPlaybackAnnounceAt = now;
+          transport.announceNow();
+        } else {
+          playbackAnnounceTimer = setTimeout(() => {
+            lastPlaybackAnnounceAt = Date.now();
+            transport.announceNow();
+          }, 320 - elapsed);
+          if (typeof playbackAnnounceTimer.unref === 'function') playbackAnnounceTimer.unref();
+        }
+      }
+      return { ok: true };
+    },
+    async claimHandoff(deviceId, songKey) {
+      if (!started) await start();
+      return transport.claimHandoff(deviceId, songKey);
+    },
   };
 }
 
@@ -776,6 +902,8 @@ function registerLanSyncIpc(manager, trusted) {
   handle('lansync-set-transitive', enabled => manager.setTrustCircleTransitive(enabled));
   handle('lansync-trigger-auto', () => manager.triggerAutoSync());
   handle('lansync-respond', (id, accepted) => manager.respond(id, accepted));
+  handle('lansync-update-playback', payload => manager.updatePlayback(payload));
+  handle('lansync-claim-handoff', (id, songKey) => manager.claimHandoff(id, songKey));
 }
 
 module.exports = {

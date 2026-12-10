@@ -6,6 +6,36 @@ import { BusinessError } from '@kit.BasicServicesKit';
 // 鸿蒙端局域网发现：与 Windows 端共用 docs/LANSYNC.md 的 UDP 广播协议。
 // 只负责「看见谁在线」，推送与接收由后续 LanSyncService 负责。
 
+export interface LanPlaybackSummary {
+  rev: number;
+  songKey: string;
+  source: string;
+  id: string;
+  name: string;
+  singer: string;
+  albumName: string;
+  albumId?: string;
+  coverUrl: string;
+  durationMs: number;
+  positionMs: number;
+  playing: boolean;
+  updatedAt: number;
+  receivedAt?: number;
+  peerClockAgeMs?: number;
+  hash?: string;
+  strMediaMid?: string;
+  songId?: string;
+}
+
+export interface LanHandoffClaimRequest {
+  peerId: string;
+  peerName: string;
+  peerPlatform: string;
+  songKey: string;
+  pausePeer: boolean;
+  viaUdp?: boolean;
+}
+
 export interface LanDevice {
   id: string;
   name: string;
@@ -17,6 +47,7 @@ export interface LanDevice {
   receiveMode?: string;
   autoSyncPlaylists?: boolean;
   syncDigest?: string;
+  playback?: LanPlaybackSummary | null;
 }
 
 export interface PullSyncRequest { id: string; receiverId: string; kind?: string; }
@@ -32,6 +63,78 @@ export interface AnnounceMessage {
   receiveMode?: string;
   autoSyncPlaylists?: boolean;
   syncDigest?: string;
+  playback?: LanPlaybackSummary | null;
+  ts?: number;
+  fromId?: string;
+  fromName?: string;
+  fromPlatform?: string;
+  targetId?: string;
+  songKey?: string;
+}
+
+interface OutgoingAnnouncePayload {
+  protocol: string;
+  type: string;
+  id: string;
+  name: string;
+  platform: string;
+  port: number;
+  autoSyncPlaylists: boolean;
+  syncDigest: string;
+  pullRequests: PullSyncRequest[];
+  ssid: string;
+  ts: number;
+  playback?: LanPlaybackSummary;
+}
+
+function sanitizeLanPlayback(raw: LanPlaybackSummary | null | undefined, msgTs?: number): LanPlaybackSummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const source = typeof raw.source === 'string' ? raw.source.trim() : '';
+  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+  if (!id || !name || source === 'local' || id.startsWith('local:')) return null;
+  const now = Date.now();
+  const updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : (msgTs ?? now);
+  const refTs = typeof msgTs === 'number' && Number.isFinite(msgTs) ? msgTs : now;
+  const peerClockAgeMs = Math.max(0, Math.min(5000, refTs - updatedAt));
+  const durationMs = typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) ? Math.max(0, Math.round(raw.durationMs)) : 0;
+  const positionMs = typeof raw.positionMs === 'number' && Number.isFinite(raw.positionMs) ? Math.max(0, Math.round(raw.positionMs)) : 0;
+  const srcClean = source || 'wy';
+  const songKey = (typeof raw.songKey === 'string' && raw.songKey.trim()) ? raw.songKey.trim().slice(0, 120) : `${srcClean}:${id}`;
+  const out: LanPlaybackSummary = {
+    rev: typeof raw.rev === 'number' && Number.isFinite(raw.rev) ? raw.rev : updatedAt,
+    songKey,
+    source: srcClean.slice(0, 24),
+    id: id.slice(0, 100),
+    name: name.slice(0, 96),
+    singer: typeof raw.singer === 'string' ? raw.singer.slice(0, 80) : '',
+    albumName: typeof raw.albumName === 'string' ? raw.albumName.slice(0, 80) : '',
+    albumId: typeof raw.albumId === 'string' ? raw.albumId.slice(0, 64) : '',
+    coverUrl: typeof raw.coverUrl === 'string' && /^https?:\/\//i.test(raw.coverUrl) ? raw.coverUrl.slice(0, 260) : '',
+    durationMs,
+    positionMs,
+    playing: raw.playing === true,
+    updatedAt,
+    receivedAt: now,
+    peerClockAgeMs,
+  };
+  if (typeof raw.hash === 'string' && raw.hash) out.hash = raw.hash.slice(0, 80);
+  if (typeof raw.strMediaMid === 'string' && raw.strMediaMid) out.strMediaMid = raw.strMediaMid.slice(0, 80);
+  if (typeof raw.songId === 'string' && raw.songId) out.songId = raw.songId.slice(0, 64);
+  return out;
+}
+
+function lanPlaybackChanged(prev: LanPlaybackSummary | null | undefined, next: LanPlaybackSummary | null | undefined): boolean {
+  if (!prev && !next) return false;
+  if (!prev || !next) return true;
+  if (prev.songKey !== next.songKey || prev.playing !== next.playing) return true;
+  if (prev.name !== next.name || prev.singer !== next.singer || prev.coverUrl !== next.coverUrl) return true;
+  if (prev.rev !== next.rev) return true;
+  const prevRecv = prev.receivedAt ?? prev.updatedAt;
+  const nextRecv = next.receivedAt ?? Date.now();
+  const prevLive = prev.playing ? (prev.positionMs + (prev.peerClockAgeMs ?? 0) + Math.max(0, nextRecv - prevRecv)) : prev.positionMs;
+  const nextLive = next.positionMs + (next.peerClockAgeMs ?? 0);
+  return Math.abs(nextLive - prevLive) >= 2500;
 }
 
 const PROTOCOL = 'lxlia-lansync/1';
@@ -59,6 +162,8 @@ export class LanDiscovery {
   private lastNetworkRefresh: number = 0;
   pendingRequests: () => PullSyncRequest[] = () => [];
   syncDigestProvider: () => string = () => '';
+  playbackProvider: () => LanPlaybackSummary | null = () => null;
+  onHandoffClaimUdp: ((claim: LanHandoffClaimRequest) => void) | null = null;
 
   constructor(deviceId: string, deviceName: string) {
     this.deviceId = deviceId;
@@ -201,7 +306,7 @@ export class LanDiscovery {
 
   private announce(address?: string): void {
     if (!this.udp) return;
-    const payload = JSON.stringify({
+    const bodyObj: OutgoingAnnouncePayload = {
       protocol: PROTOCOL,
       type: 'announce',
       id: this.deviceId,
@@ -213,7 +318,12 @@ export class LanDiscovery {
       pullRequests: this.pendingRequests(),
       ssid: this.ssid,
       ts: Date.now(),
-    });
+    };
+    const pb = this.playbackProvider();
+    if (pb && pb.id && pb.name && pb.source !== 'local' && !pb.id.startsWith('local:')) {
+      bodyObj.playback = pb;
+    }
+    const payload = JSON.stringify(bodyObj);
     if (!address && Date.now() - this.lastNetworkRefresh > 15000) this.refreshNetworks().catch(() => {});
     const sendTargets: Set<string> = new Set();
     if (address) {
@@ -244,6 +354,7 @@ export class LanDiscovery {
     const now = Date.now();
     const previous = this.devices.get(parsed.id);
     const firstSeen = !previous;
+    const nextPlayback = sanitizeLanPlayback(parsed.playback, parsed.ts);
     const device: LanDevice = {
       id: parsed.id,
       name: parsed.name ?? 'LxMine',
@@ -255,6 +366,7 @@ export class LanDiscovery {
       receiveMode: parsed.receiveMode === 'pull' ? 'pull' : 'direct',
       autoSyncPlaylists: parsed.autoSyncPlaylists === true,
       syncDigest: typeof parsed.syncDigest === 'string' ? parsed.syncDigest : '',
+      playback: nextPlayback,
     };
     this.devices.set(device.id, device);
     const lastReplied = this.lastReplyAt.get(device.id) ?? 0;
@@ -272,7 +384,8 @@ export class LanDiscovery {
       previous.ssid !== device.ssid ||
       previous.receiveMode !== device.receiveMode ||
       previous.autoSyncPlaylists !== device.autoSyncPlaylists ||
-      previous.syncDigest !== device.syncDigest;
+      previous.syncDigest !== device.syncDigest ||
+      lanPlaybackChanged(previous.playback, device.playback);
     if (changed) this.emit();
   }
 
@@ -283,8 +396,37 @@ export class LanDiscovery {
     } catch (error) {
       return;
     }
+    if (parsed.type === 'handoff-claim') {
+      if (parsed.protocol === PROTOCOL && parsed.targetId === this.deviceId && parsed.fromId && parsed.fromId !== this.deviceId) {
+        this.onHandoffClaimUdp?.({
+          peerId: parsed.fromId,
+          peerName: parsed.fromName ?? 'LxMine',
+          peerPlatform: parsed.fromPlatform ?? 'unknown',
+          songKey: parsed.songKey ?? '',
+          pausePeer: true,
+          viaUdp: true,
+        });
+      }
+      return;
+    }
     if (parsed.type !== 'bye' && parsed.type !== 'announce') return;
     this.injectPeer(parsed, info.remoteInfo.address, true);
+  }
+
+  sendUdpHandoffClaim(address: string, targetId: string, songKey: string): void {
+    if (!this.udp || !address || !targetId) return;
+    const payload = JSON.stringify({
+      protocol: PROTOCOL,
+      type: 'handoff-claim',
+      fromId: this.deviceId,
+      fromName: this.deviceName,
+      fromPlatform: 'harmony',
+      targetId,
+      songKey,
+      ts: Date.now(),
+    });
+    const target: socket.NetAddress = { address, port: DISCOVERY_PORT, family: 1 };
+    this.udp.send({ data: payload, address: target }).catch(() => {});
   }
 
   announceTo(address: string): void {

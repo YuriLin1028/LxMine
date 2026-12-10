@@ -14,8 +14,8 @@ export interface MonetPortraitLayer {
     src: string;
 }
 
-/** Default crossfade length. Matches the Monet background layer's own image swap. */
-export const MONET_PORTRAIT_FADE_MS = 900;
+/** Default crossfade length. Keeps Monet track switches responsive without flashing empty. */
+export const MONET_PORTRAIT_FADE_MS = 360;
 
 /**
  * How deep the stack may get before the bottom is dropped.

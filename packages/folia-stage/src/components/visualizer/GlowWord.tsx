@@ -64,8 +64,25 @@ export const GlowWord = <TConfig extends { id: string }>({
     });
 
     const sweepMask = useTransform(currentTime, (latest: number) => {
-        const span = Math.max(0.06, activeEndTime - word.startTime);
-        const pct = Math.max(0, Math.min(100, ((latest - word.startTime) / span) * 100));
+        let pct: number;
+        if (graphemeTimings.length > 1) {
+            const total = graphemeTimings.length;
+            let done = 0;
+            for (let i = 0; i < total; i++) {
+                const gt = graphemeTimings[i]!;
+                if (latest < gt.startTime) break;
+                const gSpan = Math.max(0.02, gt.endTime - gt.startTime);
+                if (latest < gt.endTime) {
+                    done = i + Math.max(0, Math.min(1, (latest - gt.startTime) / gSpan));
+                    break;
+                }
+                done = i + 1;
+            }
+            pct = Math.max(0, Math.min(100, (done / total) * 100));
+        } else {
+            const span = Math.max(0.02, activeEndTime - word.startTime);
+            pct = Math.max(0, Math.min(100, ((latest - word.startTime) / span) * 100));
+        }
         if (pct <= 0.1) return 'linear-gradient(90deg, transparent 0%, transparent 100%)';
         if (pct >= 99.9) return 'none';
         const soft = Math.min(18, Math.max(6, 26 / Math.max(1, graphemeTimings.length)));

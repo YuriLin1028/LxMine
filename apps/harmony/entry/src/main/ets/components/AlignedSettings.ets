@@ -1,12 +1,12 @@
 import { curves, uiMaterial } from '@kit.ArkUI';
-import { musicButtonPress, musicMaterial, musicMenuMaterial, HdsExquisiteCapsule, MaterialSelect, MaterialToggle } from './MaterialControls';
+import { musicButtonPress, musicMaterial, musicMenuMaterial, HdsExquisiteCapsule, MaterialSelect, MaterialToggle, MaterialSurface, MATERIAL_PRESS_SCALE, EXQUISITE_PRESS_SCALE } from './MaterialControls';
 import { SmoothSlider } from './SmoothSlider';
 import { PRODUCT_NAME, VERSION_NAME } from 'BuildProfile';
 import { SyncSourcePayload, TrustedDevice } from '../services/LanSyncClient';
 import { LanDevice } from '../services/LanDiscovery';
 import { LyricPreferences } from '../services/LyricPreferences';
 import { MINE_RADIO_MODES, MineRadioMode } from '../model/MineRadioModes';
-import { TEXT, MUTED, ACCENT, devicePlatformName } from './Theme';
+import { TEXT, MUTED, ACCENT, ON_ACCENT, devicePlatformName } from './Theme';
 import {
   AUDIO_FX_BAND_LABELS,
   AUDIO_FX_PRESETS,
@@ -19,6 +19,24 @@ import {
 import { SMART_STAGE_MODE_ID, SMART_STAGE_MODE_TIP } from '../services/SmartStageSelector';
 import { SHORTCUT_ACTIONS, ShortcutActionDef, defaultShortcutBindings, formatKeyEventCombo } from '../services/KeyboardShortcuts';
 import { HOME_CHIP_ITEMS, HomeChipItem } from './HomeChips';
+import {
+  QUALITY_BUCKETS,
+  QualityOptionItem,
+  qualityBucketLabel,
+  qualityOptionsForBucket,
+  qualityShortLabelForBucket,
+  qualityValueForBucket,
+} from '../services/QualityCatalog';
+import {
+  HuaweiMusicConfig,
+  HuaweiStatusSnapshot,
+  defaultHuaweiConfig,
+} from '../services/HuaweiMusicService';
+import {
+  PlatformAccountRecord,
+  PlatformAccountsSnapshot,
+  defaultPlatformAccountsSnapshot,
+} from '../services/PlatformAccountsService';
 
 interface SettingsCopy { title: string; detail: string; }
 interface SettingsLink { title: string; detail: string; action: () => void; label?: string; }
@@ -26,6 +44,7 @@ interface SettingsToggle { title: string; detail: string; value: boolean; action
 interface SettingsSelect { title: string; detail: string; labels: string[]; values: string[]; current: string; action: (value: string) => void; }
 interface LineLimitOption { count: number; label: string; }
 interface ReverbChoice { id: string; label: string; }
+interface AccountTileEntry { id: string; name: string; icon: Resource; isVip: boolean; sub: string; }
 
 const REVERB_CHOICES: ReverbChoice[] = [
   { id: 'none', label: '无混响' },
@@ -45,9 +64,12 @@ const LINE_LIMIT_OPTIONS: LineLimitOption[] = [
 @Component
 export struct AlignedSettings {
   @Prop @Watch('panelChanged') panel: string = 'main';
+  @Prop sideInset: number = 20;
   @Prop sources: SyncSourcePayload[] = [];
   @Prop activeId: string = '';
   @Prop quality: string = '128k';
+  @Prop qualityPrefsJson: string = '{}';
+  @Prop activeQualityBucket: string = 'lx';
   @Prop mode: string = '列表循环';
   @Prop styleName: string = 'mine-7';
   @Prop resolvedStyleLabel: string = '';
@@ -71,6 +93,13 @@ export struct AlignedSettings {
   @Prop mixWithOthers: boolean = false;
   @Prop refreshAlgoDoubleTap: boolean = true;
   @Prop lanAutoSync: boolean = false;
+  @Prop lanHandoffEnabled: boolean = true;
+  @Prop islandAlign: string = 'auto';
+  @Prop islandWidthDelta: number = 0;
+  @Prop islandHeightDelta: number = 0;
+  @Prop islandOffsetX: number = 0;
+  @Prop islandOffsetY: number = 0;
+  @Prop islandPreviewActive: boolean = false;
   @Prop trustCircleTransitive: boolean = true;
   @Prop lanLocalAddress: string = '';
   @Prop carDetail: string = '';
@@ -84,7 +113,7 @@ export struct AlignedSettings {
   @Prop lanSsid: string = '';
   @Prop soundfieldSummary: string = '多设备协同 · 拖拽摆位与声学校准';
   @Prop message: string = '';
-  @Prop lyrics: LyricPreferences = { colorMode: 'cover-gradient', primary: '#7DD3FC', secondary: '#A5B4FC', showTranslation: true, showRomaji: false, scale: 1, lineSpacing: 1.2, maxLines: 0 };
+  @Prop lyrics: LyricPreferences = { colorMode: 'cover-gradient', primary: '#7DD3FC', secondary: '#A5B4FC', showTranslation: true, showRomaji: true, scale: 1, lineSpacing: 1.2, maxLines: 0 };
   @Prop lyricOffset: number = 0;
   @Prop previewPrimary: string = '#7DD3FC';
   @Prop previewSecondary: string = '#A5B4FC';
@@ -95,6 +124,9 @@ export struct AlignedSettings {
   @Prop volume: number = 1.0;
   @Prop desktopLyrics: boolean = false;
   @Prop desktopLyricsLocked: boolean = false;
+  @Prop desktopLyricShowTranslation: boolean = true;
+  @Prop desktopLyricShowRomaji: boolean = true;
+  @Prop @Watch('onDesktopLyricsScroll') desktopLyricsScrollToken: number = 0;
   @Prop mobileDesktopLyrics: boolean = false;
   @Prop mobileDesktopLyricsLocked: boolean = false;
   @Prop mobileDesktopLyricsSupported: boolean = false;
@@ -114,6 +146,31 @@ export struct AlignedSettings {
   @Prop bluetoothAudioConnected: boolean = false;
   @Prop shortcutsEnabled: boolean = true;
   @Prop shortcuts: Record<string, string> = defaultShortcutBindings();
+  @Prop huaweiStatus: HuaweiStatusSnapshot = {
+    configured: false,
+    digestConfigured: false,
+    loggedIn: false,
+    authPending: false,
+    syncing: false,
+    config: defaultHuaweiConfig(),
+    snsUserId: '',
+    displayName: '',
+    membership: null,
+    syncStats: null,
+    favoriteCount: 0,
+    recentCount: 0,
+    hasSavedCredential: false,
+    savedAccountMasked: '',
+    autoReloginEnabled: false,
+    sessionUpdatedAt: 0,
+    lastError: '',
+  };
+  @Prop huaweiSummary: string = '未登录 · 官方网页直接登录华为账号，同步歌单与会员信息';
+  @Prop accountsStatus: PlatformAccountsSnapshot = defaultPlatformAccountsSnapshot();
+  @Prop accountsSummary: string = '未登录 · 支持华为、QQ、网易云、酷狗、酷我账号同步歌单与会员优先播放';
+  @Prop accountSyncingPlatform: string = '';
+  @Prop @Watch('onSelectedAccountTabChanged') selectedAccountTab: string = 'hw';
+  @State private accountMenuOpen: boolean = false;
   @State private primaryDraft: string = '';
   @State private secondaryDraft: string = '';
   @State private offsetDraft: string = '0';
@@ -122,6 +179,8 @@ export struct AlignedSettings {
   @State private shortcutConflictMsg: string = '';
   @State private styleMenuOpen: boolean = false;
   @State private hasPanelTransitioned: boolean = false;
+  @State private desktopLyricsAnchorY: number = 900;
+  private pendingDesktopLyricsScroll: boolean = false;
   @StorageProp('lxmineBoostImmersive') private boostImmersiveStorage: boolean = false;
   scroller: Scroller = new Scroller();
   private subScroller: Scroller = new Scroller();
@@ -134,9 +193,18 @@ export struct AlignedSettings {
   onRemoveTrusted: (id: string) => void = () => {};
   onSendDirect: (target: string) => void = () => {};
   onLanAutoSync: (value: boolean) => void = () => {};
+  onLanHandoffEnabled: (value: boolean) => void = () => {};
+  onIslandAlign: (value: string) => void = () => {};
+  onIslandWidthDelta: (value: number) => void = () => {};
+  onIslandHeightDelta: (value: number) => void = () => {};
+  onIslandOffsetX: (value: number) => void = () => {};
+  onIslandOffsetY: (value: number) => void = () => {};
+  onIslandPreview: (active: boolean) => void = () => {};
+  onIslandReset: () => void = () => {};
   onTrustCircleTransitive: (value: boolean) => void = () => {};
   onOpenSoundfield: () => void = () => {};
   onQuality: (value: string) => void = () => {};
+  onQualityForBucket: (bucket: string, value: string) => void = () => {};
   onMode: (value: string) => void = () => {};
   onStyle: (value: string) => void = () => {};
   onAudioFx: (value: AudioFxConfig) => void = () => {};
@@ -177,6 +245,8 @@ export struct AlignedSettings {
   onVolume: (value: number) => void = () => {};
   onDesktopLyrics: (value: boolean) => void = () => {};
   onDesktopLyricsLocked: (value: boolean) => void = () => {};
+  onDesktopLyricShowTranslation: (value: boolean) => void = () => {};
+  onDesktopLyricShowRomaji: (value: boolean) => void = () => {};
   onMobileDesktopLyrics: (value: boolean) => void = () => {};
   onMobileDesktopLyricsLocked: (value: boolean) => void = () => {};
   onDesktopLyricSize: (value: number) => void = () => {};
@@ -190,6 +260,26 @@ export struct AlignedSettings {
   onShortcutsEnabled: (value: boolean) => void = () => {};
   onShortcutChange: (actionId: string, combo: string) => void = () => {};
   onResetShortcuts: () => void = () => {};
+  onHuaweiSaveConfig: (next: HuaweiMusicConfig, toast: string) => void = () => {};
+  onHuaweiBrowserLogin: () => void = () => {};
+  onHuaweiPasswordLogin: () => void = () => {};
+  onHuaweiReloginNow: () => void = () => {};
+  onHuaweiToggleAutoRelogin: (value: boolean) => void = () => {};
+  onHuaweiClearCredential: () => void = () => {};
+  onHuaweiCancelLogin: () => void = () => {};
+  onHuaweiManualLogin: () => void = () => {};
+  onHuaweiRefreshMembership: () => void = () => {};
+  onHuaweiSync: () => void = () => {};
+  onHuaweiLogout: () => void = () => {};
+  onAccountVipPriority: (value: boolean) => void = () => {};
+  onAccountMergeFavorites: (value: boolean) => void = () => {};
+  onAccountMergeRecent: (value: boolean) => void = () => {};
+  onAccountSyncOption: (platform: string, key: string, value: boolean) => void = () => {};
+  onAccountWebLogin: (platform: string) => void = () => {};
+  onAccountCookieLogin: (platform: string) => void = () => {};
+  onAccountSync: (platform: string) => void = () => {};
+  onAccountRefresh: (platform: string) => void = () => {};
+  onAccountLogout: (platform: string) => void = () => {};
 
   aboutToAppear(): void {
     this.primaryDraft = this.lyrics.primary;
@@ -200,8 +290,30 @@ export struct AlignedSettings {
   private panelChanged(): void {
     this.hasPanelTransitioned = true;
     if (this.panel !== 'main') {
-      setTimeout(() => { try { this.subScroller.scrollTo({ xOffset: 0, yOffset: 0 }); } catch (_) {} }, 16);
+      if (this.panel === 'lyrics' && this.pendingDesktopLyricsScroll) {
+        this.scrollToDesktopLyricsSection();
+      } else {
+        setTimeout(() => { try { this.subScroller.scrollTo({ xOffset: 0, yOffset: 0 }); } catch (_) {} }, 16);
+      }
     }
+  }
+
+  private onDesktopLyricsScroll(): void {
+    if (this.desktopLyricsScrollToken <= 0) return;
+    this.pendingDesktopLyricsScroll = true;
+    if (this.panel === 'lyrics') {
+      this.scrollToDesktopLyricsSection();
+    }
+  }
+
+  private scrollToDesktopLyricsSection(): void {
+    this.pendingDesktopLyricsScroll = false;
+    setTimeout(() => {
+      try {
+        const targetY = Math.max(0, this.desktopLyricsAnchorY - this.contentTop - 16);
+        this.subScroller.scrollTo({ xOffset: 0, yOffset: targetY, animation: { duration: 280, curve: Curve.EaseOut } });
+      } catch (_) {}
+    }, 90);
   }
 
   private showInfoDialog(title: string, message: string): void {
@@ -298,10 +410,32 @@ export struct AlignedSettings {
     }.constraintSize({ maxHeight: 360 }).scrollBar(BarState.Off).fadingEdge(false)
   }
 
+  private parsedQualityPrefs(): Record<string, string> {
+    try {
+      const obj = JSON.parse(this.qualityPrefsJson || '{}') as Record<string, string>;
+      return obj && typeof obj === 'object' ? obj : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
   private qualitySummary(): string {
-    if (this.quality === 'flac') return '无损';
-    if (this.quality === '320k') return '高品质';
-    return '标准';
+    const prefs = this.parsedQualityPrefs();
+    const b = this.activeQualityBucket || 'lx';
+    const val = qualityValueForBucket(prefs, b, this.quality);
+    return `${qualityBucketLabel(b)} ${qualityShortLabelForBucket(b, val)}`;
+  }
+
+  private bucketQualityOptions(bucket: string): QualityOptionItem[] {
+    return qualityOptionsForBucket(bucket);
+  }
+
+  private bucketQualityLabels(bucket: string): string[] {
+    return this.bucketQualityOptions(bucket).map((o: QualityOptionItem) => o.label);
+  }
+
+  private bucketQualityValues(bucket: string): string[] {
+    return this.bucketQualityOptions(bucket).map((o: QualityOptionItem) => o.value);
   }
 
   private appearanceSummary(): string {
@@ -348,8 +482,15 @@ export struct AlignedSettings {
 
   /** 一级设置页：清爽分层入口，详尽选项归入对应二级页面。 */
   @Builder private main() {
-    this.title('音乐源')
-    Column() {
+    this.title('账号与音源')
+    Column({ space: 1 }) {
+      this.link({
+        title: '音乐平台账号',
+        detail: this.accountsSummary,
+        action: () => {
+          this.onPanel('accounts');
+        }
+      })
       this.link({
         title: this.sources.find((source: SyncSourcePayload) => source.id === this.activeId)?.name ?? this.sources[0]?.name ?? '未添加音源',
         detail: `${this.sources.length} 个音源 · 当前使用`,
@@ -430,9 +571,24 @@ export struct AlignedSettings {
 
   /** 二级页：播放与音效 */
   @Builder private playbackPanel() {
+    this.title('分源音质设置')
+    Column({ space: 1 }) {
+      ForEach(QUALITY_BUCKETS, (bucket: string) => {
+        this.select({
+          title: qualityBucketLabel(bucket),
+          detail: bucket === 'lx'
+            ? '已导入第三方 LX 音源脚本播放与下载优先档位'
+            : '官方账号播放与下载优先档位（超限自动向下兼容）',
+          labels: this.bucketQualityLabels(bucket),
+          values: this.bucketQualityValues(bucket),
+          current: qualityValueForBucket(this.parsedQualityPrefs(), bucket, this.quality),
+          action: (v: string) => this.onQualityForBucket(bucket, v),
+        })
+      }, (bucket: string) => `${bucket}:${qualityValueForBucket(this.parsedQualityPrefs(), bucket, this.quality)}`)
+    }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
+
     this.title('播放选项')
     Column({ space: 1 }) {
-      this.select({ title: '音质', detail: '播放和下载优先使用该档位', labels: ['标准 128k', '高品质 320k', '无损 FLAC'], values: ['128k', '320k', 'flac'], current: this.quality, action: this.onQuality })
       this.select({ title: '播放顺序', detail: '列表循环 / 单曲 / 随机 / 顺序', labels: ['列表循环', '单曲循环', '随机播放', '顺序播放'], values: ['列表循环', '单曲循环', '随机播放', '顺序播放'], current: this.mode, action: this.onMode })
       if (this.isHarmonyPc) {
         Column({ space: 8 }) {
@@ -710,6 +866,146 @@ export struct AlignedSettings {
         }.width('100%').padding({ left: 18, right: 18, top: 10, bottom: 14 })
       }
     }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
+
+    this.title('灵动岛')
+    Column({ space: 1 }) {
+      this.toggle({ title: '跨设备接续灵动岛', detail: '同局域网在线的 LxMine 设备处于播放或暂停状态时，在顶部前摄/中央弹出灵动岛，支持一键接续播放或关闭（与鸿蒙系统接续共存）', value: this.lanHandoffEnabled, action: this.onLanHandoffEnabled })
+      if (this.lanHandoffEnabled) {
+        Row({ space: 10 }) {
+          this.copy({ title: '缩小态实时校准与复原', detail: '开启预览或拖动下方滑块即可实时微调缩小态尺寸与位置' })
+          Row({ space: 8 }) {
+            Button(this.islandPreviewActive ? '结束预览' : '预览')
+              .attributeModifier(musicButtonPress)
+              .height(32)
+              .padding({ left: 12, right: 12 })
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.islandPreviewActive ? ON_ACCENT : ACCENT)
+              .backgroundColor(this.islandPreviewActive ? ACCENT : '#2064D2FF')
+              .borderRadius(16)
+              .stateEffect(false)
+              .onClick(() => this.onIslandPreview(!this.islandPreviewActive))
+            Button('恢复默认')
+              .attributeModifier(musicButtonPress)
+              .height(32)
+              .padding({ left: 12, right: 12 })
+              .fontSize(12)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.islandPrefsModified() ? TEXT : MUTED)
+              .backgroundColor('#1E808898')
+              .borderRadius(16)
+              .enabled(this.islandPrefsModified())
+              .opacity(this.islandPrefsModified() ? 1 : 0.48)
+              .stateEffect(false)
+              .onClick(() => this.onIslandReset())
+          }
+        }.width('100%').padding({ left: 18, right: 14, top: 14, bottom: 14 }).alignItems(VerticalAlign.Center)
+
+        Column({ space: 10 }) {
+          // 注意：此处在 Column 内严禁调用带 layoutWeight(1) 的 this.copy()，否则会纵向撑出大段空白。
+          Column({ space: 5 }) {
+            Text('停靠位置（左 / 中 / 右）').fontSize(16).fontColor(TEXT).maxLines(2).width('100%')
+            Text('自动模式按硬件前摄位置识别；左/右侧模式下摄像头一端不放内容').fontSize(12).fontColor(MUTED).maxLines(3).width('100%')
+          }.width('100%').alignItems(HorizontalAlign.Start)
+          Row({ space: 8 }) {
+            ForEach([
+              ['auto', '自动'],
+              ['left', '左侧'],
+              ['center', '居中'],
+              ['right', '右侧']
+            ], (pair: string[]) => {
+              Button(pair[1])
+                .attributeModifier(musicButtonPress)
+                .layoutWeight(1)
+                .height(34)
+                .fontSize(13)
+                .fontWeight(this.islandAlign === pair[0] ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.islandAlign === pair[0] ? ON_ACCENT : TEXT)
+                .backgroundColor(this.islandAlign === pair[0] ? ACCENT : '#1A888888')
+                .borderRadius(17)
+                .stateEffect(false)
+                .onClick(() => this.onIslandAlign(pair[0]))
+            }, (pair: string[]) => pair[0])
+          }.width('100%')
+        }.width('100%').padding({ left: 18, right: 18, top: 10, bottom: 14 }).alignItems(HorizontalAlign.Start)
+
+        Column({ space: 8 }) {
+          Row({ space: 10 }) {
+            this.copy({ title: '长度（横向）', detail: '微调缩小态胶囊的横向长度' })
+            Text(this.formatSignedVp(this.islandWidthDelta)).fontSize(13).fontWeight(FontWeight.Medium).fontColor(ACCENT)
+            this.sliderResetButton(this.islandWidthDelta !== 0, '重置灵动岛长度', () => this.onIslandWidthDelta(0))
+          }.width('100%').alignItems(VerticalAlign.Center)
+          SmoothSlider({
+            value: this.islandWidthDelta,
+            min: -40,
+            max: 120,
+            step: 1,
+            selectedColor: ACCENT,
+            thumbColor: '#FFFFFF',
+            label: '灵动岛缩小态长度',
+            onLiveChange: (v: number) => this.onIslandWidthDelta(v),
+            onCommit: (v: number) => this.onIslandWidthDelta(v)
+          }).width('100%')
+        }.width('100%').padding({ left: 18, right: 18, top: 10, bottom: 12 })
+
+        Column({ space: 8 }) {
+          Row({ space: 10 }) {
+            this.copy({ title: '宽度（纵向粗细）', detail: '微调缩小态胶囊的纵向高度，封面与音波条尺寸按比例同步缩放' })
+            Text(this.formatSignedVp(this.islandHeightDelta)).fontSize(13).fontWeight(FontWeight.Medium).fontColor(ACCENT)
+            this.sliderResetButton(this.islandHeightDelta !== 0, '重置灵动岛宽度', () => this.onIslandHeightDelta(0))
+          }.width('100%').alignItems(VerticalAlign.Center)
+          SmoothSlider({
+            value: this.islandHeightDelta,
+            min: -8,
+            max: 24,
+            step: 1,
+            selectedColor: ACCENT,
+            thumbColor: '#FFFFFF',
+            label: '灵动岛缩小态宽度',
+            onLiveChange: (v: number) => this.onIslandHeightDelta(v),
+            onCommit: (v: number) => this.onIslandHeightDelta(v)
+          }).width('100%')
+        }.width('100%').padding({ left: 18, right: 18, top: 10, bottom: 12 })
+
+        Column({ space: 8 }) {
+          Row({ space: 10 }) {
+            this.copy({ title: '水平位置偏移', detail: '向左或向右微调以精确对准前摄挖孔' })
+            Text(this.formatSignedVp(this.islandOffsetX, '右 +', '左 -')).fontSize(13).fontWeight(FontWeight.Medium).fontColor(ACCENT)
+            this.sliderResetButton(this.islandOffsetX !== 0, '重置水平位置偏移', () => this.onIslandOffsetX(0))
+          }.width('100%').alignItems(VerticalAlign.Center)
+          SmoothSlider({
+            value: this.islandOffsetX,
+            min: -80,
+            max: 80,
+            step: 1,
+            selectedColor: ACCENT,
+            thumbColor: '#FFFFFF',
+            label: '灵动岛水平位置偏移',
+            onLiveChange: (v: number) => this.onIslandOffsetX(v),
+            onCommit: (v: number) => this.onIslandOffsetX(v)
+          }).width('100%')
+        }.width('100%').padding({ left: 18, right: 18, top: 10, bottom: 12 })
+
+        Column({ space: 8 }) {
+          Row({ space: 10 }) {
+            this.copy({ title: '垂直位置偏移', detail: '向上或向下微调以精确覆盖物理镜头上下边缘' })
+            Text(this.formatSignedVp(this.islandOffsetY, '下 +', '上 -')).fontSize(13).fontWeight(FontWeight.Medium).fontColor(ACCENT)
+            this.sliderResetButton(this.islandOffsetY !== 0, '重置垂直位置偏移', () => this.onIslandOffsetY(0))
+          }.width('100%').alignItems(VerticalAlign.Center)
+          SmoothSlider({
+            value: this.islandOffsetY,
+            min: -16,
+            max: 40,
+            step: 1,
+            selectedColor: ACCENT,
+            thumbColor: '#FFFFFF',
+            label: '灵动岛垂直位置偏移',
+            onLiveChange: (v: number) => this.onIslandOffsetY(v),
+            onCommit: (v: number) => this.onIslandOffsetY(v)
+          }).width('100%')
+        }.width('100%').padding({ left: 18, right: 18, top: 10, bottom: 14 })
+      }
+    }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
   }
 
   /** 二级页：歌词设置 */
@@ -741,6 +1037,23 @@ export struct AlignedSettings {
           .maxLines(2)
           .textAlign(TextAlign.Center)
           .textShadow({ radius: 12, color: '#C0000000', offsetX: 0, offsetY: 1 })
+        if (this.desktopLyricShowTranslation) {
+          Text('Music meets you right here')
+            .fontSize(Math.round(13 * Math.max(0.72, Math.min(1.35, this.desktopLyricSize || 1))))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.desktopPreviewSecondary)
+            .opacity(0.86)
+            .maxLines(1)
+            .textAlign(TextAlign.Center)
+        }
+        if (this.desktopLyricShowRomaji) {
+          Text('yinyue zai zheli yu ni xiangyu')
+            .fontSize(Math.round(12 * Math.max(0.72, Math.min(1.35, this.desktopLyricSize || 1))))
+            .fontColor('#CCFFFFFF')
+            .opacity(0.78)
+            .maxLines(1)
+            .textAlign(TextAlign.Center)
+        }
         Row().width('52%').height(3).borderRadius(2).linearGradient({ angle: 90, colors: [[this.desktopPreviewPrimary, 0], [this.desktopPreviewSecondary, 1]] })
       }
     }.width('100%').padding(24).backgroundColor('#151619').borderRadius(20)
@@ -807,7 +1120,7 @@ export struct AlignedSettings {
       }.width('100%').padding(18)
 
       this.toggle({ title: '显示翻译', detail: '自动跨平台补齐外语歌曲中文翻译歌词', value: this.lyrics.showTranslation, action: this.onTranslation })
-      this.toggle({ title: '显示音译 / 罗马音', detail: '日韩外语歌词显示罗马音（无官源时自动智能转写）', value: this.lyrics.showRomaji, action: this.onRomaji })
+      this.toggle({ title: '显示音译 / 罗马音', detail: '日韩及粤语等歌曲存在官方音译 / 罗马音时同步显示', value: this.lyrics.showRomaji, action: this.onRomaji })
     }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
 
     this.title('颜色与时间')
@@ -866,10 +1179,20 @@ export struct AlignedSettings {
     }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
 
     if (this.isHarmonyPc) {
-      this.title('桌面歌词（鸿蒙 PC）')
+      Column() {
+        this.title('桌面歌词（鸿蒙 PC）')
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .onAreaChange((_oldArea: Area, area: Area) => {
+        const y = Number(area.position.y);
+        if (Number.isFinite(y) && y > 0) this.desktopLyricsAnchorY = y;
+      })
       Column({ space: 1 }) {
         this.toggle({ title: '桌面歌词', detail: '在桌面悬浮置顶显示实时歌词与翻译，支持拖动移动与边缘缩放', value: this.desktopLyrics, action: this.onDesktopLyrics })
         this.toggle({ title: '锁定桌面歌词（鼠标穿透）', detail: '开启后桌面歌词不拦截点击，可在设置页或快捷键随时解锁', value: this.desktopLyricsLocked, action: this.onDesktopLyricsLocked })
+        this.toggle({ title: '桌面歌词显示翻译', detail: '存在翻译歌词时单独占用一行显示', value: this.desktopLyricShowTranslation, action: this.onDesktopLyricShowTranslation })
+        this.toggle({ title: '桌面歌词显示音译 / 罗马音', detail: '存在音译 / 罗马音时单独占用一行显示', value: this.desktopLyricShowRomaji, action: this.onDesktopLyricShowRomaji })
         Column({ space: 8 }) {
           Row({ space: 10 }) {
             this.copy({ title: '桌面歌词字号', detail: '独立缩放悬浮桌面歌词文字大小（默认 100%）' })
@@ -937,7 +1260,15 @@ export struct AlignedSettings {
         }
       }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
     } else if (this.mobileDesktopLyricsSupported) {
-      this.title('桌面歌词')
+      Column() {
+        this.title('桌面歌词')
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .onAreaChange((_oldArea: Area, area: Area) => {
+        const y = Number(area.position.y);
+        if (Number.isFinite(y) && y > 0) this.desktopLyricsAnchorY = y;
+      })
       Column({ space: 1 }) {
         this.toggle({
           title: '桌面歌词',
@@ -953,6 +1284,18 @@ export struct AlignedSettings {
             action: this.onMobileDesktopLyricsLocked
           })
         }
+        this.toggle({
+          title: '桌面歌词显示翻译',
+          detail: '存在翻译歌词时单独占用一行同步到系统桌面歌词',
+          value: this.desktopLyricShowTranslation,
+          action: this.onDesktopLyricShowTranslation
+        })
+        this.toggle({
+          title: '桌面歌词显示音译 / 罗马音',
+          detail: '存在音译 / 罗马音时单独占用一行同步到系统桌面歌词',
+          value: this.desktopLyricShowRomaji,
+          action: this.onDesktopLyricShowRomaji
+        })
       }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
     }
 
@@ -1233,6 +1576,19 @@ export struct AlignedSettings {
     });
   }
 
+  private islandPrefsModified(): boolean {
+    return this.islandAlign !== 'auto' ||
+      this.islandWidthDelta !== 0 ||
+      this.islandHeightDelta !== 0 ||
+      this.islandOffsetX !== 0 ||
+      this.islandOffsetY !== 0;
+  }
+
+  private formatSignedVp(value: number, posPrefix: string = '+', negPrefix: string = '-'): string {
+    if (value === 0) return '默认';
+    return value > 0 ? `${posPrefix}${value} vp` : `${negPrefix}${Math.abs(value)} vp`;
+  }
+
   /** 二级页：局域网同步 */
   @Builder private syncPanel() {
     this.title('局域网同步')
@@ -1336,47 +1692,439 @@ export struct AlignedSettings {
       : TransitionEffect.IDENTITY;
   }
 
+  private cloneHuaweiConfig(): HuaweiMusicConfig {
+    const c = this.huaweiStatus.config;
+    return {
+      clientId: c.clientId,
+      clientSecret: c.clientSecret,
+      redirectUri: c.redirectUri,
+      scopes: c.scopes,
+      oauthAuthorizeUrl: c.oauthAuthorizeUrl,
+      oauthTokenUrl: c.oauthTokenUrl,
+      apiHost: c.apiHost,
+      digestUsername: c.digestUsername,
+      digestSecret: c.digestSecret,
+      digestMode: c.digestMode,
+      syncFavorites: c.syncFavorites,
+      syncPlaylists: c.syncPlaylists,
+      syncRecent: c.syncRecent,
+      autoSyncOnLogin: c.autoSyncOnLogin,
+      mergeFavorites: c.mergeFavorites,
+      mergeRecent: c.mergeRecent,
+    };
+  }
+
+  private huaweiAccountTitle(): string {
+    const st = this.huaweiStatus;
+    if (st.loggedIn && st.displayName) return st.displayName;
+    if (st.loggedIn && st.snsUserId) return `华为账号 (${st.snsUserId})`;
+    if (st.loggedIn) return '已登录华为账号';
+    if (st.authPending) return '等待浏览器完成授权…';
+    return '未登录华为账号';
+  }
+
+  private huaweiAccountDetail(): string {
+    const st = this.huaweiStatus;
+    const lines: string[] = [];
+    if (st.loggedIn) {
+      lines.push(`会员状态：${st.membership ? st.membership.summaryText : '点击「刷新会员」获取最新状态'}`);
+      lines.push('会话保活：已开启 20 分钟自动保活与 25 分钟会话预刷新，显著减少断连');
+    } else {
+      lines.push('支持「密码登录器」（HUKS 硬件密钥库加密记住密码，掉线自动续登）或「官方网页登录」，自动同步会员与歌单。');
+    }
+    if (st.hasSavedCredential) {
+      lines.push(`密码登录器：已本机加密记住 ${st.savedAccountMasked || '华为账号'}（${st.autoReloginEnabled ? '掉线自动续登已开启' : '仅手动一键续登'}）`);
+    }
+    if (st.syncStats && st.syncStats.lastSyncAt > 0) {
+      const s = st.syncStats;
+      lines.push(`上次同步：收藏 ${s.favoriteCount} 首 · 自建 ${s.ownedPlaylistCount} 个 · 收藏歌单 ${s.savedPlaylistCount} 个 · 最近播放 ${s.recentCount} 首`);
+    }
+    return lines.join('\n');
+  }
+
+  private accountRecordFor(id: string): PlatformAccountRecord {
+    if (id === 'tx') return this.accountsStatus.tx;
+    if (id === 'kg') return this.accountsStatus.kg;
+    if (id === 'kw') return this.accountsStatus.kw;
+    return this.accountsStatus.wy;
+  }
+
+  private onSelectedAccountTabChanged(): void {
+    this.accountMenuOpen = false;
+  }
+
+  private platformDetailText(rec: PlatformAccountRecord): string {
+    if (!rec.loggedIn) {
+      return `通过官方网页登录本人${rec.name}账号后自动同步会员状态、喜欢与歌单，支持双向云端同步，无会员或受限时与已导入音源并发竞速无缝切换。`;
+    }
+    const base = `会员权益：${rec.vipLabel}${rec.playbackReady ? ' · 支持官方播放竞速' : ' · 缺少播放凭证，建议重新登录'}`;
+    if (rec.lastSyncAt > 0) {
+      return `${base}\n已同步 ${rec.syncedLists} 个歌单（共 ${rec.syncedTracks} 首）`;
+    }
+    return base;
+  }
+
+  @Builder private accountMenuItemRow(label: string, destructive: boolean, action: () => void) {
+    Row() {
+      Text(label)
+        .fontSize(14)
+        .fontWeight(FontWeight.Normal)
+        .fontColor(destructive ? '#FF6B6B' : TEXT)
+        .maxLines(1)
+        .layoutWeight(1)
+    }
+      .width(216)
+      .height(42)
+      .padding({ left: 14, right: 14 })
+      .borderRadius(12)
+      .onClick(() => {
+        this.accountMenuOpen = false;
+        setTimeout(() => action(), 80);
+      })
+  }
+
+  @Builder private accountMoreMenu() {
+    Column({ space: 2 }) {
+      if (this.selectedAccountTab === 'hw') {
+        if (this.huaweiStatus.loggedIn) {
+          this.accountMenuItemRow('刷新会员状态', false, () => this.onHuaweiRefreshMembership())
+          this.accountMenuItemRow(this.huaweiStatus.hasSavedCredential ? '密码登录器（修改 / 续登）' : '密码登录器', false, () => this.onHuaweiPasswordLogin())
+          if (this.huaweiStatus.hasSavedCredential) {
+            this.accountMenuItemRow('一键自动续登', false, () => this.onHuaweiReloginNow())
+          }
+          this.accountMenuItemRow('重新网页登录', false, () => this.onHuaweiBrowserLogin())
+          this.accountMenuItemRow('手动回调 / 令牌', false, () => this.onHuaweiManualLogin())
+          Divider().color('#1E888888').margin({ left: 12, right: 12, top: 2, bottom: 2 })
+          if (this.huaweiStatus.hasSavedCredential) {
+            this.accountMenuItemRow('清除已存密码', true, () => this.onHuaweiClearCredential())
+          }
+          this.accountMenuItemRow('退出登录', true, () => this.onHuaweiLogout())
+        } else {
+          if (this.huaweiStatus.hasSavedCredential) {
+            this.accountMenuItemRow('官方网页登录', false, () => this.onHuaweiBrowserLogin())
+          }
+          this.accountMenuItemRow('手动回调 / 令牌', false, () => this.onHuaweiManualLogin())
+          if (this.huaweiStatus.hasSavedCredential) {
+            Divider().color('#1E888888').margin({ left: 12, right: 12, top: 2, bottom: 2 })
+            this.accountMenuItemRow('清除已存密码', true, () => this.onHuaweiClearCredential())
+          }
+        }
+      } else {
+        this.accountMenuItemRow('刷新会员状态', false, () => this.onAccountRefresh(this.selectedAccountTab))
+        this.accountMenuItemRow('重新网页登录', false, () => this.onAccountWebLogin(this.selectedAccountTab))
+        this.accountMenuItemRow('Cookie 登录 / 更新', false, () => this.onAccountCookieLogin(this.selectedAccountTab))
+        Divider().color('#1E888888').margin({ left: 12, right: 12, top: 2, bottom: 2 })
+        this.accountMenuItemRow('退出登录', true, () => this.onAccountLogout(this.selectedAccountTab))
+      }
+    }
+      .padding(6)
+  }
+
+  private accountTabTransition(): TransitionEffect {
+    return TransitionEffect.OPACITY
+      .combine(TransitionEffect.translate({ y: 10 }))
+      .animation({ curve: curves.springMotion(0.46, 0.84) });
+  }
+
+  @Builder private accountsPanel() {
+    Column({ space: 2 }) {
+      if (this.selectedAccountTab === 'hw') {
+        Column({ space: 2 }) { this.huaweiPanel() }.width('100%').alignItems(HorizontalAlign.Start).transition(this.accountTabTransition())
+      } else if (this.selectedAccountTab === 'tx') {
+        Column({ space: 2 }) { this.platformAccountDetailPanel('tx') }.width('100%').alignItems(HorizontalAlign.Start).transition(this.accountTabTransition())
+      } else if (this.selectedAccountTab === 'wy') {
+        Column({ space: 2 }) { this.platformAccountDetailPanel('wy') }.width('100%').alignItems(HorizontalAlign.Start).transition(this.accountTabTransition())
+      } else if (this.selectedAccountTab === 'kg') {
+        Column({ space: 2 }) { this.platformAccountDetailPanel('kg') }.width('100%').alignItems(HorizontalAlign.Start).transition(this.accountTabTransition())
+      } else {
+        Column({ space: 2 }) { this.platformAccountDetailPanel('kw') }.width('100%').alignItems(HorizontalAlign.Start).transition(this.accountTabTransition())
+      }
+
+      this.title('播放竞速与曲库融合')
+      Column({ space: 1 }) {
+        this.toggle({
+          title: '会员账号优先播放',
+          detail: '按真实会员权限优先使用官方账号播放；无会员或歌曲受限时与已导入音源并发竞速无缝切换',
+          value: this.accountsStatus.settings.accountVipPriority,
+          action: (v: boolean) => this.onAccountVipPriority(v)
+        })
+        this.toggle({
+          title: '合并各平台「我的收藏」',
+          detail: '开启后实时并入「我的收藏」并双向同步云端；关闭后按平台拆分为独立收藏歌单，点击爱心可弹窗选择收藏到任意已登录平台',
+          value: this.accountsStatus.settings.mergeFavorites || this.huaweiStatus.config.mergeFavorites,
+          action: (v: boolean) => this.onAccountMergeFavorites(v)
+        })
+        this.toggle({
+          title: '合并各平台「最近播放」',
+          detail: '开启后与本机最近播放实时合并；关闭后拆分为各平台独立「最近播放」歌单',
+          value: this.accountsStatus.settings.mergeRecent || this.huaweiStatus.config.mergeRecent,
+          action: (v: boolean) => this.onAccountMergeRecent(v)
+        })
+      }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
+    }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: this.sideInset, right: this.sideInset })
+  }
+
+  @Builder private platformAccountDetailPanel(provider: string) {
+    this.title(`${this.accountRecordFor(provider).name}账号与会员`)
+    Column({ space: 12 }) {
+      Row({ space: 10 }) {
+        Text(this.accountRecordFor(provider).loggedIn
+          ? `${this.accountRecordFor(provider).nickname || this.accountRecordFor(provider).name}${this.accountRecordFor(provider).userId ? ` (ID: ${this.accountRecordFor(provider).userId})` : ''}`
+          : `未登录${this.accountRecordFor(provider).name}账号`)
+          .fontSize(16).fontWeight(FontWeight.Medium).fontColor(TEXT)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+        Text(this.accountRecordFor(provider).loggedIn ? this.accountRecordFor(provider).vipLabel : '未登录')
+          .fontSize(11).fontWeight(FontWeight.Medium)
+          .fontColor(this.accountRecordFor(provider).loggedIn && this.accountRecordFor(provider).isVip ? ACCENT : MUTED)
+          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+          .borderRadius(999)
+          .backgroundColor(this.accountRecordFor(provider).loggedIn && this.accountRecordFor(provider).isVip ? '#2464D2FF' : '#14888888')
+      }.width('100%')
+
+      Text(this.platformDetailText(this.accountRecordFor(provider))).fontSize(12).fontColor(MUTED).lineHeight(18).width('100%')
+
+      if (this.accountRecordFor(provider).lastError) {
+        Text(this.accountRecordFor(provider).lastError).fontSize(12).fontColor('#FF6B6B').lineHeight(17).width('100%')
+      }
+
+      Row({ space: 10 }) {
+        if (this.accountRecordFor(provider).loggedIn) {
+          Button(this.accountSyncingPlatform === provider ? '同步中…' : '同步歌单与会员').attributeModifier(musicButtonPress)
+            .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_on_accent'))
+            .backgroundColor(ACCENT).borderRadius(20).height(40).layoutWeight(1)
+            .enabled(this.accountSyncingPlatform !== provider)
+            .onClick(() => this.onAccountSync(provider))
+          Button('更多操作').attributeModifier(musicButtonPress)
+            .fontSize(14).fontWeight(FontWeight.Medium).fontColor(TEXT)
+            .backgroundColor('#1A888888').borderRadius(20).height(40).layoutWeight(1)
+            .onClick(() => { this.accountMenuOpen = !this.accountMenuOpen; })
+            .bindMenu(this.accountMenuOpen, this.accountMoreMenu, {
+              onDisappear: () => { this.accountMenuOpen = false; },
+              systemMaterial: musicMenuMaterial()
+            })
+        } else {
+          Button('官方网页登录').attributeModifier(musicButtonPress)
+            .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_on_accent'))
+            .backgroundColor(ACCENT).borderRadius(20).height(40).layoutWeight(1)
+            .onClick(() => this.onAccountWebLogin(provider))
+          Button('Cookie 登录').attributeModifier(musicButtonPress)
+            .fontSize(14).fontWeight(FontWeight.Medium).fontColor(TEXT)
+            .backgroundColor('#1A888888').borderRadius(20).height(40).layoutWeight(1)
+            .onClick(() => this.onAccountCookieLogin(provider))
+        }
+      }.width('100%').constraintSize({ maxWidth: 420 })
+
+      Text('安全与竞速说明：登录凭证仅保存在本机应用沙箱，绝不上传云端；曲库收藏与自建歌单支持与平台双向同步，非会员或受限曲目将自动无缝回退至已导入音源并发竞速播放。')
+        .fontSize(11).fontColor(MUTED).lineHeight(16).width('100%')
+    }.width('100%').padding(18).backgroundColor($r('app.color.card_surface')).borderRadius(20).alignItems(HorizontalAlign.Start)
+
+    this.title('曲库同步选项')
+    Column({ space: 1 }) {
+      this.toggle({
+        title: '同步收藏歌曲',
+        detail: `双向同步${this.accountRecordFor(provider).name}云端「我喜欢」曲目`,
+        value: this.accountRecordFor(provider).syncOptions.syncFavorites,
+        action: (v: boolean) => this.onAccountSyncOption(provider, 'syncFavorites', v)
+      })
+      this.toggle({
+        title: '同步自建与收藏歌单',
+        detail: '按原歌单结构同步至曲库，增删歌曲与新建/删除歌单同步回云端',
+        value: this.accountRecordFor(provider).syncOptions.syncPlaylists,
+        action: (v: boolean) => this.onAccountSyncOption(provider, 'syncPlaylists', v)
+      })
+      this.toggle({
+        title: '同步最近播放',
+        detail: `同步${this.accountRecordFor(provider).name}云端最近播放记录`,
+        value: this.accountRecordFor(provider).syncOptions.syncRecent,
+        action: (v: boolean) => this.onAccountSyncOption(provider, 'syncRecent', v)
+      })
+      this.toggle({
+        title: '登录后自动同步',
+        detail: '完成网页或 Cookie 登录后自动拉取会员状态、喜欢与歌单',
+        value: this.accountRecordFor(provider).syncOptions.autoSyncOnLogin,
+        action: (v: boolean) => this.onAccountSyncOption(provider, 'autoSyncOnLogin', v)
+      })
+    }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
+  }
+
+  @Builder private huaweiPanel() {
+    this.title('华为音乐账号与会员')
+    Column({ space: 12 }) {
+      Row({ space: 10 }) {
+        Text(this.huaweiAccountTitle())
+          .fontSize(16).fontWeight(FontWeight.Medium).fontColor(TEXT)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+        Text(this.huaweiStatus.loggedIn ? (this.huaweiStatus.membership?.isVip ? this.huaweiStatus.membership.planName : '已登录') : '未登录')
+          .fontSize(11).fontWeight(FontWeight.Medium)
+          .fontColor(this.huaweiStatus.loggedIn && this.huaweiStatus.membership?.isVip ? ACCENT : MUTED)
+          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+          .borderRadius(999)
+          .backgroundColor(this.huaweiStatus.loggedIn && this.huaweiStatus.membership?.isVip ? '#2464D2FF' : '#14888888')
+      }.width('100%')
+
+      Text(this.huaweiAccountDetail()).fontSize(12).fontColor(MUTED).lineHeight(18).width('100%')
+
+      if (this.huaweiStatus.lastError) {
+        Text(this.huaweiStatus.lastError).fontSize(12).fontColor('#FF6B6B').lineHeight(17).width('100%')
+      }
+
+      Row({ space: 10 }) {
+        if (this.huaweiStatus.authPending) {
+          Button('取消等待').attributeModifier(musicButtonPress)
+            .fontSize(14).fontWeight(FontWeight.Medium).fontColor(TEXT)
+            .backgroundColor('#1A888888').borderRadius(20).height(40).layoutWeight(1)
+            .onClick(() => this.onHuaweiCancelLogin())
+          Button('更多操作').attributeModifier(musicButtonPress)
+            .fontSize(14).fontWeight(FontWeight.Medium).fontColor(TEXT)
+            .backgroundColor('#1A888888').borderRadius(20).height(40).layoutWeight(1)
+            .onClick(() => { this.accountMenuOpen = !this.accountMenuOpen; })
+            .bindMenu(this.accountMenuOpen, this.accountMoreMenu, {
+              onDisappear: () => { this.accountMenuOpen = false; },
+              systemMaterial: musicMenuMaterial()
+            })
+        } else if (this.huaweiStatus.loggedIn) {
+          Button(this.huaweiStatus.syncing ? '同步中…' : '同步歌单与会员').attributeModifier(musicButtonPress)
+            .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_on_accent'))
+            .backgroundColor(ACCENT).borderRadius(20).height(40).layoutWeight(1)
+            .enabled(!this.huaweiStatus.syncing)
+            .onClick(() => this.onHuaweiSync())
+          Button('更多操作').attributeModifier(musicButtonPress)
+            .fontSize(14).fontWeight(FontWeight.Medium).fontColor(TEXT)
+            .backgroundColor('#1A888888').borderRadius(20).height(40).layoutWeight(1)
+            .onClick(() => { this.accountMenuOpen = !this.accountMenuOpen; })
+            .bindMenu(this.accountMenuOpen, this.accountMoreMenu, {
+              onDisappear: () => { this.accountMenuOpen = false; },
+              systemMaterial: musicMenuMaterial()
+            })
+        } else {
+          Button(this.huaweiStatus.hasSavedCredential ? '一键自动续登' : '官方网页登录').attributeModifier(musicButtonPress)
+            .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.text_on_accent'))
+            .backgroundColor(ACCENT).borderRadius(20).height(40).layoutWeight(1)
+            .onClick(() => {
+              if (this.huaweiStatus.hasSavedCredential) this.onHuaweiReloginNow();
+              else this.onHuaweiBrowserLogin();
+            })
+          Button('密码登录器').attributeModifier(musicButtonPress)
+            .fontSize(14).fontWeight(FontWeight.Medium).fontColor(TEXT)
+            .backgroundColor('#1A888888').borderRadius(20).height(40).layoutWeight(1)
+            .onClick(() => this.onHuaweiPasswordLogin())
+          Button('···').attributeModifier(musicButtonPress)
+            .fontSize(16).fontWeight(FontWeight.Bold).fontColor(TEXT)
+            .backgroundColor('#1A888888').borderRadius(20).width(44).height(40).padding(0)
+            .accessibilityText('更多登录方式')
+            .onClick(() => { this.accountMenuOpen = !this.accountMenuOpen; })
+            .bindMenu(this.accountMenuOpen, this.accountMoreMenu, {
+              onDisappear: () => { this.accountMenuOpen = false; },
+              systemMaterial: musicMenuMaterial()
+            })
+        }
+      }.width('100%').constraintSize({ maxWidth: 420 })
+
+      Text('说明：采用华为账号标准 HMS OAuth 2.0 授权，密码登录器使用鸿蒙 HUKS 硬件密钥库（AES-256-GCM）仅在本机加密保存，不上传任何第三方服务器；触发图形/短信验证时将交由你在官方页面完成。')
+        .fontSize(11).fontColor(MUTED).lineHeight(16).width('100%')
+    }.width('100%').padding(18).backgroundColor($r('app.color.card_surface')).borderRadius(20).alignItems(HorizontalAlign.Start)
+
+    this.title('曲库同步选项')
+    Column({ space: 1 }) {
+      if (this.huaweiStatus.hasSavedCredential) {
+        this.toggle({
+          title: '掉线自动无感续登',
+          detail: '检测到华为音乐会话超时后自动利用本机 HUKS 加密凭据与持久会话静默续登',
+          value: this.huaweiStatus.autoReloginEnabled,
+          action: (v: boolean) => { this.onHuaweiToggleAutoRelogin(v); }
+        })
+      }
+      this.toggle({
+        title: '同步收藏歌曲',
+        detail: '同步华为音乐云端收藏曲目（自建与收藏歌单始终独立保留）',
+        value: this.huaweiStatus.config.syncFavorites,
+        action: (v: boolean) => {
+          const next = this.cloneHuaweiConfig();
+          next.syncFavorites = v;
+          this.onHuaweiSaveConfig(next, '');
+        }
+      })
+      this.toggle({
+        title: '同步自建与收藏歌单',
+        detail: '按原歌单结构同步至曲库，重复同步原地更新',
+        value: this.huaweiStatus.config.syncPlaylists,
+        action: (v: boolean) => {
+          const next = this.cloneHuaweiConfig();
+          next.syncPlaylists = v;
+          this.onHuaweiSaveConfig(next, '');
+        }
+      })
+      this.toggle({
+        title: '同步最近播放',
+        detail: '同步华为音乐云端最近播放记录',
+        value: this.huaweiStatus.config.syncRecent,
+        action: (v: boolean) => {
+          const next = this.cloneHuaweiConfig();
+          next.syncRecent = v;
+          this.onHuaweiSaveConfig(next, '');
+        }
+      })
+      this.toggle({
+        title: '登录后自动同步',
+        detail: '完成浏览器授权后自动拉取会员信息与歌单',
+        value: this.huaweiStatus.config.autoSyncOnLogin,
+        action: (v: boolean) => {
+          const next = this.cloneHuaweiConfig();
+          next.autoSyncOnLogin = v;
+          this.onHuaweiSaveConfig(next, '');
+        }
+      })
+    }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
-      if (this.panel === 'playback') {
+      if (this.panel === 'accounts' || this.panel === 'huawei') {
+        Scroll(this.subScroller) {
+          Column({ space: 2 }) { this.accountsPanel() }
+            .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 56, bottom: 180 })
+        }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
+          .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
+          .transition(this.subPanelTransition())
+      } else if (this.panel === 'playback') {
         Scroll(this.subScroller) {
           Column({ space: 2 }) { this.playbackPanel() }
-            .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 12, bottom: 180 })
+            .width('100%').alignItems(HorizontalAlign.Start).padding({ left: this.sideInset, right: this.sideInset, top: this.contentTop + 12, bottom: 180 })
         }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
           .transition(this.subPanelTransition())
       } else if (this.panel === 'appearance') {
         Scroll(this.subScroller) {
           Column({ space: 2 }) { this.appearancePanel() }
-            .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 12, bottom: 180 })
+            .width('100%').alignItems(HorizontalAlign.Start).padding({ left: this.sideInset, right: this.sideInset, top: this.contentTop + 12, bottom: 180 })
         }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
           .transition(this.subPanelTransition())
       } else if (this.panel === 'lyrics') {
         Scroll(this.subScroller) {
           Column({ space: 2 }) { this.lyricPanel() }
-            .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 12, bottom: 180 })
+            .width('100%').alignItems(HorizontalAlign.Start).padding({ left: this.sideInset, right: this.sideInset, top: this.contentTop + 12, bottom: 180 })
         }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
           .transition(this.subPanelTransition())
       } else if (this.panel === 'general') {
         Scroll(this.subScroller) {
           Column({ space: 2 }) { this.generalPanel() }
-            .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 12, bottom: 180 })
+            .width('100%').alignItems(HorizontalAlign.Start).padding({ left: this.sideInset, right: this.sideInset, top: this.contentTop + 12, bottom: 180 })
         }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
           .transition(this.subPanelTransition())
       } else if (this.panel === 'shortcuts') {
         Scroll(this.subScroller) {
           Column({ space: 2 }) { this.shortcutsPanel() }
-            .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 12, bottom: 180 })
+            .width('100%').alignItems(HorizontalAlign.Start).padding({ left: this.sideInset, right: this.sideInset, top: this.contentTop + 12, bottom: 180 })
         }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
           .transition(this.subPanelTransition())
       } else if (this.panel === 'sync') {
         Scroll(this.subScroller) {
           Column({ space: 2 }) { this.syncPanel() }
-            .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 12, bottom: 180 })
+            .width('100%').alignItems(HorizontalAlign.Start).padding({ left: this.sideInset, right: this.sideInset, top: this.contentTop + 12, bottom: 180 })
         }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
           .transition(this.subPanelTransition())
@@ -1387,18 +2135,209 @@ export struct AlignedSettings {
             Text(this.carDetail).fontSize(16).fontColor(TEXT)
             Text('连接检测与车机应用入口分别接入。普通版不会因检测到连接而自动进入车机应用列表。HiCar 兼容版请在车机应用尝鲜区添加“咪咕音乐”，打开后仍为 LxMine；兼容版不能与官方咪咕音乐共存。').fontSize(13).fontColor(MUTED).padding({ top: 16 })
           }
-            .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 12, bottom: 180 })
+            .width('100%').alignItems(HorizontalAlign.Start).padding({ left: this.sideInset, right: this.sideInset, top: this.contentTop + 12, bottom: 180 })
         }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
           .transition(this.subPanelTransition())
       } else {
         Scroll(this.scroller) {
           Column({ space: 2 }) { this.main() }
-            .width('100%').alignItems(HorizontalAlign.Start).padding({ top: this.contentTop + 12, bottom: 180 })
+            .width('100%').alignItems(HorizontalAlign.Start).padding({ left: this.sideInset, right: this.sideInset, top: this.contentTop + 12, bottom: 180 })
         }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.scroller.currentOffset().yOffset); })
           .transition(this.mainPanelTransition())
       }
     }.width('100%').height('100%')
+  }
+}
+
+/** 音乐平台账号页顶部固定悬浮平台切换栏（严格对齐首页 HomeChips：放得下时等宽自适应铺满全宽，超出时左对齐无遮罩横向滑动，绝不居中）。 */
+export const ACCOUNTS_CHIPS_VERTICAL_PAD: number = 16;
+const ACCT_CHIP_GAP: number = 10;
+
+@Component
+export struct AccountsPlatformChipsBar {
+  @Prop selectedAccountTab: string = 'hw';
+  @Prop sideInset: number = 20;
+  @Prop huaweiStatus: HuaweiStatusSnapshot = {
+    configured: false,
+    digestConfigured: false,
+    loggedIn: false,
+    authPending: false,
+    syncing: false,
+    config: defaultHuaweiConfig(),
+    snsUserId: '',
+    displayName: '',
+    membership: null,
+    syncStats: null,
+    favoriteCount: 0,
+    recentCount: 0,
+    hasSavedCredential: false,
+    savedAccountMasked: '',
+    autoReloginEnabled: false,
+    sessionUpdatedAt: 0,
+    lastError: '',
+  };
+  @Prop accountsStatus: PlatformAccountsSnapshot = defaultPlatformAccountsSnapshot();
+  @StorageProp('lxmineBoostImmersive') private boostImmersive: boolean = false;
+  @State private barWidth: number = 0;
+  @State private pressedChip: string = '';
+  onSelect: (id: string) => void = () => {};
+
+  private accountRecordFor(id: string): PlatformAccountRecord {
+    if (id === 'tx') return this.accountsStatus.tx;
+    if (id === 'kg') return this.accountsStatus.kg;
+    if (id === 'kw') return this.accountsStatus.kw;
+    return this.accountsStatus.wy;
+  }
+
+  private tiles(): AccountTileEntry[] {
+    const hw = this.huaweiStatus;
+    const tx = this.accountsStatus.tx;
+    const wy = this.accountsStatus.wy;
+    const kg = this.accountsStatus.kg;
+    const kw = this.accountsStatus.kw;
+    return [
+      { id: 'hw', name: '华为音乐', icon: $r('app.media.ic_src_hw'), isVip: hw.loggedIn && Boolean(hw.membership?.isVip), sub: '' },
+      { id: 'tx', name: 'QQ 音乐', icon: $r('app.media.ic_src_tx'), isVip: tx.loggedIn && tx.isVip, sub: '' },
+      { id: 'wy', name: '网易云音乐', icon: $r('app.media.ic_src_wy'), isVip: wy.loggedIn && wy.isVip, sub: '' },
+      { id: 'kg', name: '酷狗音乐', icon: $r('app.media.ic_src_kg'), isVip: kg.loggedIn && kg.isVip, sub: '' },
+      { id: 'kw', name: '酷我音乐', icon: $r('app.media.ic_src_kw'), isVip: kw.loggedIn && kw.isVip, sub: '' },
+    ];
+  }
+
+  private isLoggedIn(id: string): boolean {
+    if (id === 'hw') return this.huaweiStatus.loggedIn;
+    const rec = this.accountRecordFor(id);
+    return Boolean(rec && rec.loggedIn);
+  }
+
+  private badge(item: AccountTileEntry): string {
+    if (!item.isVip) return '';
+    if (item.id === 'hw') return 'VIP';
+    const rec = this.accountRecordFor(item.id);
+    return rec && rec.isSvip ? 'SVIP' : 'VIP';
+  }
+
+  private innerWidth(): number {
+    return Math.max(0, this.barWidth - this.sideInset * 2);
+  }
+
+  private scrollChipWidth(item: AccountTileEntry): number {
+    const extra = item.isVip ? 38 : (this.isLoggedIn(item.id) ? 14 : 0);
+    return Math.max(96, item.name.length * 14 + 48 + extra);
+  }
+
+  private fitsFullWidth(items: AccountTileEntry[]): boolean {
+    const count = items.length;
+    if (count <= 0 || this.barWidth <= 0) return false;
+    let totalMin = Math.max(0, count - 1) * ACCT_CHIP_GAP;
+    for (let i = 0; i < count; i++) {
+      totalMin += this.scrollChipWidth(items[i]);
+    }
+    return this.innerWidth() >= totalMin;
+  }
+
+  private stretchedChipWidth(count: number): number {
+    if (count <= 0 || this.innerWidth() <= 60) return 104;
+    return Math.floor((this.innerWidth() - Math.max(0, count - 1) * ACCT_CHIP_GAP) / count);
+  }
+
+  @Builder private chipItem(item: AccountTileEntry, pillW: number, stretched: boolean) {
+    Stack({ alignContent: Alignment.Center }) {
+      if (this.boostImmersive && this.selectedAccountTab !== item.id && pillW > 24) {
+        HdsExquisiteCapsule({ pillWidth: pillW, pillHeight: 40 })
+      }
+      Button({ type: ButtonType.Capsule }) {
+        Row({ space: 6 }) {
+          Image(item.icon).width(18).height(18).borderRadius(5).objectFit(ImageFit.Contain)
+          Text(item.name)
+            .fontSize(14)
+            .fontWeight(this.selectedAccountTab === item.id ? FontWeight.Medium : FontWeight.Normal)
+            .maxLines(1)
+            .fontColor(this.selectedAccountTab === item.id ? ON_ACCENT : TEXT)
+          if (this.badge(item).length > 0) {
+            Text(this.badge(item))
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.selectedAccountTab === item.id ? ON_ACCENT : ACCENT)
+              .backgroundColor(this.selectedAccountTab === item.id ? '#28081018' : '#2864D2FF')
+              .borderRadius(8)
+              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+          } else if (this.isLoggedIn(item.id)) {
+            Row().width(6).height(6).borderRadius(3)
+              .backgroundColor(this.selectedAccountTab === item.id ? ON_ACCENT : '#34D399')
+          }
+        }.justifyContent(FlexAlign.Center)
+      }
+        .width(stretched ? '100%' : pillW).height(40).padding({ left: 12, right: 12 }).stateEffect(false)
+        .fontColor(this.selectedAccountTab === item.id ? ON_ACCENT : TEXT)
+        .backgroundColor(this.selectedAccountTab === item.id ? ACCENT : Color.Transparent)
+        .systemMaterial((this.selectedAccountTab === item.id || this.boostImmersive) ? uiMaterial.Material.empty : musicMaterial())
+        .onTouch((event: TouchEvent) => {
+          if (event.type === TouchType.Down) this.pressedChip = item.id;
+          if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.pressedChip = '';
+        })
+        .onClick(() => this.onSelect(item.id))
+    }
+      .width(stretched ? undefined : pillW)
+      .layoutWeight(stretched ? 1 : 0)
+      .height(40).clip(false)
+      .scale({
+        x: this.pressedChip === item.id ? (this.boostImmersive ? EXQUISITE_PRESS_SCALE : MATERIAL_PRESS_SCALE) : 1,
+        y: this.pressedChip === item.id ? (this.boostImmersive ? EXQUISITE_PRESS_SCALE : MATERIAL_PRESS_SCALE) : 1
+      })
+      .animation(this.boostImmersive ? { curve: curves.springMotion(0.30, 0.72) } : { duration: 150, curve: Curve.EaseOut })
+  }
+
+  build() {
+    Column() {
+      MaterialSurface({ surfaceHeight: 40 }) {
+        if (this.fitsFullWidth(this.tiles())) {
+          Row({ space: ACCT_CHIP_GAP }) {
+            ForEach(this.tiles(), (item: AccountTileEntry) => {
+              this.chipItem(item, this.stretchedChipWidth(this.tiles().length), true)
+            }, (item: AccountTileEntry) => `${item.id}:${item.isVip}:${this.isLoggedIn(item.id)}:fit`)
+          }
+            .width('100%')
+            .height(40 + ACCOUNTS_CHIPS_VERTICAL_PAD * 2)
+            .padding({
+              left: this.sideInset,
+              right: this.sideInset,
+              top: ACCOUNTS_CHIPS_VERTICAL_PAD,
+              bottom: ACCOUNTS_CHIPS_VERTICAL_PAD
+            })
+            .alignItems(VerticalAlign.Center)
+            .clip(false)
+        } else {
+          Scroll() {
+            Row({ space: ACCT_CHIP_GAP }) {
+              ForEach(this.tiles(), (item: AccountTileEntry) => {
+                this.chipItem(item, this.scrollChipWidth(item), false)
+              }, (item: AccountTileEntry) => `${item.id}:${item.isVip}:${this.isLoggedIn(item.id)}:scroll`)
+            }
+              .padding({
+                left: this.sideInset,
+                right: this.sideInset,
+                top: ACCOUNTS_CHIPS_VERTICAL_PAD,
+                bottom: ACCOUNTS_CHIPS_VERTICAL_PAD
+              })
+              .clip(false)
+          }
+            .width('100%')
+            .height(40 + ACCOUNTS_CHIPS_VERTICAL_PAD * 2)
+            .align(Alignment.Start)
+            .scrollable(ScrollDirection.Horizontal)
+            .scrollBar(BarState.Off)
+            .fadingEdge(false)
+            .edgeEffect(EdgeEffect.Spring)
+            .clip(false)
+        }
+      }
+    }.width('100%').clip(false).hitTestBehavior(HitTestMode.None)
+      .onAreaChange((_oldArea: Area, area: Area) => {
+        const w = Math.floor(Number(area.width));
+        if (w > 0 && w !== this.barWidth) this.barWidth = w;
+      })
   }
 }

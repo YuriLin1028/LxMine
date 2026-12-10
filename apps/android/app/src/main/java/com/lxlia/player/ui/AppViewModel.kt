@@ -36,7 +36,7 @@ data class LyricPreferences(
     val primary: String = "#7DD3FC",
     val secondary: String = "#A5B4FC",
     val showTranslation: Boolean = true,
-    val showRomaji: Boolean = false,
+    val showRomaji: Boolean = true,
     val lyricScale: Float = 1f,
     val lyricLineSpacing: Float = 1.2f,
     val lyricMaxLines: Int = 0,
@@ -78,7 +78,7 @@ data class LyricPreferences(
                 primary = resolvedPrimary,
                 secondary = resolvedSecondary,
                 showTranslation = json.optBoolean("showTranslation", true),
-                showRomaji = json.optBoolean("showRomaji", false),
+                showRomaji = json.optBoolean("showRomaji", true),
                 lyricScale = if (rawScale.isFinite()) rawScale.toFloat().coerceIn(0.55f, 1.50f) else 1f,
                 lyricLineSpacing = if (rawSpacing.isFinite()) rawSpacing.toFloat().coerceIn(0.85f, 1.80f) else 1.2f,
                 lyricMaxLines = rawMaxLines.coerceIn(0, 10),
@@ -121,7 +121,8 @@ data class SongListInput(val songs: List<Song>, val kind: String)
 class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     internal val appDataMutex = Mutex()
     val tabs = listOf("发现", "随心听", "资料库", "设置")
-    val platforms = SearchSource.entries.toList()
+    val platforms: List<SearchSource>
+        get() = SearchSource.entries.filter { it != SearchSource.HW || huaweiStatus.digestConfigured }
     val searchKinds = listOf("歌曲", "歌单", "歌手", "专辑", "歌词", "播客")
     val searchKindIds = listOf("music", "songlist", "artist", "album", "lyric", "podcast")
     val searchSuggestions = listOf("华语流行", "周杰伦", "林俊杰", "邓紫棋", "陈奕迅", "薛之谦", "经典老歌", "纯音乐", "粤语", "轻音乐")
@@ -160,7 +161,6 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     var homeFeed by mutableStateOf<HomeFeed?>(null)
     var homePlatform by mutableStateOf("wy")
     var homeChipAnchor by mutableStateOf("banner")
-    var homeScrollOffsetDp by mutableStateOf(0f)
     var hiddenHomeSections by mutableStateOf<List<String>>(emptyList())
     var feedSection by mutableStateOf("")
     var feedSectionLoading by mutableStateOf(false)
@@ -179,13 +179,37 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
 
     // ---- 曲库 / 本地音乐 / 下载 ----
     var playlists by mutableStateOf<List<MusicPlaylist>>(emptyList())
+    var huaweiStatus by mutableStateOf(com.lxlia.player.lx.HuaweiMusicService.status())
+    var huaweiFavoriteTracks by mutableStateOf<List<Song>>(com.lxlia.player.lx.HuaweiMusicService.effectiveFavorites())
+    var huaweiRecentTracks by mutableStateOf<List<Song>>(com.lxlia.player.lx.HuaweiMusicService.effectiveRecent())
+    var huaweiFavoritePickerSong by mutableStateOf<Song?>(null)
+    var huaweiManualLoginOpen by mutableStateOf(false)
+    var huaweiPasswordLoginOpen by mutableStateOf(false)
+    var huaweiWebLoginAutofill by mutableStateOf<Pair<String, String>?>(null)
+    var huaweiSilentReloginTask by mutableStateOf<HuaweiSilentReloginTask?>(null)
+    var huaweiCloudFavoriteHint by mutableStateOf("")
+    var accountsStatus by mutableStateOf(com.lxlia.player.lx.PlatformAccountsService.status())
+    var accountFavoriteTracks by mutableStateOf<List<Song>>(com.lxlia.player.lx.PlatformAccountsService.allLoggedInFavorites())
+    var accountRecentTracks by mutableStateOf<List<Song>>(com.lxlia.player.lx.PlatformAccountsService.allLoggedInRecent())
+    var selectedAccountTab by mutableStateOf("hw")
+    var libraryPlatformTab by mutableStateOf("lm")
+    var createPlaylistTargetPlatform by mutableStateOf("lm")
+    var accountWebLoginPlatform by mutableStateOf("")
+    var accountWebLoginSessionId by mutableStateOf(0)
+    var accountWebLoginRelogin by mutableStateOf(false)
+    var accountCookieLoginPlatform by mutableStateOf("")
+    var accountSyncingPlatform by mutableStateOf("")
     /** 响应式红心集合：任何列表项直接读取此状态即可在点击喜欢当帧立即重组变红。 */
     val likedKeys: Set<String> by derivedStateOf {
-        playlists.asSequence()
+        val local = playlists.asSequence()
             .filter { it.isFavorite }
             .flatMap { it.songs.asSequence() }
             .map { it.key }
-            .toSet()
+        val extra = buildList {
+            if (huaweiStatus.loggedIn) addAll(huaweiFavoriteTracks.map { it.key })
+            addAll(accountFavoriteTracks.map { it.key })
+        }
+        if (extra.isNotEmpty()) (local + extra.asSequence()).toSet() else local.toSet()
     }
     var openedPlaylist by mutableStateOf<MusicPlaylist?>(null)
     var renamingPlaylistId by mutableStateOf("")
@@ -220,7 +244,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     var playlistCoverPickRequest by mutableStateOf(0L)
     var colorPickerTarget by mutableStateOf("") // "" | "primary" | "secondary"
     var libraryMosaicSeed by mutableStateOf(0)
-    var libraryViewMode by mutableStateOf("mosaic")
+    var libraryViewMode by mutableStateOf("list")
     var libraryOrder by mutableStateOf<List<String>>(emptyList())
     var libraryShapes by mutableStateOf<Map<String, String>>(emptyMap())
     var libraryDiyOpen by mutableStateOf(false)
@@ -238,6 +262,8 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     // ---- 列表工具 ----
     var listSearchOpen by mutableStateOf(false)
     var listQuery by mutableStateOf("")
+    var librarySearchOpen by mutableStateOf(false)
+    var libraryQuery by mutableStateOf("")
     var listSortMode by mutableStateOf("added")
     var manualOrder by mutableStateOf<List<String>>(emptyList())
     var orderOpen by mutableStateOf(false)
@@ -316,6 +342,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     var audioPickRequest by mutableStateOf(0L)
     var scanRequest by mutableStateOf(0)
     var addToPlaylistChoices by mutableStateOf<List<MusicPlaylist>>(emptyList())
+    var addToPlaylistPlatform by mutableStateOf("")
     var lastDiskSaveAt = 0L
 
     // ---- 在线版本更新 ----
@@ -417,6 +444,40 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     var activeId by mutableStateOf("")
     var sourceReady by mutableStateOf(false)
     var quality by mutableStateOf("128k")
+    var qualityPrefs by mutableStateOf(com.lxlia.player.model.QualityCatalog.normalizePrefs(null, "128k"))
+    var currentResolvedSourceId by mutableStateOf("")
+    var currentResolvedSourceName by mutableStateOf("")
+
+    fun activeQualityChannelLabel(bucketOverride: String? = null): String {
+        val b = com.lxlia.player.model.QualityCatalog.normalizeBucket(bucketOverride ?: activeQualityBucket())
+        val bLabel = com.lxlia.player.model.QualityCatalog.bucketLabel(b)
+        if (b != "lx") return "${bLabel}官方源"
+        val sn = currentResolvedSourceName.trim()
+        return if (sn.isNotEmpty()) "第三方音源 · $sn" else "第三方音源"
+    }
+
+    fun activeQualityBucket(songOverride: Song? = null): String {
+        val song = songOverride ?: selected
+        val resolved = currentResolvedSourceId.trim().lowercase()
+        if (songOverride == null && resolved.isNotEmpty()) {
+            return if (resolved.startsWith("account:")) {
+                com.lxlia.player.model.QualityCatalog.normalizeBucket(resolved)
+            } else {
+                "lx"
+            }
+        }
+        if (song != null && accountsStatus.settings.accountVipPriority) {
+            val b = com.lxlia.player.model.QualityCatalog.normalizeBucket(song.source)
+            if (b == "hw" && huaweiStatus.loggedIn) return "hw"
+            if (b != "lx" && accountsStatus.accounts[b]?.loggedIn == true) return b
+        }
+        return "lx"
+    }
+
+    fun effectiveQualityForSong(songOverride: Song? = null): String {
+        val b = activeQualityBucket(songOverride)
+        return com.lxlia.player.model.QualityCatalog.qualityFor(qualityPrefs, b, quality)
+    }
     private var styleValue by mutableStateOf("mine-7")
     var resolvedStyleName by mutableStateOf("mine-7")
     internal var smartStageCacheSig: String = ""
@@ -500,6 +561,10 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     var mobileDesktopLyricsLocked by mutableStateOf(false)
     var mobileDesktopLyricScale by mutableStateOf(1.0f)
     var mobileDesktopLyricLines by mutableStateOf(1)
+    var mobileDesktopLyricShowTranslation by mutableStateOf(true)
+    var mobileDesktopLyricShowRomaji by mutableStateOf(true)
+    internal var lyricLoadingKey: String = ""
+    internal var matchedFromSongKey: String = ""
     var mobileDesktopLyricColorMode by mutableStateOf("cover-gradient")
     var mobileDesktopLyricColor by mutableStateOf("#7DD3FC")
     var mobileDesktopLyricColor2 by mutableStateOf("#A5B4FC")
@@ -673,6 +738,20 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     var refreshAlgoOnDoubleTap by mutableStateOf(true)
     var algoRefreshSeed by mutableStateOf(0)
     var lanAutoSync by mutableStateOf(false)
+    var lanHandoffEnabled by mutableStateOf(true)
+    var lanHandoffPeers by mutableStateOf<List<com.lxlia.player.lx.LanDevice>>(emptyList())
+    var islandAlign by mutableStateOf("auto")
+    var islandWidthDelta by mutableStateOf(0)
+    var islandHeightDelta by mutableStateOf(0)
+    var islandOffsetX by mutableStateOf(0)
+    var islandOffsetY by mutableStateOf(0)
+    var islandPreviewActive by mutableStateOf(false)
+    internal val handoffDismissed = mutableMapOf<String, String>()
+    internal val handoffClaimedGuard = mutableMapOf<String, Long>()
+    internal var handoffAnnounceJob: kotlinx.coroutines.Job? = null
+    internal var lastHandoffAnnounceAt: Long = 0L
+    internal var lastHandoffRev: Long = 0L
+    internal var lastHandoffStateSig: String = ""
     var lanManualTarget by mutableStateOf("")
     var localLanIp by mutableStateOf("")
     var lanPort by mutableStateOf(0)
@@ -748,6 +827,10 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         PlaybackController.currentResolvedSourceIdProvider = {
             engine.lastWinnerSourceId.ifEmpty { activeId }
         }
+        engine.onResolvedSourceChanged = { resolvedId, resolvedName ->
+            currentResolvedSourceId = resolvedId
+            currentResolvedSourceName = resolvedName
+        }
         PlaybackController.hasOtherSourceChecker = { excluded ->
             engine.sources.any { it.id !in excluded }
         }
@@ -787,7 +870,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             if (selected?.key == song.key) {
                 playbackUrl = url
                 resolving = false
-                if (lyrics.isEmpty()) loadLyricsFor(selected ?: song)
+                if (lyrics.isEmpty() && lyricLoadingKey != song.key) loadLyricsFor(selected ?: song)
                 loadCoverColors(selected ?: song)
                 preResolveNextTrack()
             }
@@ -800,6 +883,21 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         PlaybackController.startSpatialMonitor(app) { st ->
             viewModelScope.launch(Dispatchers.Main.immediate) {
                 spatialHardwareStatus = st
+            }
+        }
+        com.lxlia.player.lx.HuaweiMusicService.silentReloginBridge = { runSilentHuaweiRelogin() }
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(800L)
+            if (com.lxlia.player.lx.HuaweiMusicService.needsSessionRefresh()) {
+                val touchedInit = runCatching { com.lxlia.player.lx.HuaweiMusicService.keepAliveTick() }.getOrDefault(false)
+                if (touchedInit) refreshHuaweiStateFromService()
+            }
+            while (true) {
+                kotlinx.coroutines.delay(8 * 60 * 1000L)
+                val touched = runCatching { com.lxlia.player.lx.HuaweiMusicService.keepAliveTick() }.getOrDefault(false)
+                if (touched) {
+                    refreshHuaweiStateFromService()
+                }
             }
         }
         PlaybackController.onBluetoothAudioChanged = { connected ->
@@ -847,6 +945,8 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
                 scheduleSave()
             }
         }
+        PlaybackController.isSleepStopAtEnd = { sleepMode == "song" || sleepPendingStop }
+        PlaybackController.isRoamActive = { roamMode }
         PlaybackController.onBeforeCompleted = {
             if (sleepMode == "song" || sleepPendingStop) {
                 clearSleepTimer(silent = true)
@@ -892,7 +992,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             syncPlaybackState()
         }
         PlaybackController.onSongChanged = { song ->
-            if (song.key != selected?.key) {
+            if (song.key != selected?.key && song.key != matchedFromSongKey) {
                 flushListenHabit(completed = false)
                 selected = song
                 listenTrackSong = song
@@ -1113,6 +1213,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         playbackUrl = PlaybackController.currentUrl
         if (playbackUrl.isNotEmpty() || !PlaybackController.isResolving) resolving = false
         pushSoundfieldPlaybackMeta(force = true)
+        scheduleLanPlaybackAnnounce(force = false)
     }
 
     // ---- 初始化 ----
@@ -1138,12 +1239,18 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         server.onPeerAnnounce = { parsed, remoteIp ->
             lanDiscovery?.injectPeer(parsed, remoteIp, replyUdp = true)
         }
+        server.onHandoffClaim = { claim -> handleIncomingLanHandoffClaim(claim) }
         lanDiscovery?.pullRequests = { lanSyncServer?.pullRequests() ?: org.json.JSONArray() }
         lanDiscovery?.autoSyncProvider = { lanAutoSync }
         lanDiscovery?.syncDigestProvider = { com.lxlia.player.lx.computeSyncDigest(playlists) }
+        lanDiscovery?.playbackProvider = { buildLocalLanPlaybackSummary() }
+        lanDiscovery?.onHandoffClaimUdp = { claim ->
+            viewModelScope.launch { handleIncomingLanHandoffClaim(claim) }
+        }
         lanDiscovery?.onDevices = { list ->
             viewModelScope.launch {
                 devices = list
+                refreshLanHandoffCandidate()
                 syncTrustedDisplayNames(list)
                 flushPendingVouches()
                 if (lanAutoSync && storeReady) {
@@ -1371,6 +1478,16 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         com.lxlia.player.audio.PlaybackController.setMixWithOthers(mixWithOthers)
         refreshAlgoOnDoubleTap = (settings["lxmine_refresh_algo_double_tap"] as? Boolean) ?: true
         lanAutoSync = settings["lxmine_lan_auto_sync"] == true
+        lanHandoffEnabled = (settings["lxmine_lan_handoff_island"] as? Boolean) ?: true
+        (settings["lxmine_island_prefs"] as? JSONObject)?.let { obj ->
+            val rawAlign = obj.optString("align", "auto")
+            islandAlign = if (rawAlign in listOf("left", "center", "right")) rawAlign else "auto"
+            islandWidthDelta = obj.optInt("widthDelta", 0).coerceIn(-40, 120)
+            islandHeightDelta = obj.optInt("heightDelta", 0).coerceIn(-8, 24)
+            islandOffsetX = obj.optInt("offsetX", 0).coerceIn(-80, 80)
+            islandOffsetY = obj.optInt("offsetY", 0).coerceIn(-16, 40)
+        }
+        refreshLanHandoffCandidate()
         lanManualTarget = (settings["lxmine_lan_manual_target"] as? String).orEmpty()
         appearance = (settings["lxmine_appearance"] as? String)?.takeIf { it in listOf("dark", "light", "system") } ?: "system"
         startupAnimation = false
@@ -1380,7 +1497,15 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             for (index in 0 until array.length()) array.optString(index).takeIf { it.isNotEmpty() }?.let(list::add)
             searchHistory = list.take(10)
         }
-        (settings["lxlia_audio_quality"] as? String)?.takeIf { it in listOf("128k", "320k", "flac") }?.let { quality = it }
+        (settings["lxlia_audio_quality"] as? String)?.takeIf { it in listOf("128k", "320k", "flac", "flac24bit") }?.let { quality = it }
+        val loadedQPrefs = mutableMapOf<String, String>()
+        (settings["lxmine_quality_prefs"] as? JSONObject)?.let { obj ->
+            obj.keys().forEach { k ->
+                obj.optString(k).takeIf { it.isNotBlank() }?.let { v -> loadedQPrefs[k] = v }
+            }
+        }
+        qualityPrefs = com.lxlia.player.model.QualityCatalog.normalizePrefs(loadedQPrefs, quality)
+        engine.setQualityPrefs(qualityPrefs)
         (settings["lxmine_smart_stage_cache"] as? String)?.takeIf { it.isNotBlank() }?.let { raw ->
             runCatching {
                 val obj = JSONObject(raw)
@@ -1421,6 +1546,8 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         (settings["lxmine_mobile_desktop_lyric_lines"] as? Number)?.toInt()?.let {
             mobileDesktopLyricLines = if (it >= 2) 2 else 1
         }
+        mobileDesktopLyricShowTranslation = settings["lxmine_mobile_desktop_lyric_show_translation"] != false
+        mobileDesktopLyricShowRomaji = settings["lxmine_mobile_desktop_lyric_show_romaji"] != false
         val validDesktopModes = setOf("cover-solid", "cover-gradient", "custom-solid", "custom-gradient")
         val savedDesktopMode = (settings["lxmine_mobile_desktop_lyric_color_mode"] as? String)?.takeIf { it in validDesktopModes }
         mobileDesktopLyricColorMode = savedDesktopMode ?: "cover-gradient"
@@ -1519,7 +1646,12 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             settings["lxmine_mosaic_seed"] = libraryMosaicSeed
             if (storeReady) save()
         }
-        libraryViewMode = if (settings["lxmine_library_view_mode"] == "list") "list" else "mosaic"
+        libraryViewMode = if (settings["lxmine_library_view_mode_v2"] == true) {
+            if (settings["lxmine_library_view_mode"] == "mosaic") "mosaic" else "list"
+        } else {
+            settings["lxmine_library_view_mode_v2"] = true
+            "list"
+        }
         (settings["lxmine_library_order"] as? JSONArray)?.let { arr ->
             val list = mutableListOf<String>()
             for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotEmpty() }?.let(list::add)
@@ -1688,10 +1820,20 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         settings["lxmine_mix_with_others"] = mixWithOthers
         settings["lxmine_refresh_algo_double_tap"] = refreshAlgoOnDoubleTap
         settings["lxmine_lan_auto_sync"] = lanAutoSync
+        settings["lxmine_lan_handoff_island"] = lanHandoffEnabled
+        settings["lxmine_island_prefs"] = JSONObject()
+            .put("align", islandAlign)
+            .put("widthDelta", islandWidthDelta)
+            .put("heightDelta", islandHeightDelta)
+            .put("offsetX", islandOffsetX)
+            .put("offsetY", islandOffsetY)
         settings["lxmine_lan_manual_target"] = lanManualTarget
         settings["lxmine_home_platform"] = homePlatform
         settings["lxlia_startup_animation"] = startupAnimation
         settings["lxlia_audio_quality"] = quality
+        settings["lxmine_quality_prefs"] = JSONObject().apply {
+            qualityPrefs.forEach { (k, v) -> put(k, v) }
+        }
         settings["lxlia_native_style"] = styleName
         settings["lxmine_stage_bg_opacity"] = stageBgOpacity.toDouble()
         settings["lxmine_page_bg_opacity"] = pageBgOpacity.toDouble()
@@ -1704,6 +1846,8 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         settings["lxmine_mobile_desktop_lyrics_locked"] = mobileDesktopLyricsLocked
         settings["lxmine_mobile_desktop_lyric_size"] = Math.round(mobileDesktopLyricScale * 100.0) / 100.0
         settings["lxmine_mobile_desktop_lyric_lines"] = mobileDesktopLyricLines
+        settings["lxmine_mobile_desktop_lyric_show_translation"] = mobileDesktopLyricShowTranslation
+        settings["lxmine_mobile_desktop_lyric_show_romaji"] = mobileDesktopLyricShowRomaji
         settings["lxmine_mobile_desktop_lyric_color_mode"] = mobileDesktopLyricColorMode
         settings["lxmine_mobile_desktop_lyric_color"] = mobileDesktopLyricColor
         settings["lxmine_mobile_desktop_lyric_color2"] = mobileDesktopLyricColor2
@@ -1733,6 +1877,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             .toString()
         settings["lxmine_appearance"] = appearance
         settings["lxmine_library_view_mode"] = libraryViewMode
+        settings["lxmine_library_view_mode_v2"] = true
         settings["lxmine_library_order"] = JSONArray(libraryOrder)
         settings["lxmine_hidden_home_sections"] = JSONArray(hiddenHomeSections)
         val shapesObj = JSONObject()
@@ -1804,11 +1949,11 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     }
 
     fun headerHeight(): Float {
-        val base = if (tab == "发现" && !compactHeader()) (if (searchOpen) 190f else 148f) else 82f
+        val base = if (tab == "发现" && !compactHeader()) (if (searchOpen) 180f else 138f) else 82f
         return base + statusInset
     }
 
-    fun homeExpandedHeaderHeight(): Float = 148f + statusInset
+    fun homeExpandedHeaderHeight(): Float = 138f + statusInset
 
     fun compactHeader(): Boolean = discoveryCompact || viewportHeight < 500
 
@@ -1831,6 +1976,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         downloadsOpen -> "下载"
         sourcesOpen -> "音源"
         settingsPanel == "playback" -> "播放与音效"
+        settingsPanel == "accounts" || settingsPanel == "huawei" -> "音乐平台账号"
         settingsPanel == "appearance" -> "外观与背景"
         settingsPanel == "lyrics" -> "歌词设置"
         settingsPanel == "general" -> "通用与交互"
@@ -1890,6 +2036,10 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         sourcesOpen = false
         sourcesClosing = false
         searchOpen = false
+        listSearchOpen = false
+        listQuery = ""
+        librarySearchOpen = false
+        libraryQuery = ""
         feedSection = ""
         error = ""
         discoveryCompact = if (target == "发现") (primaryScrollOffsets["发现"] ?: 0f) > 56f else false
@@ -1987,6 +2137,11 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
 
     private val orderedHomeAnchors = arrayOf("banner", "forYou", "newSongs", "playlists", "charts", "hot", "category")
 
+    fun updateChipAnchorDirectly(anchor: String) {
+        if (System.currentTimeMillis() < chipAnchorHoldUntil) return
+        if (anchor != homeChipAnchor) homeChipAnchor = anchor
+    }
+
     /**
      * 胶囊高亮：取最后一个滚过胶囊栏下沿的可见板块；页底高亮最后一个可见板块。
      * 全程零临时 List 分配，防止首页滚动高频 GC。
@@ -2082,6 +2237,8 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         PlaybackController.onError = null
         PlaybackController.onSourceReady = null
         PlaybackController.onBluetoothAudioChanged = null
+        PlaybackController.isSleepStopAtEnd = null
+        PlaybackController.isRoamActive = null
         PlaybackController.onBeforeCompleted = null
         PlaybackController.onRoamAdvance = null
         PlaybackController.onAutoMixCommit = null

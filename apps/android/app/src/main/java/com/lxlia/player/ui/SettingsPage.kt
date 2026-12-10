@@ -16,6 +16,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -37,8 +39,10 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -57,6 +61,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -89,8 +94,9 @@ fun SettingsTab(vm: AppViewModel) {
         },
         label = "settings-route",
     ) { currentRoute ->
+        val sidePad = if (vm.wide) 32.dp else 20.dp
         if (currentRoute == "sources") {
-            SourcesPage(vm)
+            Box(Modifier.fillMaxSize().padding(horizontal = sidePad)) { SourcesPage(vm) }
         } else {
             val scroll = rememberScrollState(initial = if (currentRoute == "main") vm.settingsScrollOffset else 0)
             val density = LocalDensity.current.density.coerceAtLeast(1f)
@@ -102,21 +108,34 @@ fun SettingsTab(vm: AppViewModel) {
                     }
                 }
             }
+            val isAccountsRoute = currentRoute == "accounts" || currentRoute == "huawei"
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .freeVerticalRubberBand(scroll)
                     .verticalScroll(scroll)
-                    .padding(top = (vm.headerHeight() + 12).dp, bottom = 180.dp),
+                    .padding(top = (vm.headerHeight() + if (isAccountsRoute) 56 else 12).dp, bottom = 180.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 when (currentRoute) {
-                    "playback" -> PlaybackSettingsPanel(vm)
-                    "appearance" -> AppearanceSettingsPanel(vm)
-                    "lyrics" -> LyricSettingsPanel(vm)
-                    "general" -> GeneralSettingsPanel(vm)
-                    "sync" -> SyncPanel(vm)
-                    else -> SettingsMainPanel(vm)
+                    "accounts" -> AccountsSettingsPanel(vm, sidePad)
+                    "huawei" -> {
+                        LaunchedEffect(Unit) { vm.selectedAccountTab = "hw" }
+                        AccountsSettingsPanel(vm, sidePad)
+                    }
+                    else -> Column(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = sidePad),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        when (currentRoute) {
+                            "playback" -> PlaybackSettingsPanel(vm)
+                            "appearance" -> AppearanceSettingsPanel(vm)
+                            "lyrics" -> LyricSettingsPanel(vm)
+                            "general" -> GeneralSettingsPanel(vm)
+                            "sync" -> SyncPanel(vm)
+                            else -> SettingsMainPanel(vm)
+                        }
+                    }
                 }
             }
         }
@@ -225,15 +244,21 @@ private fun SelectRow(
 
 @Composable
 private fun SettingsMainPanel(vm: AppViewModel) {
-    val qualityShort = when (vm.quality) { "flac" -> "无损"; "320k" -> "高品质"; else -> "标准" }
+    val activeBucket = vm.activeQualityBucket()
+    val qualityShort = "${com.lxlia.player.model.QualityCatalog.bucketLabel(activeBucket)} ${com.lxlia.player.model.QualityCatalog.shortLabelFor(activeBucket, vm.effectiveQualityForSong())}"
     val themeShort = when (vm.appearance) { "light" -> "浅色"; "dark" -> "深色"; else -> "跟随系统" }
     val styleLabel = MINE_RADIO_MODES.firstOrNull { it.id == vm.styleName }?.label ?: "默认动效"
     val scalePct = (vm.lyricPrefs.lyricScale * 100f).roundToInt()
     val spacingPct = (vm.lyricPrefs.lyricLineSpacing * 100f).roundToInt()
     val limitLabel = if (vm.lyricPrefs.lyricMaxLines > 0) "${vm.lyricPrefs.lyricMaxLines} 行" else "铺满"
 
-    SectionLabel("音乐源")
+    SectionLabel("账号与音源")
     SettingsCard {
+        LinkRow(
+            title = "音乐平台账号",
+            detail = vm.accountsSummaryDetail(),
+            onClick = { vm.openSettingsPanel("accounts") },
+        )
         LinkRow(
             title = vm.sources.firstOrNull { it.id == vm.activeId }?.name
                 ?: vm.sources.firstOrNull()?.name
@@ -308,16 +333,27 @@ private fun SettingsMainPanel(vm: AppViewModel) {
 @Composable
 private fun PlaybackSettingsPanel(vm: AppViewModel) {
     val effectiveBands = com.lxlia.player.audio.AudioFxPresets.effectiveBands(vm.audioFx)
+    SectionLabel("分源音质设置")
+    SettingsCard {
+        com.lxlia.player.model.QualityCatalog.BUCKETS.forEach { bucket ->
+            val opts = com.lxlia.player.model.QualityCatalog.optionsFor(bucket)
+            val currentVal = com.lxlia.player.model.QualityCatalog.qualityFor(vm.qualityPrefs, bucket, vm.quality)
+            SelectRow(
+                title = com.lxlia.player.model.QualityCatalog.bucketLabel(bucket),
+                detail = if (bucket == "lx") {
+                    "已导入第三方 LX 音源脚本播放与下载优先档位"
+                } else {
+                    "官方账号播放与下载优先档位（超限自动向下兼容）"
+                },
+                labels = opts.map { it.label },
+                values = opts.map { it.value },
+                current = currentVal,
+                onSelect = { vm.setQuality(it, bucketOverride = bucket, showToast = true) },
+            )
+        }
+    }
     SectionLabel("播放选项")
     SettingsCard {
-        SelectRow(
-            title = "音质",
-            detail = "播放和下载优先使用该档位",
-            labels = listOf("标准 128k", "高品质 320k", "无损 FLAC"),
-            values = listOf("128k", "320k", "flac"),
-            current = vm.quality,
-            onSelect = { vm.setQuality(it) },
-        )
         SelectRow(
             title = "播放顺序",
             detail = "列表循环 / 单曲 / 随机 / 顺序",
@@ -624,6 +660,194 @@ private fun AppearanceSettingsPanel(vm: AppViewModel) {
         }
     }
 
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            if (vm.islandPreviewActive) vm.setIslandPreviewActive(false)
+        }
+    }
+
+    val islandModified = vm.islandAlign != "auto" ||
+        vm.islandWidthDelta != 0 ||
+        vm.islandHeightDelta != 0 ||
+        vm.islandOffsetX != 0 ||
+        vm.islandOffsetY != 0
+    fun fmtDelta(v: Int, pos: String = "+", neg: String = "-"): String = when {
+        v == 0 -> "默认"
+        v > 0 -> "$pos$v dp"
+        else -> "$neg${-v} dp"
+    }
+
+    SectionLabel("灵动岛")
+    SettingsCard {
+        ToggleRow(
+            title = "跨设备接续灵动岛",
+            detail = "同局域网在线的 LxMine 设备处于播放或暂停状态时，在顶部前摄/中央弹出灵动岛，支持一键接续播放或关闭",
+            value = vm.lanHandoffEnabled,
+            onChange = { vm.setLanHandoffEnabled(it) },
+        )
+        if (vm.lanHandoffEnabled) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RowCopy(
+                    title = "缩小态实时校准与复原",
+                    detail = "开启预览或拖动下方滑块即可实时微调缩小态尺寸与位置",
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    modifier = Modifier
+                        .height(32.dp)
+                        .pressDeform()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(if (vm.islandPreviewActive) ACCENT else ACCENT.copy(alpha = 0.14f))
+                        .clickable { vm.setIslandPreviewActive(!vm.islandPreviewActive) }
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (vm.islandPreviewActive) "结束预览" else "预览",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (vm.islandPreviewActive) ON_ACCENT else ACCENT,
+                        maxLines = 1,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .height(32.dp)
+                        .then(if (islandModified) Modifier.pressDeform() else Modifier)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(CHIP_BG)
+                        .then(if (islandModified) Modifier.clickable { vm.resetIslandPrefs() } else Modifier)
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "恢复默认",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (islandModified) TEXT else MUTED.copy(alpha = 0.55f),
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                RowCopy(
+                    title = "停靠位置（左 / 中 / 右）",
+                    detail = "自动模式按硬件前摄位置识别；左/右侧模式下摄像头一端不放内容",
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf("auto" to "自动", "left" to "左侧", "center" to "居中", "right" to "右侧").forEach { (id, label) ->
+                        val active = vm.islandAlign == id
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(34.dp)
+                                .pressDeform()
+                                .clip(RoundedCornerShape(17.dp))
+                                .background(if (active) ACCENT else CHIP_BG)
+                                .clickable { vm.setIslandAlign(id) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                label,
+                                fontSize = 13.sp,
+                                fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                                color = if (active) ON_ACCENT else TEXT,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    RowCopy("长度（横向）", "微调缩小态胶囊的横向长度", Modifier.weight(1f))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(fmtDelta(vm.islandWidthDelta), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ACCENT)
+                        SliderResetIcon(active = vm.islandWidthDelta != 0, onClick = { vm.setIslandWidthDelta(0) })
+                    }
+                }
+                GlassSlider(
+                    value = vm.islandWidthDelta.toFloat(),
+                    onValueChange = { vm.setIslandWidthDelta(it.roundToInt()) },
+                    valueRange = -40f..120f,
+                    step = 1f,
+                )
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    RowCopy("宽度（纵向粗细）", "微调缩小态胶囊的纵向高度，封面与音波条尺寸按比例同步缩放", Modifier.weight(1f))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(fmtDelta(vm.islandHeightDelta), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ACCENT)
+                        SliderResetIcon(active = vm.islandHeightDelta != 0, onClick = { vm.setIslandHeightDelta(0) })
+                    }
+                }
+                GlassSlider(
+                    value = vm.islandHeightDelta.toFloat(),
+                    onValueChange = { vm.setIslandHeightDelta(it.roundToInt()) },
+                    valueRange = -8f..24f,
+                    step = 1f,
+                )
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    RowCopy("水平位置偏移", "向左或向右微调以精确对准前摄挖孔", Modifier.weight(1f))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(fmtDelta(vm.islandOffsetX, "右 +", "左 -"), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ACCENT)
+                        SliderResetIcon(active = vm.islandOffsetX != 0, onClick = { vm.setIslandOffsetX(0) })
+                    }
+                }
+                GlassSlider(
+                    value = vm.islandOffsetX.toFloat(),
+                    onValueChange = { vm.setIslandOffsetX(it.roundToInt()) },
+                    valueRange = -80f..80f,
+                    step = 1f,
+                )
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    RowCopy("垂直位置偏移", "向上或向下微调以精确覆盖物理镜头上下边缘", Modifier.weight(1f))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(fmtDelta(vm.islandOffsetY, "下 +", "上 -"), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ACCENT)
+                        SliderResetIcon(active = vm.islandOffsetY != 0, onClick = { vm.setIslandOffsetY(0) })
+                    }
+                }
+                GlassSlider(
+                    value = vm.islandOffsetY.toFloat(),
+                    onValueChange = { vm.setIslandOffsetY(it.roundToInt()) },
+                    valueRange = -16f..40f,
+                    step = 1f,
+                )
+            }
+        }
+    }
+
     if (tipOpen) {
         SmartStageTipDialog(onDismiss = { tipOpen = false })
     }
@@ -729,6 +953,24 @@ private fun LyricSettingsPanel(vm: AppViewModel) {
                 maxLines = 2,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
             )
+            if (vm.mobileDesktopLyricShowTranslation) {
+                Text(
+                    "如果这一切都是梦境该有多好",
+                    fontSize = (13f * vm.mobileDesktopLyricScale.coerceIn(0.70f, 1.30f)).sp,
+                    color = TEXT.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
+            }
+            if (vm.mobileDesktopLyricShowRomaji) {
+                Text(
+                    "yu me na ra ba do re ho do yo ka tta de sho u",
+                    fontSize = (12f * vm.mobileDesktopLyricScale.coerceIn(0.70f, 1.30f)).sp,
+                    color = MUTED,
+                    maxLines = 1,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
+            }
             Box(
                 Modifier
                     .fillMaxWidth(0.54f)
@@ -781,7 +1023,7 @@ private fun LyricSettingsPanel(vm: AppViewModel) {
         )
         ToggleRow(
             title = "显示音译 / 罗马音",
-            detail = "日韩外语歌词显示罗马音（无官源时自动智能转写）",
+            detail = "日韩及粤语等歌曲存在官方音译 / 罗马音时同步显示",
             value = vm.lyricPrefs.showRomaji,
             onChange = { vm.setShowRomaji(it) },
         )
@@ -899,11 +1141,23 @@ private fun LyricSettingsPanel(vm: AppViewModel) {
         }
         SelectRow(
             title = "桌面歌词显示行数",
-            detail = "单行极简聚焦，或双行显示翻译 / 下一句",
+            detail = "单行极简聚焦，或双行附带下一句；翻译与音译开启后各独立占一行",
             labels = listOf("1 行（推荐）", "2 行（含翻译 / 下句）"),
             values = listOf("1", "2"),
             current = vm.mobileDesktopLyricLines.toString(),
             onSelect = { vm.setMobileDesktopLyricLines(it.toIntOrNull() ?: 1) },
+        )
+        ToggleRow(
+            title = "桌面歌词显示翻译",
+            detail = "当前歌曲有翻译歌词时单独占用一行显示",
+            value = vm.mobileDesktopLyricShowTranslation,
+            onChange = { vm.setMobileDesktopLyricShowTranslation(it) },
+        )
+        ToggleRow(
+            title = "桌面歌词显示音译 / 罗马音",
+            detail = "当前歌曲有音译 / 罗马音时单独占用一行显示",
+            value = vm.mobileDesktopLyricShowRomaji,
+            onChange = { vm.setMobileDesktopLyricShowRomaji(it) },
         )
         SelectRow(
             title = "桌面歌词颜色来源",
@@ -1316,6 +1570,555 @@ fun GlassSurfaceButton(label: String, modifier: Modifier = Modifier, onClick: ()
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text(label, fontSize = 16.sp, fontWeight = FontWeight.Medium, color = LocalGlassInk.current)
         }
+    }
+}
+
+private data class AccountChipTileInfo(
+    val id: String,
+    val name: String,
+    val icon: String,
+    val isVip: Boolean,
+)
+
+internal val ACCOUNTS_CHIPS_VERTICAL_PAD: Dp = 12.dp
+
+@Composable
+internal fun AccountsPlatformChips(
+    vm: AppViewModel,
+    horizontalPadding: Dp = if (vm.wide) 32.dp else 20.dp,
+    initialWidthDp: Float = 0f,
+) {
+    val activeTab = vm.selectedAccountTab.takeIf { it in ACCOUNT_PLATFORM_ORDER } ?: "hw"
+    val hw = vm.huaweiStatus
+    val accMap = vm.accountsStatus.accounts
+    val tiles = listOf(
+        AccountChipTileInfo(
+            id = "hw",
+            name = "华为音乐",
+            icon = "ic_src_hw.png",
+            isVip = hw.loggedIn && hw.membership?.isVip == true,
+        ),
+        AccountChipTileInfo(
+            id = "tx",
+            name = "QQ 音乐",
+            icon = "ic_src_tx.png",
+            isVip = accMap["tx"]?.isVip == true,
+        ),
+        AccountChipTileInfo(
+            id = "wy",
+            name = "网易云音乐",
+            icon = "ic_src_wy.png",
+            isVip = accMap["wy"]?.isVip == true,
+        ),
+        AccountChipTileInfo(
+            id = "kg",
+            name = "酷狗音乐",
+            icon = "ic_src_kg.png",
+            isVip = accMap["kg"]?.isVip == true,
+        ),
+        AccountChipTileInfo(
+            id = "kw",
+            name = "酷我音乐",
+            icon = "ic_src_kw.png",
+            isVip = accMap["kw"]?.isVip == true,
+        ),
+    )
+    val density = LocalDensity.current.density.coerceAtLeast(1f)
+    var barWidthDp by remember(initialWidthDp) { mutableFloatStateOf(initialWidthDp.coerceAtLeast(0f)) }
+    val gapDp = 10f
+    val innerWidthDp = (barWidthDp - horizontalPadding.value * 2f).coerceAtLeast(0f)
+    val minTotalDp = tiles.sumOf { item ->
+        val loggedIn = if (item.id == "hw") hw.loggedIn else (accMap[item.id]?.loggedIn == true)
+        val extra = if (item.isVip) 38.0 else if (loggedIn) 14.0 else 0.0
+        maxOf(96.0, item.name.length * 14.0 + 48.0 + extra)
+    }.toFloat() + (tiles.size - 1).coerceAtLeast(0) * gapDp
+    val fitsFullWidth = barWidthDp > 0f && innerWidthDp >= minTotalDp
+
+    @Composable
+    fun AccountPill(item: AccountChipTileInfo, modifier: Modifier) {
+        val selected = activeTab == item.id
+        val loggedIn = if (item.id == "hw") hw.loggedIn else (accMap[item.id]?.loggedIn == true)
+        val badge = if (item.isVip) {
+            if (item.id != "hw" && accMap[item.id]?.isSvip == true) "SVIP" else "VIP"
+        } else ""
+        val inner: @Composable () -> Unit = {
+            Box(
+                Modifier.height(40.dp).padding(horizontal = 14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    AssetIcon(item.icon, size = 18.dp, tint = null, systemSymbol = false)
+                    Text(
+                        item.name,
+                        fontSize = 14.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (selected) ON_ACCENT else LocalGlassInk.current,
+                        maxLines = 1,
+                    )
+                    if (badge.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (selected) ON_ACCENT.copy(alpha = 0.16f) else ACCENT.copy(alpha = 0.16f))
+                                .padding(horizontal = 5.dp, vertical = 1.dp),
+                        ) {
+                            Text(
+                                badge,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (selected) ON_ACCENT else ACCENT,
+                                maxLines = 1,
+                            )
+                        }
+                    } else if (loggedIn) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(if (selected) ON_ACCENT else Color(0xFF34D399)),
+                        )
+                    }
+                }
+            }
+        }
+        if (selected) {
+            Box(
+                modifier = modifier
+                    .height(40.dp)
+                    .pressDeform()
+                    .background(ACCENT, CircleShape)
+                    .tapNoRipple { vm.selectedAccountTab = item.id },
+                contentAlignment = Alignment.Center,
+            ) { inner() }
+        } else {
+            GlassSurface(
+                modifier = modifier.height(40.dp).tapNoRipple { vm.selectedAccountTab = item.id },
+                shape = CircleShape,
+                tone = GlassTone.UltraThin,
+                interactive = true,
+            ) {
+                Box(Modifier.fillMaxWidth().height(40.dp), contentAlignment = Alignment.Center) {
+                    inner()
+                }
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .onSizeChanged { barWidthDp = it.width / density },
+    ) {
+        if (fitsFullWidth) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = horizontalPadding, vertical = ACCOUNTS_CHIPS_VERTICAL_PAD),
+                horizontalArrangement = Arrangement.spacedBy(gapDp.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                for (item in tiles) {
+                    AccountPill(item, Modifier.weight(1f))
+                }
+            }
+        } else {
+            CompositionLocalProvider(androidx.compose.foundation.LocalOverscrollFactory provides null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = horizontalPadding, vertical = ACCOUNTS_CHIPS_VERTICAL_PAD),
+                    horizontalArrangement = Arrangement.spacedBy(gapDp.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    for (item in tiles) {
+                        AccountPill(item, Modifier.widthIn(min = 96.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccountsSettingsPanel(vm: AppViewModel, horizontalPadding: Dp = if (vm.wide) 32.dp else 20.dp) {
+    val activeTab = vm.selectedAccountTab.takeIf { it in ACCOUNT_PLATFORM_ORDER } ?: "hw"
+    val accState = vm.accountsStatus
+    val hw = vm.huaweiStatus
+    val accMap = accState.accounts
+
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = horizontalPadding),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+    AnimatedContent(
+        targetState = activeTab,
+        transitionSpec = {
+            val fromIdx = ACCOUNT_PLATFORM_ORDER.indexOf(initialState).coerceAtLeast(0)
+            val toIdx = ACCOUNT_PLATFORM_ORDER.indexOf(targetState).coerceAtLeast(0)
+            val slideSpec = spring<androidx.compose.ui.unit.IntOffset>(dampingRatio = 0.86f, stiffness = 460f)
+            when {
+                toIdx > fromIdx -> (slideInHorizontally(slideSpec) { it / 7 } + fadeIn(tween(200)))
+                    .togetherWith(slideOutHorizontally(slideSpec) { -it / 10 } + fadeOut(tween(140)))
+                toIdx < fromIdx -> (slideInHorizontally(slideSpec) { -it / 7 } + fadeIn(tween(200)))
+                    .togetherWith(slideOutHorizontally(slideSpec) { it / 10 } + fadeOut(tween(140)))
+                else -> fadeIn(tween(180)).togetherWith(fadeOut(tween(140)))
+            }
+        },
+        label = "accounts-platform-tab",
+    ) { currentPlat ->
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    if (currentPlat == "hw") {
+        HuaweiSettingsPanel(vm)
+    } else {
+        val pName = accountPlatformName(currentPlat)
+        val rec = accMap[currentPlat] ?: com.lxlia.player.lx.PlatformAccountRecord(currentPlat, pName)
+        val syncOpts = rec.syncOptions
+        val syncing = vm.accountSyncingPlatform == currentPlat
+        val moreMenu = rememberGlassMenuTrigger(widthDp = 220f) {
+            listOf(
+                GlassMenuItem("刷新会员状态") { vm.refreshPlatformAccount(currentPlat) },
+                GlassMenuItem("重新网页登录") { vm.openAccountWebLogin(currentPlat) },
+                GlassMenuItem("Cookie 登录 / 更新") { vm.accountCookieLoginPlatform = currentPlat },
+                GlassMenuItem("退出登录", destructive = true) { vm.logoutPlatformAccount(currentPlat) },
+            )
+        }
+
+        SectionLabel("${pName}账号与会员")
+        SettingsCard {
+            Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val title = if (rec.loggedIn) {
+                        "${rec.nickname.ifBlank { pName }}${if (rec.userId.isNotBlank()) " (ID: ${rec.userId})" else ""}"
+                    } else {
+                        "未登录${pName}账号"
+                    }
+                    Text(title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TEXT, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (rec.loggedIn && rec.isVip) ACCENT.copy(alpha = 0.16f) else CHIP_BG)
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            if (rec.loggedIn) rec.vipLabel else "未登录",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (rec.loggedIn && rec.isVip) ACCENT else MUTED,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                val desc = buildString {
+                    if (rec.loggedIn) {
+                        append("会员权益：${rec.vipLabel}")
+                        if (rec.playbackReady) append(" · 支持官方播放竞速") else append(" · 缺少播放凭证，建议重新登录")
+                        if (rec.lastSyncAt > 0L) append("\n已同步 ${rec.syncedLists} 个歌单（共 ${rec.syncedTracks} 首）")
+                    } else {
+                        append("登录本人${pName}账号后自动同步会员状态、收藏喜欢与歌单（支持双向同步），并按真实会员权益优先竞速播放。")
+                    }
+                }
+                Text(desc, fontSize = 12.sp, color = MUTED, lineHeight = 18.sp)
+                if (rec.lastError.isNotBlank()) {
+                    Text(rec.lastError, fontSize = 12.sp, color = Color(0xFFFF6B6B), lineHeight = 17.sp)
+                }
+                Row(
+                    modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (rec.loggedIn) {
+                        HuaweiPillAction(
+                            label = if (syncing) "同步中…" else "同步歌单与会员",
+                            accent = true,
+                            enabled = !syncing,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            vm.syncPlatformAccount(currentPlat)
+                        }
+                        HuaweiPillAction(
+                            label = "更多操作",
+                            accent = false,
+                            modifier = Modifier.weight(1f).then(moreMenu.modifier),
+                        ) {
+                            moreMenu.show()
+                        }
+                    } else {
+                        HuaweiPillAction(
+                            label = "官方网页登录",
+                            accent = true,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            vm.openAccountWebLogin(currentPlat)
+                        }
+                        HuaweiPillAction(
+                            label = "Cookie 登录",
+                            accent = false,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            vm.accountCookieLoginPlatform = currentPlat
+                        }
+                    }
+                }
+                Text(
+                    "安全与竞速说明：全部平台均采用官方网页登录，凭证仅保存在本机应用私有目录，绝不上传云端；仅按账号真实会员权益解析音质，非会员或受限曲目自动与已导入音源无缝并发竞速。",
+                    fontSize = 11.sp,
+                    color = MUTED,
+                    lineHeight = 16.sp,
+                )
+            }
+        }
+
+        SectionLabel("曲库同步选项")
+        SettingsCard {
+            ToggleRow(
+                title = "同步收藏歌曲",
+                detail = "同步${pName}云端「我喜欢」曲目，并支持双向增删同步",
+                value = syncOpts.syncFavorites,
+                onChange = { v -> vm.updatePlatformSyncOptions(currentPlat, syncFavorites = v) },
+            )
+            ToggleRow(
+                title = "同步自建与收藏歌单",
+                detail = "按原歌单结构同步至曲库「${accountPlatformName(currentPlat)}」页签，自建歌单支持双向同步",
+                value = syncOpts.syncPlaylists,
+                onChange = { v -> vm.updatePlatformSyncOptions(currentPlat, syncPlaylists = v) },
+            )
+            ToggleRow(
+                title = "同步最近播放",
+                detail = "同步${pName}云端最近播放记录",
+                value = syncOpts.syncRecent,
+                onChange = { v -> vm.updatePlatformSyncOptions(currentPlat, syncRecent = v) },
+            )
+            ToggleRow(
+                title = "登录后自动同步",
+                detail = "完成${pName}网页登录后自动拉取会员信息与歌单",
+                value = syncOpts.autoSyncOnLogin,
+                onChange = { v -> vm.updatePlatformSyncOptions(currentPlat, autoSyncOnLogin = v) },
+            )
+        }
+    }
+    }
+    }
+
+    SectionLabel("播放竞速与曲库融合")
+    SettingsCard {
+        ToggleRow(
+            title = "会员账号优先播放",
+            detail = "按真实会员权限优先使用官方账号播放；无会员或歌曲受限时与已导入音源并发竞速无缝切换",
+            value = accState.settings.accountVipPriority,
+            onChange = { v -> vm.updateAccountsSettings(accountVipPriority = v) },
+        )
+        ToggleRow(
+            title = "合并各平台「我的收藏」",
+            detail = "开启后实时并入「我的收藏」并双向同步云端；关闭后拆分为独立平台收藏歌单，点击爱心可弹窗选择收藏位置",
+            value = vm.isMergedPlatformFavorites(),
+            onChange = { v -> vm.updateAccountsSettings(mergeFavorites = v) },
+        )
+        ToggleRow(
+            title = "合并各平台「最近播放」",
+            detail = "开启后与本机最近播放实时合并；关闭后拆分为独立平台最近播放歌单",
+            value = vm.isMergedPlatformRecent(),
+            onChange = { v -> vm.updateAccountsSettings(mergeRecent = v) },
+        )
+    }
+    }
+}
+
+@Composable
+private fun HuaweiSettingsPanel(vm: AppViewModel) {
+    val st = vm.huaweiStatus
+    val cfg = st.config
+    val hwMoreMenu = rememberGlassMenuTrigger(widthDp = 224f) {
+        buildList {
+            if (st.loggedIn) {
+                add(GlassMenuItem("刷新会员状态") { vm.refreshHuaweiMembership() })
+                add(GlassMenuItem(if (st.hasSavedCredential) "密码登录器（修改 / 续登）" else "密码登录器") { vm.huaweiPasswordLoginOpen = true })
+                if (st.hasSavedCredential) {
+                    add(GlassMenuItem("一键自动续登") { vm.reloginHuaweiNow() })
+                }
+                add(GlassMenuItem("重新网页登录") { vm.startHuaweiBrowserLogin() })
+                add(GlassMenuItem("手动回调 / 令牌") { vm.huaweiManualLoginOpen = true })
+                if (st.hasSavedCredential) {
+                    add(GlassMenuItem("清除已存密码", destructive = true) { vm.clearHuaweiSavedCredential() })
+                }
+                add(GlassMenuItem("退出登录", destructive = true) { vm.logoutHuaweiAccount() })
+            } else {
+                if (st.hasSavedCredential) {
+                    add(GlassMenuItem("官方网页登录") { vm.startHuaweiBrowserLogin() })
+                }
+                add(GlassMenuItem("手动回调 / 令牌") { vm.huaweiManualLoginOpen = true })
+                if (st.hasSavedCredential) {
+                    add(GlassMenuItem("清除已存密码", destructive = true) { vm.clearHuaweiSavedCredential() })
+                }
+            }
+        }
+    }
+
+    SectionLabel("华为音乐账号与会员")
+    SettingsCard {
+        Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                val accountTitle = when {
+                    st.loggedIn && st.displayName.isNotBlank() -> st.displayName
+                    st.loggedIn && st.snsUserId.isNotBlank() -> "华为账号 (${st.snsUserId})"
+                    st.loggedIn -> "已登录华为账号"
+                    st.authPending -> "等待完成华为账号授权…"
+                    else -> "未登录华为账号"
+                }
+                Text(accountTitle, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = TEXT, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val badgeText = when {
+                    st.loggedIn && st.membership?.isVip == true -> st.membership.planName
+                    st.loggedIn -> "已登录"
+                    else -> "未登录"
+                }
+                val isVip = st.loggedIn && st.membership?.isVip == true
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (isVip) ACCENT.copy(alpha = 0.16f) else CHIP_BG)
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text(badgeText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (isVip) ACCENT else MUTED, maxLines = 1)
+                }
+            }
+            val subLine = buildString {
+                if (st.loggedIn) {
+                    append("会员状态：${st.membership?.summaryText ?: "点击「刷新会员」获取最新状态"}")
+                    append("\n会话保活：已开启 20 分钟自动保活与 25 分钟会话预刷新，显著减少断连")
+                } else {
+                    append("支持「密码登录器」（Android Keystore 加密记住密码，掉线自动续登）或「官方网页登录」，自动同步会员、歌单与双向收藏。")
+                }
+                if (st.hasSavedCredential) {
+                    append("\n密码登录器：已本机加密记住 ${st.savedAccountMasked.ifBlank { "华为账号" }}（${if (st.autoReloginEnabled) "掉线自动续登已开启" else "仅手动一键续登"}）")
+                }
+                st.syncStats?.takeIf { it.lastSyncAt > 0L }?.let { s ->
+                    append("\n上次同步：收藏 ${s.favoriteCount} 首 · 自建 ${s.ownedPlaylistCount} 个 · 收藏歌单 ${s.savedPlaylistCount} 个 · 最近播放 ${s.recentCount} 首")
+                }
+            }
+            Text(subLine, fontSize = 12.sp, color = MUTED, lineHeight = 18.sp)
+            if (st.lastError.isNotBlank()) {
+                Text(st.lastError, fontSize = 12.sp, color = Color(0xFFFF6B6B), lineHeight = 17.sp)
+            }
+            Row(
+                modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth().padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (st.loggedIn) {
+                    HuaweiPillAction(
+                        label = if (st.syncing) "同步中…" else "同步歌单与会员",
+                        accent = true,
+                        enabled = !st.syncing,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        vm.syncHuaweiLibrary(silent = false)
+                    }
+                    HuaweiPillAction(
+                        label = "更多操作",
+                        accent = false,
+                        modifier = Modifier.weight(1f).then(hwMoreMenu.modifier),
+                    ) {
+                        hwMoreMenu.show()
+                    }
+                } else {
+                    HuaweiPillAction(
+                        label = if (st.hasSavedCredential) "一键自动续登" else "官方网页登录",
+                        accent = true,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        if (st.hasSavedCredential) vm.reloginHuaweiNow() else vm.startHuaweiBrowserLogin()
+                    }
+                    HuaweiPillAction(
+                        label = "密码登录器",
+                        accent = false,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        vm.huaweiPasswordLoginOpen = true
+                    }
+                    HuaweiPillAction(
+                        label = "···",
+                        accent = false,
+                        modifier = Modifier.width(44.dp).then(hwMoreMenu.modifier),
+                    ) {
+                        hwMoreMenu.show()
+                    }
+                }
+            }
+            Text(
+                "说明：采用华为账号标准 HMS OAuth 2.0 授权，密码登录器使用 Android Keystore（AES-256-GCM）仅在本机加密保存，不上传任何第三方服务器；触发图形/短信安全验证时将交由你在官方页面完成。",
+                fontSize = 11.sp,
+                color = MUTED,
+                lineHeight = 16.sp,
+            )
+        }
+    }
+
+    SectionLabel("曲库同步选项")
+    SettingsCard {
+        if (st.hasSavedCredential) {
+            ToggleRow(
+                title = "掉线自动无感续登",
+                detail = "检测到华为音乐会话超时后自动利用本机加密凭据与持久会话静默续登",
+                value = st.autoReloginEnabled,
+                onChange = { v -> vm.toggleHuaweiAutoRelogin(v) },
+            )
+        }
+        ToggleRow(
+            title = "同步收藏歌曲",
+            detail = "同步华为音乐云端收藏曲目，并支持双向增删同步",
+            value = cfg.syncFavorites,
+            onChange = { v -> vm.saveHuaweiConfig(cfg.copy(syncFavorites = v), "") },
+        )
+        ToggleRow(
+            title = "同步自建与收藏歌单",
+            detail = "按原歌单结构同步至曲库「华为音乐」页签，自建歌单支持双向同步",
+            value = cfg.syncPlaylists,
+            onChange = { v -> vm.saveHuaweiConfig(cfg.copy(syncPlaylists = v), "") },
+        )
+        ToggleRow(
+            title = "同步最近播放",
+            detail = "同步华为音乐云端最近播放记录",
+            value = cfg.syncRecent,
+            onChange = { v -> vm.saveHuaweiConfig(cfg.copy(syncRecent = v), "") },
+        )
+        ToggleRow(
+            title = "登录后自动同步",
+            detail = "完成网页授权后自动拉取会员信息与歌单",
+            value = cfg.autoSyncOnLogin,
+            onChange = { v -> vm.saveHuaweiConfig(cfg.copy(autoSyncOnLogin = v), "") },
+        )
+    }
+}
+
+@Composable
+private fun HuaweiPillAction(
+    label: String,
+    accent: Boolean,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .height(40.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(if (accent) ACCENT else CHIP_BG)
+            .border(1.dp, if (accent) Color.Transparent else BORDER_SUBTLE, RoundedCornerShape(20.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            fontSize = 14.sp,
+            fontWeight = if (accent) FontWeight.SemiBold else FontWeight.Medium,
+            color = (if (accent) ON_ACCENT else TEXT).copy(alpha = if (enabled) 1f else 0.45f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

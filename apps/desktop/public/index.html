@@ -36,8 +36,15 @@
   </button>
   <button id="search-node" class="search-entry glass light off" type="button" aria-label="搜索">
     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M10.5 3.1a7.4 7.4 0 1 0 4.6 13.2l4.76 4.77a.9.9 0 0 0 1.28-1.27l-4.77-4.77A7.4 7.4 0 0 0 10.5 3.1Zm-5.6 7.4a5.6 5.6 0 1 1 11.2 0 5.6 5.6 0 0 1-11.2 0Z"/></g></svg>
-    <span class="label">歌曲、歌手、歌单</span>
+    <span class="label">歌曲、歌手、歌词</span>
   </button>
+  <div id="page-float-search" class="page-float-search glass light hidden" role="search" aria-label="页内搜索">
+    <svg class="search-glyph" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M10.5 3.1a7.4 7.4 0 1 0 4.6 13.2l4.76 4.77a.9.9 0 0 0 1.28-1.27l-4.77-4.77A7.4 7.4 0 0 0 10.5 3.1Zm-5.6 7.4a5.6 5.6 0 1 1 11.2 0 5.6 5.6 0 0 1-11.2 0Z"/></g></svg>
+    <input id="page-float-search-input" autocomplete="off" spellcheck="false" placeholder="搜索本列表歌曲、歌手或专辑">
+    <span id="page-float-search-count" class="pfs-count"></span>
+    <button id="page-float-search-clear" class="plain-btn hidden" type="button" aria-label="清空"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M6.22 6.22a1.02 1.02 0 0 1 1.44 0L12 10.56l4.34-4.34a1.02 1.02 0 1 1 1.44 1.44L13.44 12l4.34 4.34a1.02 1.02 0 1 1-1.44 1.44L12 13.44l-4.34 4.34a1.02 1.02 0 0 1-1.44-1.44L10.56 12 6.22 7.66a1.02 1.02 0 0 1 0-1.44Z"/></g></svg></button>
+    <button id="page-float-search-close" class="plain-btn pfs-close" type="button">取消</button>
+  </div>
   <div id="app">
     <div id="top-progressive-blur" class="pblur-idle" aria-hidden="true">
       <div class="pblur-layer l1"></div>
@@ -46,7 +53,7 @@
       <div class="pblur-layer l4"></div>
     </div>
     <header id="app-header">
-      <button id="back-btn" class="icon-btn glass light hidden" aria-label="返回">
+      <button id="back-btn" class="icon-btn glass light back-off" aria-label="返回" aria-hidden="true" tabindex="-1">
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M14.78 4.97a1.05 1.05 0 0 1 0 1.48L9.23 12l5.55 5.55a1.05 1.05 0 1 1-1.48 1.48l-6.3-6.29a1.05 1.05 0 0 1 0-1.48l6.3-6.29a1.05 1.05 0 0 1 1.48 0Z"/></g></svg>
       </button>
       <div class="header-copy">
@@ -71,9 +78,9 @@
       </button>
       <label id="search-box" class="glass light">
         <svg class="search-glyph" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M10.5 3.1a7.4 7.4 0 1 0 4.6 13.2l4.76 4.77a.9.9 0 0 0 1.28-1.27l-4.77-4.77A7.4 7.4 0 0 0 10.5 3.1Zm-5.6 7.4a5.6 5.6 0 1 1 11.2 0 5.6 5.6 0 0 1-11.2 0Z"/></g></svg>
-        <input id="search-input" autocomplete="off" spellcheck="false" placeholder="歌曲、歌手、歌单">
-        <button id="search-clear" class="plain-btn hidden" aria-label="清空"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M6.22 6.22a1.02 1.02 0 0 1 1.44 0L12 10.56l4.34-4.34a1.02 1.02 0 1 1 1.44 1.44L13.44 12l4.34 4.34a1.02 1.02 0 1 1-1.44 1.44L12 13.44l-4.34 4.34a1.02 1.02 0 0 1-1.44-1.44L10.56 12 6.22 7.66a1.02 1.02 0 0 1 0-1.44Z"/></g></svg></button>
-        <button id="search-submit" class="plain-btn search-submit">搜索</button>
+        <input id="search-input" autocomplete="off" spellcheck="false" placeholder="歌曲、歌手、歌词">
+        <button id="search-clear" class="plain-btn hidden" type="button" aria-label="清空"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M6.22 6.22a1.02 1.02 0 0 1 1.44 0L12 10.56l4.34-4.34a1.02 1.02 0 1 1 1.44 1.44L13.44 12l4.34 4.34a1.02 1.02 0 1 1-1.44 1.44L12 13.44l-4.34 4.34a1.02 1.02 0 0 1-1.44-1.44L10.56 12 6.22 7.66a1.02 1.02 0 0 1 0-1.44Z"/></g></svg></button>
+        <button id="search-submit" class="plain-btn search-submit" type="button">搜索</button>
       </label>
     </div>
     <div id="search-chips"></div>
@@ -142,7 +149,7 @@
   <div id="dock-stack">
     <div id="timeline" class="hidden">
       <span id="time-now">0:00</span>
-      <input id="seek" type="range" min="0" max="1" value="0" step="0.1" aria-label="播放进度">
+      <input id="seek" type="range" min="0" max="1" value="0" step="1" aria-label="播放进度">
       <span id="time-total">0:00</span>
     </div>
     <div id="dock" class="glass light">
@@ -159,14 +166,14 @@
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" class="mode-icon"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M16.72 3.22a.9.9 0 0 1 1.28 0l2.45 2.45a.9.9 0 0 1 0 1.28l-2.45 2.45a.9.9 0 1 1-1.28-1.28l.91-.91H8.25A3.25 3.25 0 0 0 5 10.46v1.29a.9.9 0 1 1-1.8 0v-1.29A5.05 5.05 0 0 1 8.25 5.4h9.38l-.91-.9a.9.9 0 0 1 0-1.28Zm3.18 8.13a.9.9 0 0 1 .9.9v1.29a5.05 5.05 0 0 1-5.05 5.06H6.37l.91.9a.9.9 0 1 1-1.28 1.28l-2.45-2.45a.9.9 0 0 1 0-1.28l2.45-2.45a.9.9 0 1 1 1.28 1.28l-.91.91h9.38A3.25 3.25 0 0 0 19 13.54v-1.29a.9.9 0 0 1 .9-.9Z"/></g></svg>
         </button>
         <button data-action="prev" class="dock-btn" aria-label="上一首">
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M5.75 5.25A1.25 1.25 0 0 1 7 6.5v11a1.25 1.25 0 1 1-2.5 0v-11a1.25 1.25 0 0 1 1.25-1.25Zm13.05.43v10.12c0 1.08-1.18 1.74-2.11 1.17l-8.22-5.06a1.38 1.38 0 0 1 0-2.34l8.22-5.06c.93-.57 2.11.09 2.11 1.17Z" transform="translate(0 1.25)"/></g></svg>
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M6 5.25A1.2 1.2 0 0 1 7.2 6.45V17.55A1.2 1.2 0 0 1 4.8 17.55V6.45A1.2 1.2 0 0 1 6 5.25ZM19.2 6.84V17.16C19.2 18.24 18.02 18.9 17.09 18.33L8.87 13.17A1.38 1.38 0 0 1 8.87 10.83L17.09 5.67C18.02 5.1 19.2 5.76 19.2 6.84Z"/></g></svg>
         </button>
         <button data-action="toggle" id="play-btn" class="dock-btn play-btn" aria-label="播放">
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" class="play-icon"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M7.35 4.86C7.35 3.63 8.7 2.88 9.76 3.52l10.02 6.08c1.01.61 1.01 2.09 0 2.7L9.76 18.38c-1.06.64-2.41-.11-2.41-1.34V4.86Z" transform="translate(0 1.05)"/></g></svg>
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" class="pause-icon"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M6.75 4.5A2.25 2.25 0 0 1 9 6.75v10.5a2.25 2.25 0 1 1-4.5 0V6.75A2.25 2.25 0 0 1 6.75 4.5Zm10.5 0a2.25 2.25 0 0 1 2.25 2.25v10.5a2.25 2.25 0 1 1-4.5 0V6.75a2.25 2.25 0 0 1 2.25-2.25Z"/></g></svg>
         </button>
         <button data-action="next" class="dock-btn" aria-label="下一首">
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M5.2 5.68c0-1.08 1.18-1.74 2.11-1.17l8.22 5.06a1.38 1.38 0 0 1 0 2.34l-8.22 5.06c-.93.57-2.11-.09-2.11-1.17V5.68Zm13.05-.43a1.25 1.25 0 0 1 1.25 1.25v11a1.25 1.25 0 1 1-2.5 0v-11a1.25 1.25 0 0 1 1.25-1.25Z" transform="translate(0 1.25)"/></g></svg>
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M4.8 6.84C4.8 5.76 5.98 5.1 6.91 5.67L15.13 10.83A1.38 1.38 0 0 1 15.13 13.17L6.91 18.33C5.98 18.9 4.8 18.24 4.8 17.16V6.84ZM18 5.25A1.2 1.2 0 0 1 19.2 6.45V17.55A1.2 1.2 0 0 1 16.8 17.55V6.45A1.2 1.2 0 0 1 18 5.25Z"/></g></svg>
         </button>
         <button data-action="queue" class="dock-btn" aria-label="播放队列">
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M16.25 3.6a.95.95 0 0 1 1.16-.92l3.1.78a.95.95 0 0 1 .72.92v1.65a.95.95 0 0 1-1.18.92l-1.9-.48v8.03a3.25 3.25 0 1 1-1.9-2.96V3.6ZM3.75 6.25a.95.95 0 0 1 .95-.95h7.6a.95.95 0 1 1 0 1.9H4.7a.95.95 0 0 1-.95-.95Zm0 5.25a.95.95 0 0 1 .95-.95h7.6a.95.95 0 1 1 0 1.9H4.7a.95.95 0 0 1-.95-.95Zm0 5.25a.95.95 0 0 1 .95-.95h5.1a.95.95 0 1 1 0 1.9H4.7a.95.95 0 0 1-.95-.95Z"/></g></svg>
@@ -175,6 +182,46 @@
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"><path d="M6.25 12a1.65 1.65 0 1 1-3.3 0 1.65 1.65 0 0 1 3.3 0Zm7.4 0a1.65 1.65 0 1 1-3.3 0 1.65 1.65 0 0 1 3.3 0Zm5.75 1.65a1.65 1.65 0 1 0 0-3.3 1.65 1.65 0 0 0 0 3.3Z"/></g></svg>
         </button>
       </div>
+    </div>
+  </div>
+
+  <div id="handoff-island-scrim" class="handoff-island-scrim" aria-hidden="true"></div>
+  <div id="handoff-island" class="handoff-island stage-0" role="region" aria-label="跨设备接续播放" aria-hidden="true">
+    <div class="hi-layer hi-compact">
+      <div class="hi-cover hi-cover-sm"><img class="hi-cover-img" alt=""><span class="hi-cover-fallback">♪</span></div>
+      <div class="hi-compact-copy">
+        <strong class="hi-song-title"></strong>
+        <span class="hi-peer-sub"></span>
+      </div>
+      <div class="hi-eq" aria-hidden="true"><i></i><i></i><i></i></div>
+      <span class="hi-multi-badge hidden"></span>
+    </div>
+    <div class="hi-layer hi-expanded">
+      <div class="hi-head">
+        <span class="hi-dot"></span>
+        <span class="hi-source-label"></span>
+        <button type="button" class="hi-close-x" aria-label="关闭">✕</button>
+      </div>
+      <div class="hi-device-tabs hidden" role="tablist" aria-label="选择接续设备"></div>
+      <div class="hi-card-mid">
+        <div class="hi-cover hi-cover-lg"><img class="hi-cover-img" alt=""><span class="hi-cover-fallback">♪</span></div>
+        <div class="hi-card-copy">
+          <strong class="hi-song-title"></strong>
+          <div class="hi-meta-row">
+            <span class="hi-singer"></span>
+            <span class="hi-time"></span>
+          </div>
+          <div class="hi-progress-track"><div class="hi-progress-fill"></div></div>
+        </div>
+      </div>
+      <div class="hi-actions">
+        <button type="button" class="hi-btn hi-btn-primary">接续播放</button>
+        <button type="button" class="hi-btn hi-btn-ghost">关闭</button>
+      </div>
+    </div>
+    <div class="hi-layer hi-success">
+      <span class="hi-check-badge">✓</span>
+      <span class="hi-success-text">已接续至本机播放</span>
     </div>
   </div>
 

@@ -17,13 +17,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -41,8 +42,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -98,7 +97,7 @@ fun CoverCard(
                 .border(0.75.dp, cardBorderBrush(), cardShape),
         ) {
             if (cover.isNotEmpty()) {
-                RemoteImage(cover, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                RemoteImage(cover, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop, sizePx = 360)
             } else {
                 val colors = gradFor(name)
                 Box(
@@ -168,24 +167,26 @@ private fun bannerItems(feed: HomeFeed?): List<FeedPlaylist> {
     return items
 }
 
+private val ORDERED_HOME_ANCHORS = arrayOf("banner", "forYou", "newSongs", "playlists", "charts", "hot", "category")
+
 /**
  * 首页：华为音乐样式的融合首屏（头图、猜你喜欢、新歌速递、推荐/排行/热门/分类、相似推荐）。
- * 板块顺序与鸿蒙 MineHome 完全一致，锚点与滚动坐标统一换算为 dp（对应鸿蒙 vp）。
+ * 全量使用虚拟化 LazyColumn，仅挂载可视区域内板块与歌曲行，滚动零全局测量与重组卡顿。
  */
 @Composable
 fun HomePage(
     vm: AppViewModel,
     contentTop: Float,
     wide: Boolean,
-    scroll: androidx.compose.foundation.ScrollState = rememberScrollState(),
+    listState: LazyListState = rememberLazyListState(),
     rubberTarget: androidx.compose.runtime.MutableFloatState? = null,
     rubberOffset: androidx.compose.runtime.State<Float>? = null,
-    onAnchorOffset: (String, Float) -> Unit,
     onScrollOffset: (Float, Boolean) -> Unit,
     onEdgeBottom: (Boolean) -> Unit,
 ) {
     val feed = vm.homeFeed
     val likedKeys = vm.likedKeys
+    val hiddenSections = vm.hiddenHomeSections
     val density = LocalDensity.current.density.coerceAtLeast(1f)
     var newSongsSort by rememberSaveable { mutableStateOf("added") }
     var newSongsManual by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
@@ -193,174 +194,236 @@ fun HomePage(
     var orderSongs by remember { mutableStateOf<List<Song>>(emptyList()) }
     androidx.activity.compose.BackHandler(enabled = orderOpen) { orderOpen = false }
 
-    LaunchedEffect(scroll, density) {
-        snapshotFlow {
-            if (vm.tab == "发现" && !vm.showPlayer && !vm.searchOpen && vm.feedSection.isEmpty())
-                Triple(scroll.value, scroll.maxValue, scroll.isScrollInProgress) else null
-        }.collect { state ->
-            val (value, max, moving) = state ?: return@collect
-            val offsetDp = value / density
-            vm.homeScrollOffsetDp = offsetDp
-            onScrollOffset(offsetDp, moving)
-            onEdgeBottom(max > 0 && value >= max - 2)
-            vm.updateChipAnchorFromScroll(offsetDp)
-        }
-    }
-
+    val banners = remember(feed) { bannerItems(feed) }
+    val hasVisibleChips = remember(hiddenSections) { HOME_CHIP_ITEMS.any { it.anchor !in hiddenSections } }
+    val forYouSongs = remember(feed) { feed?.forYou?.takeIf { it.isNotEmpty() } ?: feed?.similar.orEmpty() }
     val sortedNewSongs = remember(feed?.newSongs, newSongsSort, newSongsManual) {
         orderSongList(feed?.newSongs.orEmpty(), newSongsSort, newSongsManual)
     }
+    val topNewSongs = remember(sortedNewSongs) { sortedNewSongs.take(10) }
+    val visibleSections = remember(feed?.sections, hiddenSections) {
+        feed?.sections?.filter { it.id !in hiddenSections }.orEmpty()
+    }
+    val showSimilar = feed != null && feed.forYou.isNotEmpty() && feed.similar.isNotEmpty()
 
-    // 快捷胶囊点击 → 滚到对应板块（target 与停靠底边均为 dp，乘回 density 得 px）。
-    LaunchedEffect(vm.scrollRequest, density) {
+    val itemKeys = remember(feed, banners, hasVisibleChips, hiddenSections, forYouSongs, topNewSongs, visibleSections, showSimilar) {
+        buildList {
+            if (feed == null) add("loading")
+            if (banners.isNotEmpty()) add("banner")
+            if (feed != null && hasVisibleChips) add("chipsSlot")
+            if (feed != null && "forYou" !in hiddenSections && forYouSongs.isNotEmpty()) add("forYou")
+            if (feed != null && "newSongs" !in hiddenSections && topNewSongs.isNotEmpty()) {
+                add("newSongs")
+                topNewSongs.forEach { add("newSong:${it.key}") }
+            }
+            visibleSections.forEach { add(it.id) }
+            if (showSimilar) add("similar")
+        }
+    }
+
+    LaunchedEffect(listState, density, itemKeys, hiddenSections) {
+        snapshotFlow {
+            if (vm.tab == "发现" && !vm.showPlayer && !vm.searchOpen && vm.feedSection.isEmpty()) {
+                val layoutInfo = listState.layoutInfo
+                val firstIdx = listState.firstVisibleItemIndex
+                val firstOffset = listState.firstVisibleItemScrollOffset
+                val moving = listState.isScrollInProgress
+                val atBottom = !listState.canScrollForward && layoutInfo.totalItemsCount > 0
+                val offsetDp = if (firstIdx == 0) {
+                    firstOffset / density
+                } else {
+                    maxOf(60f, firstIdx * 220f + firstOffset / density)
+                }
+                val barLinePx = (vm.statusInset + 180f) * density
+                val beforePad = layoutInfo.beforeContentPadding
+                var active = "banner"
+                var lastVisible = ""
+                for (anchor in ORDERED_HOME_ANCHORS) {
+                    if (anchor != "banner" && anchor in hiddenSections) continue
+                    if (anchor != "banner") lastVisible = anchor
+                    val idx = itemKeys.indexOf(anchor)
+                    if (idx < 0) continue
+                    if (idx < firstIdx) {
+                        active = anchor
+                        continue
+                    }
+                    val info = layoutInfo.visibleItemsInfo.firstOrNull { it.key == anchor } ?: break
+                    if (beforePad + info.offset <= barLinePx) active = anchor else break
+                }
+                if (atBottom && lastVisible.isNotEmpty()) active = lastVisible
+                QuadrupleHomeScroll(offsetDp, moving, atBottom, active)
+            } else {
+                null
+            }
+        }.collect { state ->
+            if (state == null) return@collect
+            onScrollOffset(state.offsetDp, state.moving)
+            onEdgeBottom(state.atBottom)
+            vm.updateChipAnchorDirectly(state.activeAnchor)
+        }
+    }
+
+    val topPad = contentTop + 12f
+    // 快捷胶囊点击 → 滚到对应板块（支持未挂载底部板块一步直达）。
+    LaunchedEffect(vm.scrollRequest, density, itemKeys) {
         val anchor = vm.scrollRequest ?: return@LaunchedEffect
-        val targetDp = vm.anchorOffsets[anchor]
-        if (targetDp != null) {
-            val offsetPx = ((targetDp - (vm.statusInset + 128f)) * density).toInt().coerceAtLeast(0)
-            scroll.animateScrollTo(offsetPx)
+        if (anchor == "banner") {
+            listState.animateScrollToItem(0, 0)
+        } else {
+            val idx = itemKeys.indexOf(anchor)
+            if (idx >= 0) {
+                val scrollOffsetPx = ((topPad + 24f - (vm.statusInset + 128f)) * density).toInt()
+                listState.animateScrollToItem(idx, scrollOffsetPx)
+            }
         }
         vm.scrollRequest = null
     }
 
-    val topPad = contentTop + 12f
     Box(Modifier.fillMaxSize()) {
-        Column(
+        LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
-                .freeVerticalRubberBand(scroll, externalTarget = rubberTarget, externalOffset = rubberOffset)
-                .verticalScroll(scroll)
-                .padding(top = topPad.dp, bottom = 180.dp),
-            verticalArrangement = Arrangement.spacedBy(24.dp),
+                .freeVerticalRubberBand(listState, externalTarget = rubberTarget, externalOffset = rubberOffset),
+            contentPadding = PaddingValues(top = topPad.dp, bottom = 180.dp),
+            verticalArrangement = Arrangement.spacedBy(0.dp),
         ) {
             if (feed == null) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 140.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(modifier = Modifier.size(26.dp), color = ACCENT, strokeWidth = 2.5.dp)
-                            Text("正在载入首页内容…", fontSize = 14.sp, color = MUTED)
-                        }
-                    }
-                }
-            }
-            val banners = remember(feed) { bannerItems(feed) }
-            if (banners.isNotEmpty()) {
-                Box(Modifier.fillMaxWidth().onGloballyPositioned { onAnchorOffset("banner", topPad + it.positionInParent().y / density) }) {
-                    LazyRow(
-                        modifier = Modifier.fillMaxWidth().height(238.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        contentPadding = PaddingValues(horizontal = 20.dp),
+                item(key = "loading", contentType = "loading") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 140.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        itemsIndexed(banners, key = { idx, it -> "banner:${it.source}:${it.id}:$idx" }) { _, item ->
-                            HomeBannerCard(
-                                item = item,
-                                playing = vm.playing,
-                                isActive = vm.openedFeedSourceId == item.id || vm.openedPlaylist?.id == "feed-${item.id}",
-                                modifier = Modifier.width((vm.viewportWidth * 0.46f).dp),
-                                onOpen = { vm.openFeedPlaylist(item) },
-                                onPlay = { vm.playFeedFromHome(item) },
-                            )
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(modifier = Modifier.size(26.dp), color = ACCENT, strokeWidth = 2.5.dp)
+                                Text("正在载入首页内容…", fontSize = 14.sp, color = MUTED)
+                            }
                         }
                     }
                 }
             }
-            val hasVisibleChips = HOME_CHIP_ITEMS.any { it.anchor !in vm.hiddenHomeSections }
+            if (banners.isNotEmpty()) {
+                item(key = "banner", contentType = "banner_row") {
+                    Box(Modifier.fillMaxWidth().padding(bottom = 24.dp)) {
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth().height(238.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            contentPadding = PaddingValues(horizontal = 20.dp),
+                        ) {
+                            itemsIndexed(
+                                banners,
+                                key = { idx, it -> "banner:${it.source}:${it.id}:$idx" },
+                                contentType = { _, _ -> "home_banner" },
+                            ) { _, item ->
+                                HomeBannerCard(
+                                    item = item,
+                                    playing = vm.playing,
+                                    isActive = vm.openedFeedSourceId == item.id || vm.openedPlaylist?.id == "feed-${item.id}",
+                                    modifier = Modifier.width((vm.viewportWidth * 0.46f).dp),
+                                    onOpen = { vm.openFeedPlaylist(item) },
+                                    onPlay = { vm.playFeedFromHome(item) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             if (feed != null && hasVisibleChips) {
-                Spacer(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(40.dp)
-                        .onGloballyPositioned { onAnchorOffset("chipsSlot", topPad + it.positionInParent().y / density) },
-                )
-            }
-            val forYouSongs = feed?.forYou?.takeIf { it.isNotEmpty() } ?: feed?.similar.orEmpty()
-            if (feed != null && "forYou" !in vm.hiddenHomeSections && forYouSongs.isNotEmpty()) {
-                val forYouNote = if (feed.topArtists.isNotEmpty()) {
-                    "基于常听：${feed.topArtists.take(3).joinToString(" · ")}"
-                } else {
-                    "根据你的听歌口味推荐"
-                }
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onGloballyPositioned { onAnchorOffset("forYou", topPad + it.positionInParent().y / density) },
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    SectionTitle(
-                        title = "猜你喜欢",
-                        note = forYouNote,
-                        section = "forYou",
-                        onMore = { vm.openFeedSection("forYou") },
-                    )
-                    FeedSongCardRow(
-                        items = forYouSongs,
-                        likedKeys = likedKeys,
-                        onPlay = { vm.playSong(it, forYouSongs, preserveQueue = true) },
-                        onPlayNext = { vm.playNext(it) },
-                        onLike = { vm.like(it) },
-                        onAddToPlaylist = { vm.addToPlaylist(it) },
-                        onDownload = { vm.downloadSong(it) },
-                        onDislike = { vm.dislikeSong(it) },
-                        onBlockArtist = { vm.requestBlockArtistForSong(it) },
-                    )
+                item(key = "chipsSlot", contentType = "chips_slot") {
+                    Spacer(Modifier.fillMaxWidth().height(40.dp))
                 }
             }
-            if (feed != null && "newSongs" !in vm.hiddenHomeSections && feed.newSongs.isNotEmpty()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onGloballyPositioned { onAnchorOffset("newSongs", topPad + it.positionInParent().y / density) },
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    SectionTitle(
-                        title = "新歌速递",
-                        note = "四平台新声同步汇聚",
-                        section = "newSongs",
-                        onMore = { vm.openFeedSection("newSongs") },
-                    )
-                    SongListTools(
-                        countText = "${feed.newSongs.size} 首歌曲",
-                        modifier = Modifier.padding(horizontal = 20.dp),
-                        onPlayAll = {
-                            if (sortedNewSongs.isNotEmpty()) vm.playSong(sortedNewSongs.first(), sortedNewSongs)
-                        },
-                        onBatchCollect = { vm.openBatchCollectPicker(sortedNewSongs, "批量收藏 · 新歌速递") },
-                        wide = wide,
-                        onSort = { newSongsSort = it },
-                        onManual = {
-                            orderSongs = sortedNewSongs
-                            orderOpen = true
-                        },
-                    )
-                    Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        sortedNewSongs.take(10).forEach { song ->
-                            SongRow(
-                                song = song,
-                                active = vm.playing && vm.selected?.key == song.key,
-                                liked = song.key in likedKeys,
-                                wide = wide,
-                                onClick = { vm.playSong(song, sortedNewSongs, preserveQueue = true) },
-                                onLike = { vm.like(song) },
-                                onMore = { vm.addToPlaylist(song) },
-                                onDownload = { vm.downloadSong(song) },
-                                onPlayNext = { vm.playNext(song) },
-                                onDislike = { vm.dislikeSong(song) },
-                                onBlockArtist = { vm.requestBlockArtistForSong(song) },
-                            )
-                        }
+            if (feed != null && "forYou" !in hiddenSections && forYouSongs.isNotEmpty()) {
+                item(key = "forYou", contentType = "song_card_row") {
+                    val forYouNote = if (feed.topArtists.isNotEmpty()) {
+                        "基于常听：${feed.topArtists.take(3).joinToString(" · ")}"
+                    } else {
+                        "根据你的听歌口味推荐"
+                    }
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(top = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        SectionTitle(
+                            title = "猜你喜欢",
+                            note = forYouNote,
+                            section = "forYou",
+                            onMore = { vm.openFeedSection("forYou") },
+                        )
+                        FeedSongCardRow(
+                            items = forYouSongs,
+                            likedKeys = likedKeys,
+                            onPlay = { vm.playSong(it, forYouSongs, preserveQueue = true) },
+                            onPlayNext = { vm.playNext(it) },
+                            onLike = { vm.like(it) },
+                            onAddToPlaylist = { vm.addToPlaylist(it) },
+                            onDownload = { vm.downloadSong(it) },
+                            onDislike = { vm.dislikeSong(it) },
+                            onBlockArtist = { vm.requestBlockArtistForSong(it) },
+                        )
                     }
                 }
             }
-            if (!feed?.sections.isNullOrEmpty()) {
-                feed!!.sections.forEach { section ->
-                    if (section.id in vm.hiddenHomeSections) return@forEach
+            if (feed != null && "newSongs" !in hiddenSections && topNewSongs.isNotEmpty()) {
+                item(key = "newSongs", contentType = "new_songs_header") {
                     Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onGloballyPositioned { onAnchorOffset(section.id, topPad + it.positionInParent().y / density) },
+                        modifier = Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        SectionTitle(
+                            title = "新歌速递",
+                            note = "四平台新声同步汇聚",
+                            section = "newSongs",
+                            onMore = { vm.openFeedSection("newSongs") },
+                        )
+                        SongListTools(
+                            countText = "${feed.newSongs.size} 首歌曲",
+                            modifier = Modifier.padding(horizontal = 20.dp),
+                            onPlayAll = {
+                                if (sortedNewSongs.isNotEmpty()) vm.playSong(sortedNewSongs.first(), sortedNewSongs)
+                            },
+                            onBatchCollect = { vm.openBatchCollectPicker(sortedNewSongs, "批量收藏 · 新歌速递") },
+                            wide = wide,
+                            onSort = { newSongsSort = it },
+                            onManual = {
+                                orderSongs = sortedNewSongs
+                                orderOpen = true
+                            },
+                        )
+                    }
+                }
+                items(
+                    items = topNewSongs,
+                    key = { "newSong:${it.key}" },
+                    contentType = { "new_song_row" },
+                ) { song ->
+                    Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 1.dp)) {
+                        SongRow(
+                            song = song,
+                            active = vm.playing && vm.selected?.key == song.key,
+                            liked = song.key in likedKeys,
+                            wide = wide,
+                            onClick = { vm.playSong(song, sortedNewSongs, preserveQueue = true) },
+                            onLike = { vm.like(song) },
+                            onMore = { vm.addToPlaylist(song) },
+                            onDownload = { vm.downloadSong(song) },
+                            onPlayNext = { vm.playNext(song) },
+                            onDislike = { vm.dislikeSong(song) },
+                            onBlockArtist = { vm.requestBlockArtistForSong(song) },
+                        )
+                    }
+                }
+            }
+            if (visibleSections.isNotEmpty()) {
+                items(
+                    items = visibleSections,
+                    key = { it.id },
+                    contentType = { "playlist_section" },
+                ) { section ->
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(top = 24.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         if (section.kind == "playlist") {
@@ -383,30 +446,30 @@ fun HomePage(
                     }
                 }
             }
-            if (feed != null && feed.forYou.isNotEmpty() && feed.similar.isNotEmpty()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onGloballyPositioned { onAnchorOffset("similar", topPad + it.positionInParent().y / density) },
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    SectionTitle(
-                        title = "相似推荐",
-                        note = vm.selected?.singer?.takeIf { it.isNotEmpty() } ?: "继续发现",
-                        section = "similar",
-                        onMore = { vm.openFeedSection("similar") },
-                    )
-                    FeedSongCardRow(
-                        items = feed.similar,
-                        likedKeys = likedKeys,
-                        onPlay = { vm.playSong(it, feed.similar, preserveQueue = true) },
-                        onPlayNext = { vm.playNext(it) },
-                        onLike = { vm.like(it) },
-                        onAddToPlaylist = { vm.addToPlaylist(it) },
-                        onDownload = { vm.downloadSong(it) },
-                        onDislike = { vm.dislikeSong(it) },
-                        onBlockArtist = { vm.requestBlockArtistForSong(it) },
-                    )
+            if (showSimilar && feed != null) {
+                item(key = "similar", contentType = "song_card_row") {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(top = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        SectionTitle(
+                            title = "相似推荐",
+                            note = vm.selected?.singer?.takeIf { it.isNotEmpty() } ?: "继续发现",
+                            section = "similar",
+                            onMore = { vm.openFeedSection("similar") },
+                        )
+                        FeedSongCardRow(
+                            items = feed.similar,
+                            likedKeys = likedKeys,
+                            onPlay = { vm.playSong(it, feed.similar, preserveQueue = true) },
+                            onPlayNext = { vm.playNext(it) },
+                            onLike = { vm.like(it) },
+                            onAddToPlaylist = { vm.addToPlaylist(it) },
+                            onDownload = { vm.downloadSong(it) },
+                            onDislike = { vm.dislikeSong(it) },
+                            onBlockArtist = { vm.requestBlockArtistForSong(it) },
+                        )
+                    }
                 }
             }
         }
@@ -426,6 +489,13 @@ fun HomePage(
         }
     }
 }
+
+private data class QuadrupleHomeScroll(
+    val offsetDp: Float,
+    val moving: Boolean,
+    val atBottom: Boolean,
+    val activeAnchor: String,
+)
 
 @Composable
 private fun SectionTitle(
@@ -477,7 +547,7 @@ private fun HomeBannerCard(
                 .tapNoRipple(onOpen),
         ) {
             if (item.cover.isNotEmpty()) {
-                RemoteImage(item.cover, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                RemoteImage(item.cover, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop, sizePx = 540)
             } else {
                 Box(Modifier.fillMaxSize().background(Brush.linearGradient(gradFor(item.name))))
             }
@@ -541,7 +611,11 @@ private fun FeedPlaylistRow(items: List<FeedPlaylist>, onOpen: (FeedPlaylist) ->
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(horizontal = 20.dp),
     ) {
-        itemsIndexed(items, key = { idx, it -> "fpl:${it.source.orEmpty()}:${it.id}:$idx" }) { _, item ->
+        itemsIndexed(
+            items,
+            key = { idx, it -> "fpl:${it.source.orEmpty()}:${it.id}:$idx" },
+            contentType = { _, _ -> "feed_playlist_card" },
+        ) { _, item ->
             Column(
                 modifier = Modifier.width(148.dp).height(202.dp).tapNoRipple { onOpen(item) },
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -586,7 +660,11 @@ private fun FeedSongCardRow(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(horizontal = 20.dp),
     ) {
-        itemsIndexed(items, key = { idx, it -> "fsong:${it.source}:${it.id}:$idx" }) { _, song ->
+        itemsIndexed(
+            items,
+            key = { idx, it -> "fsong:${it.source}:${it.id}:$idx" },
+            contentType = { _, _ -> "feed_song_card" },
+        ) { _, song ->
             val liked = song.key in likedKeys
             val cardMenu = rememberGlassMenuTrigger {
                 buildList {

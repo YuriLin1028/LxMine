@@ -222,7 +222,7 @@ fun PillButton(
     ) {
         Box(
             modifier = Modifier
-                .fillMaxHeight()
+                .fillMaxSize()
                 .clickable(
                     interactionSource = interaction,
                     indication = null,
@@ -598,8 +598,9 @@ fun PlaylistEditDialog(
 
 private val PLATFORM_FILTER_OPTIONS = listOf(
     "all" to "智能推荐",
-    "wy" to "网易云",
+    "hw" to "华为音乐",
     "tx" to "QQ音乐",
+    "wy" to "网易云",
     "kg" to "酷狗",
     "kw" to "酷我",
 )
@@ -632,7 +633,7 @@ fun SwitchPlatformDialog(
     LaunchedEffect(target.song.key, selectedSource) {
         loading = true
         errorMsg = ""
-        val sources = if (selectedSource == "all") listOf("wy", "tx", "kg", "kw") else listOf(selectedSource)
+        val sources = if (selectedSource == "all") listOf("hw", "tx", "wy", "kg", "kw") else listOf(selectedSource)
         runCatching {
             vm.engine.platformCandidates(target.song, sources)
         }.onSuccess { items ->

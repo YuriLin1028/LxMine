@@ -806,16 +806,20 @@ function convertLines(data: StageMetadata): Line[] {
     if (rawWords.length > 1) {
       isWordByWord = true;
       words = rawWords.map((w, wi) => {
-        const wStart = Math.max(startSec, Number(w.timeMs ?? w.startTimeMs ?? line.timeMs) / 1000);
-        const wDur = Number(w.durationMs ?? 0) / 1000;
-        const wEnd = w.endTimeMs != null
-          ? Math.max(wStart + 0.04, Number(w.endTimeMs) / 1000)
+        const wAny = w as { timeMs?: number; startTimeMs?: number; startMs?: number; durationMs?: number; endTimeMs?: number; endMs?: number; text?: string };
+        const rawStartMs = wAny.timeMs ?? wAny.startTimeMs ?? wAny.startMs ?? line.timeMs;
+        const wStart = Math.max(startSec, Number(rawStartMs) / 1000);
+        const wDur = Number(wAny.durationMs ?? 0) / 1000;
+        const rawEndMs = wAny.endTimeMs ?? wAny.endMs;
+        const nextAny = wi + 1 < rawWords.length ? (rawWords[wi + 1] as { timeMs?: number; startTimeMs?: number; startMs?: number }) : null;
+        const wEnd = rawEndMs != null
+          ? Math.max(wStart + 0.02, Number(rawEndMs) / 1000)
           : wDur > 0
             ? wStart + wDur
-            : wi + 1 < rawWords.length
-              ? Math.max(wStart + 0.04, Number(rawWords[wi + 1].timeMs ?? rawWords[wi + 1].startTimeMs ?? line.timeMs) / 1000)
+            : nextAny
+              ? Math.max(wStart + 0.02, Number(nextAny.timeMs ?? nextAny.startTimeMs ?? nextAny.startMs ?? line.timeMs) / 1000)
               : endSec;
-        return { text: String(w.text || ''), startTime: wStart, endTime: Math.min(endSec, Math.max(wStart + 0.04, wEnd)) };
+        return { text: String(wAny.text || ''), startTime: wStart, endTime: Math.min(endSec, Math.max(wStart + 0.02, wEnd)) };
       });
     } else {
       // Synthesize smooth per-word timings matching LxMineLyrics (plain-stage & MineRadio)
@@ -857,11 +861,15 @@ function resolveCoverProxyUrl(raw?: string): string {
   try {
     const parsed = new URL(value, location.href);
     if (parsed.origin === location.origin) return parsed.href;
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'file:') {
+    const isLocalHttpServer = (location.protocol === 'http:' || location.protocol === 'https:')
+      && (location.hostname === '127.0.0.1' || location.hostname === 'localhost');
+    if (isLocalHttpServer && (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'file:')) {
       return `${location.origin}/api/cover?url=${encodeURIComponent(parsed.href)}`;
     }
-  } catch (_) {}
-  return value;
+    return parsed.href;
+  } catch (_) {
+    return value;
+  }
 }
 
 class ModeErrorBoundary extends Component<
@@ -975,27 +983,40 @@ let latestMeta: StageMetadata = {
 };
 let metaRevision = 0;
 let currentSongId = '';
-let lastLinesSig = '';
-let lastTransSig = '';
+let committedSongId = '';
+let committedLinesSig = '';
+let committedTransSig = '';
+
+function fnv1a(text: string, seed = 2166136261): number {
+  let h = seed >>> 0;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
 
 function linesSignature(lines?: StageLyricLine[]): string {
   if (!Array.isArray(lines) || !lines.length) return '0';
-  const first = lines[0];
-  const mid = lines[lines.length >> 1];
-  const last = lines[lines.length - 1];
-  return [
-    lines.length,
-    first?.timeMs ?? 0, first?.text ?? '', first?.words?.length ?? 0,
-    mid?.timeMs ?? 0, mid?.text ?? '', mid?.words?.length ?? 0,
-    last?.timeMs ?? 0, last?.text ?? '', last?.words?.length ?? 0,
-  ].join('|');
+  let hash = 2166136261;
+  let wordTimed = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    const wc = l?.words?.length ?? 0;
+    if (wc > 1) wordTimed += 1;
+    hash = fnv1a(`${l?.timeMs ?? 0}|${l?.text ?? ''}|${wc}|${l?.translation ?? ''}\n`, hash);
+  }
+  return `${lines.length}|${wordTimed}|${hash.toString(36)}`;
 }
 
 function transSignature(lines?: { timeMs: number; text: string }[]): string {
   if (!Array.isArray(lines) || !lines.length) return '0';
-  const first = lines[0];
-  const last = lines[lines.length - 1];
-  return `${lines.length}|${first?.timeMs ?? 0}|${first?.text ?? ''}|${last?.timeMs ?? 0}|${last?.text ?? ''}`;
+  let hash = 2166136261;
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i];
+    hash = fnv1a(`${t?.timeMs ?? 0}:${t?.text ?? ''}\n`, hash);
+  }
+  return `${lines.length}|${hash.toString(36)}`;
 }
 
 function applyWallpaperCssVars(data: { wallpaperBgOpacity?: number; wallpaperOverallOpacity?: number }): void {
@@ -1046,31 +1067,33 @@ window.lxmineStage = {
     applyWallpaperCssVars(data);
 
     // Preserve identical line/translation array references across non-lyric metadata updates
-    // (cover arrival, duration, audioUrl) so convertLines/Intl.Segmenter & visualizers don't rebuild.
-    let nextLines = data.lines;
-    if (data.lines !== undefined) {
-      const sig = linesSignature(data.lines);
-      if (!songChanged && sig === lastLinesSig && latestMeta.lines !== undefined) {
-        nextLines = latestMeta.lines;
-      } else {
-        lastLinesSig = sig;
-      }
-    }
-    let nextTrans = data.translationLines;
-    if (data.translationLines !== undefined) {
-      const tsig = transSignature(data.translationLines);
-      if (!songChanged && tsig === lastTransSig && latestMeta.translationLines !== undefined) {
-        nextTrans = latestMeta.translationLines;
-      } else {
-        lastTransSig = tsig;
-      }
-    }
+    // ONLY when compared against the ALREADY COMMITTED state — never against an in-flight async load!
+    const committedSongChanged = Boolean(nextId && nextId !== committedSongId);
+    const incomingLinesSig = data.lines !== undefined ? linesSignature(data.lines) : null;
+    const incomingTransSig = data.translationLines !== undefined ? transSignature(data.translationLines) : null;
 
     const nextModeRaw = data.mode || latestMeta.mode || 'folia-partita';
     const nextMode = resolveFoliaMode(nextModeRaw);
 
     const commit = () => {
       if (rev !== metaRevision) return;
+      let nextLines = data.lines;
+      if (data.lines !== undefined && incomingLinesSig !== null) {
+        if (!committedSongChanged && incomingLinesSig === committedLinesSig && Array.isArray(latestMeta.lines) && latestMeta.lines.length === data.lines.length) {
+          nextLines = latestMeta.lines;
+        } else {
+          committedLinesSig = incomingLinesSig;
+        }
+      }
+      let nextTrans = data.translationLines;
+      if (data.translationLines !== undefined && incomingTransSig !== null) {
+        if (!committedSongChanged && incomingTransSig === committedTransSig && Array.isArray(latestMeta.translationLines) && latestMeta.translationLines.length === data.translationLines.length) {
+          nextTrans = latestMeta.translationLines;
+        } else {
+          committedTransSig = incomingTransSig;
+        }
+      }
+      if (nextId) committedSongId = nextId;
       latestMeta = {
         ...latestMeta,
         ...data,
@@ -1419,6 +1442,9 @@ function FoliaStageApp() {
   useEffect(() => {
     setStageMeta = setMeta;
     setStageVisible = setVisible;
+    // Sync any metadata or visibility updates that arrived before React mounted this effect.
+    setMeta(latestMeta);
+    setVisible(stageVisible);
     notifyHost('ready');
     if (latestMeta.mode) signalVisualReadySoon();
     return () => {
@@ -1632,7 +1658,7 @@ function FoliaStageApp() {
     showText: true,
     songTitle: meta.name || '',
     songArtist: meta.singer || '',
-    coverUrl: mediaBgUrl || undefined,
+    coverUrl: coverUrl || undefined,
     seed,
     paused: stageHidden,
     staticMode: false,
@@ -1664,7 +1690,7 @@ function FoliaStageApp() {
     isDaylight,
     meta.name,
     meta.singer,
-    mediaBgUrl,
+    coverUrl,
     seed,
     stageHidden,
     userLyricScale,

@@ -1,11 +1,13 @@
 import http from '@ohos.net.http';
 import { Song } from '../model/Song';
 import { searchKuwo } from './KuwoApi';
+import { huaweiMusic } from './HuaweiMusicService';
+import { platformAccounts } from './PlatformAccountsService';
 
-// 鸿蒙端 LX 内置源搜索：酷我 / 酷狗 / 网易云 / QQ。
+// 鸿蒙端 LX 内置源搜索：酷我 / 酷狗 / 网易云 / QQ / 华为音乐（只读元数据）。
 // 只做搜索，播放地址仍然只由用户添加的自定义源提供。
 
-export type LxSearchSource = 'all' | 'kw' | 'kg' | 'wy' | 'tx';
+export type LxSearchSource = 'all' | 'kw' | 'kg' | 'wy' | 'tx' | 'hw';
 
 export interface LxSearchResult {
   items: Song[];
@@ -20,6 +22,7 @@ interface KgTransParam {
 
 interface KgItem {
   Audioid?: number;
+  MixSongID?: string | number;
   FileHash?: string;
   SongName?: string;
   SingerName?: string;
@@ -83,12 +86,24 @@ interface TxAlbum {
   pmid?: string;
 }
 
+interface TxFile {
+  media_mid?: string;
+}
+
 interface TxSong {
+  id?: number;
+  songid?: number;
   mid?: string;
+  songmid?: string;
+  strMediaMid?: string;
   name?: string;
+  songname?: string;
   interval?: number;
   singer?: TxSinger[];
   album?: TxAlbum;
+  albummid?: string;
+  albumname?: string;
+  file?: TxFile;
 }
 
 interface TxSongList {
@@ -98,6 +113,7 @@ interface TxSongList {
 
 interface TxData {
   song?: TxSongList;
+  lyric?: TxSongList;
 }
 
 interface TxResponse {
@@ -105,11 +121,42 @@ interface TxResponse {
   data?: TxData;
 }
 
+interface TxMusicuBody {
+  song?: TxSongList;
+  lyrics?: TxSongList;
+}
+
+interface TxMusicuMeta {
+  sum?: number;
+}
+
+interface TxMusicuData {
+  body?: TxMusicuBody;
+  meta?: TxMusicuMeta;
+}
+
+interface TxMusicuReq {
+  code?: number;
+  data?: TxMusicuData;
+}
+
+interface TxMusicuResponse {
+  req?: TxMusicuReq;
+}
+
+interface RankedSong {
+  song: Song;
+  score: number;
+}
+
 interface HttpHeaders {
   'content-type'?: string;
   'User-Agent'?: string;
   Referer?: string;
+  Cookie?: string;
 }
+
+const SEARCH_UA: string = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
 function buildKugouQualitys(entry: KgItem): string[] {
   const qualitys: string[] = ['128k'];
@@ -192,6 +239,9 @@ async function searchKugou(keyword: string, page: number, limit: number): Promis
       singer: formatSinger(entry.SingerName),
       albumName: decodeName(entry.AlbumName),
       albumId: entry.AlbumID ?? '',
+      mixSongId: entry.MixSongID !== undefined && entry.MixSongID !== null
+        ? String(entry.MixSongID)
+        : (entry.Audioid !== undefined && entry.Audioid !== null ? String(entry.Audioid) : ''),
       durationMs: Number.isFinite(duration) ? duration * 1000 : 0,
       qualitys: buildKugouQualitys(entry),
       coverUrl: image,
@@ -245,11 +295,209 @@ async function searchNetease(keyword: string, page: number, limit: number): Prom
   return { items, total: typeof total === 'number' ? total : items.length };
 }
 
-/** QQ 音乐：client_search_cp（new_json）。 */
+function parseJsonOrJsonp<T>(raw: string): T {
+  const trimmed = (raw || '').trim();
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  const jsonStr = (start >= 0 && end > start) ? trimmed.slice(start, end + 1) : trimmed;
+  return JSON.parse(jsonStr) as T;
+}
+
+function shouldAugmentLyricSearch(query: string): boolean {
+  const trimmed = (query || '').trim();
+  const compact = trimmed.replace(/[\s，。！？、,.!?'"“”‘’()（）\-—_]/g, '');
+  return compact.length >= 4 || trimmed.includes(' ');
+}
+
+function mergeAndRankWithLyrics(query: string, primary: Song[], lyricHits: Song[]): Song[] {
+  if (!lyricHits.length) return primary;
+  const qNorm = query.trim().toLowerCase().replace(/\s+/g, '');
+  const seen: Set<string> = new Set<string>();
+  const combined: RankedSong[] = [];
+  const scoreOf = (song: Song, fromLyric: boolean, idx: number): number => {
+    const n = (song.name || '').trim().toLowerCase().replace(/\s+/g, '');
+    const a = (song.singer || '').trim().toLowerCase().replace(/\s+/g, '');
+    let s = 0;
+    if (n === qNorm) s += 100;
+    else if (n.length > 0 && (n.includes(qNorm) || qNorm.includes(n))) s += 68;
+    if (a.length > 0 && qNorm.includes(a)) s += 26;
+    if (fromLyric) s += idx < 3 ? (76 - idx * 6) : 42;
+    return s - idx;
+  };
+  for (let i = 0; i < primary.length; i += 1) {
+    const song = primary[i];
+    const key = `${song.source}:${song.id}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      combined.push({ song, score: scoreOf(song, false, i) });
+    }
+  }
+  for (let i = 0; i < lyricHits.length; i += 1) {
+    const song = lyricHits[i];
+    const key = `${song.source}:${song.id}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      combined.push({ song, score: scoreOf(song, true, i) });
+    }
+  }
+  combined.sort((a: RankedSong, b: RankedSong) => b.score - a.score);
+  return combined.map((entry: RankedSong) => entry.song);
+}
+
+/** 网易云歌词搜歌（type=1006）：输入一句歌词也能精准找歌。 */
+async function searchNeteaseLyrics(keyword: string, page: number, limit: number): Promise<LxSearchResult> {
+  const body = `s=${encodeURIComponent(keyword)}&type=1006&offset=${(page - 1) * limit}&limit=${limit}&total=true`;
+  const headers: HttpHeaders = {
+    'content-type': 'application/x-www-form-urlencoded',
+    'User-Agent': SEARCH_UA,
+    Referer: 'https://music.163.com/',
+  };
+  const text = await requestText('https://music.163.com/api/cloudsearch/pc', http.RequestMethod.POST, body, headers);
+  const payload = parseJsonOrJsonp<WyResponse>(text);
+  const items: Song[] = [];
+  for (const song of payload.result?.songs ?? []) {
+    if (song.id === undefined) continue;
+    const singers: string[] = [];
+    const artistList = song.ar ?? song.artists ?? [];
+    for (const artist of artistList) {
+      if (artist.name) singers.push(artist.name);
+    }
+    const album = song.al ?? song.album;
+    items.push({
+      source: 'wy',
+      id: String(song.id),
+      name: decodeName(song.name),
+      singer: singers.join('、'),
+      albumName: decodeName(album?.name),
+      albumId: album && album.id !== undefined ? String(album.id) : '',
+      durationMs: song.dt ?? song.duration ?? 0,
+      qualitys: ['128k', '320k', 'flac'],
+      coverUrl: normalizeCoverUrl(album?.picUrl),
+    });
+  }
+  const total = payload.result?.songCount;
+  return { items, total: typeof total === 'number' ? total : items.length };
+}
+
+function mapQQSongs(list: TxSong[] | undefined): Song[] {
+  const items: Song[] = [];
+  for (const song of list ?? []) {
+    const mid = song.mid || song.songmid || '';
+    if (!mid) continue;
+    const singers: string[] = [];
+    for (const artist of song.singer ?? []) {
+      if (artist.name) singers.push(artist.name);
+    }
+    const albumMid = (song.album?.mid && song.album.mid.length > 0)
+      ? song.album.mid
+      : ((song.album?.pmid && song.album.pmid.length > 0) ? song.album.pmid : (song.albummid ?? ''));
+    const albumName = song.album?.name ?? song.albumname ?? '';
+    const mediaMid = song.file?.media_mid || song.strMediaMid || mid;
+    items.push({
+      source: 'tx',
+      id: mid,
+      name: decodeName(song.name ?? song.songname),
+      singer: singers.join('、'),
+      albumName: decodeName(albumName),
+      albumId: albumMid,
+      durationMs: (song.interval ?? 0) * 1000,
+      qualitys: ['128k', '320k', 'flac'],
+      coverUrl: albumMid.length > 0 ? `https://y.gtimg.cn/music/photo_new/T002R500x500M000${albumMid}.jpg` : '',
+      strMediaMid: mediaMid,
+      songId: song.id !== undefined ? String(song.id) : (song.songid !== undefined ? String(song.songid) : mid),
+    });
+  }
+  return items;
+}
+
+interface TxMusicuComm {
+  ct: string;
+  cv: string;
+  uin: string;
+}
+
+interface TxMusicuParam {
+  grp: number;
+  num_per_page: number;
+  page_num: number;
+  query: string;
+  search_type: number;
+}
+
+interface TxMusicuReqPayload {
+  method: string;
+  module: string;
+  param: TxMusicuParam;
+}
+
+interface TxMusicuBodyPayload {
+  comm: TxMusicuComm;
+  req: TxMusicuReqPayload;
+}
+
+async function searchQQMusicu(keyword: string, page: number, limit: number, searchType: number): Promise<LxSearchResult | null> {
+  const cookie = platformAccounts.getCookie('tx');
+  const headers: HttpHeaders = {
+    'content-type': 'application/json; charset=utf-8',
+    'User-Agent': SEARCH_UA,
+    Referer: 'https://y.qq.com/',
+  };
+  if (cookie) headers.Cookie = cookie;
+  const reqObj: TxMusicuBodyPayload = {
+    comm: { ct: '19', cv: '1859', uin: '0' },
+    req: {
+      method: 'DoSearchForQQMusicDesktop',
+      module: 'music.search.SearchCgiService',
+      param: { grp: 1, num_per_page: limit, page_num: page, query: keyword, search_type: searchType },
+    },
+  };
+  const body = JSON.stringify(reqObj);
+  const text = await requestText('https://u.y.qq.com/cgi-bin/musicu.fcg', http.RequestMethod.POST, body, headers);
+  const payload = parseJsonOrJsonp<TxMusicuResponse>(text);
+  const req = payload.req;
+  if (!req || req.code !== 0) return null;
+  const list = searchType === 7
+    ? (req.data?.body?.lyrics?.list ?? req.data?.body?.song?.list)
+    : req.data?.body?.song?.list;
+  const items = mapQQSongs(list);
+  const total = req.data?.meta?.sum;
+  return { items, total: typeof total === 'number' ? total : items.length };
+}
+
+/** QQ 音乐：优先 musicu.fcg 与 search_for_qq_cp，失败回退 shc/c.y client_search_cp（兼容 JSONP 去壳）。 */
 async function searchQQ(keyword: string, page: number, limit: number): Promise<LxSearchResult> {
+  const cookie = platformAccounts.getCookie('tx');
+  const headers: HttpHeaders = {
+    'User-Agent': SEARCH_UA,
+    Referer: 'https://y.qq.com/',
+  };
+  if (cookie) headers.Cookie = cookie;
+  const encoded = encodeURIComponent(keyword);
+
+  let musicu: LxSearchResult | null = null;
+  try {
+    musicu = await searchQQMusicu(keyword, page, limit, 0);
+  } catch (_) {}
+  if (musicu && musicu.items.length > 0) return musicu;
+
+  let legacy: LxSearchResult | null = null;
+  try {
+    const legacyUrl = `https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?g_tk=5381&uin=0&format=json&inCharset=utf-8&outCharset=utf-8&platform=h5&needNewCode=1&w=${encoded}&zhidaqu=1&catZhida=1&t=0&flag=1&ie=utf-8&sem=1&aggr=0&perpage=${limit}&n=${limit}&p=${page}&new_json=1`;
+    const text = await requestText(legacyUrl, http.RequestMethod.GET, '', headers);
+    const payload = parseJsonOrJsonp<TxResponse>(text);
+    if (payload.code === 0) {
+      const items = mapQQSongs(payload.data?.song?.list);
+      const total = payload.data?.song?.totalnum;
+      legacy = { items, total: typeof total === 'number' ? total : items.length };
+    }
+  } catch (_) {}
+  if (legacy && legacy.items.length > 0) return legacy;
+
   const params = [
-    `w=${encodeURIComponent(keyword)}`,
+    `w=${encoded}`,
     'format=json',
+    'outCharset=utf-8',
+    'inCharset=utf8',
     `n=${limit}`,
     `p=${page}`,
     'new_json=1',
@@ -260,38 +508,57 @@ async function searchQQ(keyword: string, page: number, limit: number): Promise<L
     'flag_qc=0',
     'g_tk=5381',
   ].join('&');
-  const headers: HttpHeaders = {
-    'User-Agent': 'Mozilla/5.0 LxMine/0.1',
-    Referer: 'https://y.qq.com/',
-  };
-  const text = await requestText(`https://c.y.qq.com/soso/fcgi-bin/client_search_cp?${params}`, http.RequestMethod.GET, '', headers);
-  const payload = JSON.parse(text) as TxResponse;
-  if (payload.code !== 0) throw new Error('QQ 搜索失败');
-  const items: Song[] = [];
-  for (const song of payload.data?.song?.list ?? []) {
-    if (!song.mid) continue;
-    const singers: string[] = [];
-    for (const artist of song.singer ?? []) {
-      if (artist.name) singers.push(artist.name);
-    }
-    const albumMid = (song.album?.mid && song.album.mid.length > 0) ? song.album.mid : (song.album?.pmid ?? '');
-    items.push({
-      source: 'tx',
-      id: song.mid,
-      name: decodeName(song.name),
-      singer: singers.join('、'),
-      albumName: decodeName(song.album?.name),
-      albumId: albumMid,
-      durationMs: (song.interval ?? 0) * 1000,
-      qualitys: ['128k', '320k'],
-      coverUrl: albumMid.length > 0 ? `https://y.gtimg.cn/music/photo_new/T002R500x500M000${albumMid}.jpg` : '',
-    });
+  let cpHit: LxSearchResult | null = null;
+  const cpHosts: string[] = ['https://shc.y.qq.com', 'https://c.y.qq.com'];
+  for (let i = 0; i < cpHosts.length; i += 1) {
+    try {
+      const text = await requestText(`${cpHosts[i]}/soso/fcgi-bin/client_search_cp?${params}`, http.RequestMethod.GET, '', headers);
+      const payload = parseJsonOrJsonp<TxResponse>(text);
+      if (payload.code === 0) {
+        const items = mapQQSongs(payload.data?.song?.list);
+        const total = payload.data?.song?.totalnum;
+        const hit: LxSearchResult = { items, total: typeof total === 'number' ? total : items.length };
+        if (items.length > 0) return hit;
+        if (!cpHit) cpHit = hit;
+      }
+    } catch (_) {}
   }
-  const total = payload.data?.song?.totalnum;
-  return { items, total: typeof total === 'number' ? total : items.length };
+
+  if (musicu) return musicu;
+  if (legacy) return legacy;
+  if (cpHit) return cpHit;
+  throw new Error('QQ 音乐搜索暂时不可用');
 }
 
-/** 统一入口：按平台分发。 */
+async function searchQQLyrics(keyword: string, page: number, limit: number): Promise<LxSearchResult> {
+  try {
+    const musicu = await searchQQMusicu(keyword, page, limit, 7);
+    if (musicu && musicu.items.length > 0) return musicu;
+  } catch (_) {}
+  const cookie = platformAccounts.getCookie('tx');
+  const headers: HttpHeaders = {
+    'User-Agent': SEARCH_UA,
+    Referer: 'https://y.qq.com/',
+  };
+  if (cookie) headers.Cookie = cookie;
+  const encoded = encodeURIComponent(keyword);
+  const cpHosts: string[] = ['https://shc.y.qq.com', 'https://c.y.qq.com'];
+  for (let i = 0; i < cpHosts.length; i += 1) {
+    try {
+      const url = `${cpHosts[i]}/soso/fcgi-bin/client_search_cp?w=${encoded}&format=json&outCharset=utf-8&inCharset=utf8&n=${limit}&p=${page}&new_json=1&cr=1&t=7&aggr=1&g_tk=5381`;
+      const text = await requestText(url, http.RequestMethod.GET, '', headers);
+      const payload = parseJsonOrJsonp<TxResponse>(text);
+      if (payload.code === 0) {
+        const items = mapQQSongs(payload.data?.lyric?.list);
+        const total = payload.data?.lyric?.totalnum;
+        if (items.length > 0) return { items, total: typeof total === 'number' ? total : items.length };
+      }
+    } catch (_) {}
+  }
+  return { items: [], total: 0 };
+}
+
+/** 统一入口：按平台分发，首页搜索自动融合歌词搜歌提升精准度。 */
 export async function searchLx(
   source: LxSearchSource,
   keyword: string,
@@ -300,8 +567,9 @@ export async function searchLx(
 ): Promise<LxSearchResult> {
   const query = keyword.trim();
   if (!query) return { items: [], total: 0 };
+  const wantLyric = page === 1 && shouldAugmentLyricSearch(query);
   if (source === 'all') {
-    const sources: LxSearchSource[] = ['kw', 'kg', 'wy', 'tx'];
+    const sources: LxSearchSource[] = huaweiMusic.isDigestConfigured() ? ['kw', 'kg', 'wy', 'tx', 'hw'] : ['kw', 'kg', 'wy', 'tx'];
     const pages = await Promise.allSettled(sources.map((platform: LxSearchSource) => searchLx(platform, query, page, limit)));
     const items: Song[] = []; let total = 0; let failed = 0;
     const fulfilled: LxSearchResult[] = [];
@@ -316,10 +584,30 @@ export async function searchLx(
   switch (source) {
     case 'kg':
       return searchKugou(query, page, limit);
-    case 'wy':
-      return searchNetease(query, page, limit);
-    case 'tx':
-      return searchQQ(query, page, limit);
+    case 'wy': {
+      const settled = await Promise.allSettled([
+        searchNetease(query, page, limit),
+        wantLyric ? searchNeteaseLyrics(query, 1, Math.min(limit, 12)) : Promise.resolve({ items: [], total: 0 } as LxSearchResult),
+      ]);
+      const base = settled[0].status === 'fulfilled' ? settled[0].value : null;
+      const lyric = settled[1].status === 'fulfilled' ? settled[1].value : null;
+      if (!base && !lyric) throw new Error('网易云音乐搜索暂时不可用');
+      const merged = mergeAndRankWithLyrics(query, base?.items ?? [], lyric?.items ?? []);
+      return { items: merged, total: Math.max(base?.total ?? 0, merged.length) };
+    }
+    case 'tx': {
+      const settled = await Promise.allSettled([
+        searchQQ(query, page, limit),
+        wantLyric ? searchQQLyrics(query, 1, Math.min(limit, 12)) : Promise.resolve({ items: [], total: 0 } as LxSearchResult),
+      ]);
+      const base = settled[0].status === 'fulfilled' ? settled[0].value : null;
+      const lyric = settled[1].status === 'fulfilled' ? settled[1].value : null;
+      if (!base && !lyric) throw new Error('QQ 音乐搜索暂时不可用');
+      const merged = mergeAndRankWithLyrics(query, base?.items ?? [], lyric?.items ?? []);
+      return { items: merged, total: Math.max(base?.total ?? 0, merged.length) };
+    }
+    case 'hw':
+      return huaweiMusic.searchSongs(query, page, limit);
     default:
       return searchKuwo(query, page, limit);
   }
@@ -332,7 +620,9 @@ export async function searchAllLx(
   onProgress: (items: Song[], total: number) => void = () => {},
   cancelled: () => boolean = () => false
 ): Promise<LxSearchResult> {
-  const sources: LxSearchSource[] = source === 'all' ? ['kw', 'kg', 'wy', 'tx'] : [source];
+  const sources: LxSearchSource[] = source === 'all'
+    ? (huaweiMusic.isDigestConfigured() ? ['kw', 'kg', 'wy', 'tx', 'hw'] : ['kw', 'kg', 'wy', 'tx'])
+    : [source];
   const items: Song[] = [];
   const totals: number[] = sources.map(() => 0);
   const pending = await Promise.allSettled(sources.map(async (platform: LxSearchSource, index: number) => {

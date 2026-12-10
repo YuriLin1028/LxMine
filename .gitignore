@@ -28,6 +28,7 @@ apps/harmony/.hvigor/
 apps/harmony/.idea/
 apps/harmony/build/
 apps/harmony/entry/build/
+apps/harmony/entry/.cxx/
 apps/harmony/oh_modules/
 apps/harmony/**/oh_modules/
 apps/harmony/local.properties
@@ -58,6 +59,12 @@ apps/harmony/entry/src/main/resources/rawfile/mine-stage/
 /音源/
 /apps/desktop/desktop/lx-sources-default.json
 /apps/harmony/entry/src/main/resources/rawfile/sources/
+.huawei-music-credentials.json
+.huawei-music-session.json
+**/.huawei-music-credentials.json
+**/.huawei-music-session.json
+.lxmine-platform-accounts.json
+**/.lxmine-platform-accounts.json
 
 # signing material and machine-local DevEco configuration
 /apps/harmony-hicar-sign/

@@ -57,15 +57,15 @@ function validateResult(action, response, source) {
       if (!response || typeof response !== 'object' || typeof response.lyric !== 'string') {
         throw new Error('Invalid lyric response');
       }
-      if (response.lyric.length > 51200) throw new Error('Invalid lyric response');
+      if (response.lyric.length > 131072) throw new Error('Invalid lyric response');
       return {
         source,
         action,
         data: {
           lyric: response.lyric,
-          tlyric: typeof response.tlyric === 'string' && response.tlyric.length < 5120 ? response.tlyric : null,
-          rlyric: typeof response.rlyric === 'string' && response.rlyric.length < 5120 ? response.rlyric : null,
-          lxlyric: typeof response.lxlyric === 'string' && response.lxlyric.length < 8192 ? response.lxlyric : null,
+          tlyric: typeof response.tlyric === 'string' && response.tlyric.length < 131072 ? response.tlyric : null,
+          rlyric: typeof response.rlyric === 'string' && response.rlyric.length < 131072 ? response.rlyric : null,
+          lxlyric: typeof response.lxlyric === 'string' && response.lxlyric.length < 262144 ? response.lxlyric : null,
         },
       };
     case 'pic':

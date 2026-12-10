@@ -12,7 +12,7 @@ LxMine 以 [Mineradio](#上游与致谢) 2.2.0 的沉浸视觉与桌面体验为
 [LX Music](#上游与致谢) 的自定义音源协议与音乐资料库能力，统一 PC 与鸿蒙端的首页、
 歌单、搜索、本地音乐与播放详情体验，并提供 Android 原生客户端。
 
-当前版本 **1.3.4**（2026-11-30），安装包见 [Releases](https://github.com/YuriLin1028/LxMine/releases/latest)。
+当前版本 **1.4.0**（2026-12-10），安装包见 [Releases](https://github.com/YuriLin1028/LxMine/releases/latest)。
 版本内容见 [RELEASE_NOTES](docs/RELEASE_NOTES.md)，构建与发布记录见 [RELEASE](docs/RELEASE.md)。
 
 ## 界面预览
@@ -35,9 +35,11 @@ LxMine 以 [Mineradio](#上游与致谢) 2.2.0 的沉浸视觉与桌面体验为
 | --- | --- | --- | --- |
 | [LX Music（洛雪音乐助手）](https://github.com/lyswhut/lx-music-desktop) | lyswhut 及贡献者 | Apache-2.0（附附加条款） | 自定义音源协议、公开搜索、歌曲元数据、歌词与歌单互换 |
 | [Mineradio](https://github.com/XxHuberrr/Mineradio-paused) | XxHuberrr | GPL-3.0-only | 桌面端基座：沉浸视觉、歌词舞台、3D 歌单架、电影镜头系统 |
+| [沐语音乐](https://wutuapp.com) | 抖音@借忧杂货铺 | 参考致谢 | 本次 v1.4.0 华为音乐登录方法参考来源 |
 
 - LX Music 仓库：<https://github.com/lyswhut/lx-music-desktop>
 - Mineradio 仓库：<https://github.com/XxHuberrr/Mineradio-paused>（原 `XxHuberrr/Mineradio` 重定向至此）
+- 沐语音乐官网：<https://wutuapp.com>（本次华为音乐登录方法来自于**沐语音乐**，特别感谢作者 **抖音@借忧杂货铺**）
 - 固定版本、提交号与修改边界见 [docs/UPSTREAM.md](docs/UPSTREAM.md)；完整声明见 [NOTICE.md](NOTICE.md)。
 
 LxMine 不是 LX Music 或 Mineradio 的官方版本，与两位作者无隶属或背书关系。
@@ -45,9 +47,11 @@ LxMine 不是 LX Music 或 Mineradio 的官方版本，与两位作者无隶属�
 
 ## 功能
 
+- **五平台官方账号中心与双向同步**：支持华为音乐、QQ 音乐、网易云音乐、酷狗音乐、酷我音乐内置网页/Cookie 本机登录，识别真实会员权益并双向同步收藏、自建与收藏歌单、最近播放；支持会员优先播放并与用户导入的第三方音源并发竞速兜底，音质列表按生效平台严格隔离。
+- **跨设备局域网接续灵动岛**：同局域网设备播放或暂停时，自动围绕手机前摄挖孔或平板/PC 顶部中央弹出 Q 弹一镜到底灵动岛，支持多设备切换与一键接续播放，并在「外观与背景」提供缩小态位置、长度、宽度实时校准。
 - **四平台融合首页**：每日三十首、跨平台榜单概念合并、分类板块、快捷胶囊。
-- **统一歌曲列表**：每个列表都有播放全部、排列（拖动式手动排序）与列表内搜索。
-- **歌单库**：时刻相册式随机拼贴封面。
+- **统一歌曲列表与两步「添加到歌单」**：常规歌曲行四项常用按钮（下载 / 喜欢 / 下一首播放 / 添加到歌单）直出不折叠；「添加到歌单」采用先选平台再选非收藏歌单的两步独立页。
+- **歌单库**：顶部六平台筛选栏，默认常规列表视图并可随时切换时刻相册式随机拼贴与自定义卡片 DIY。
 - **本地音乐**：目录扫描、元数据与内嵌封面读取、歌词解析、下载收纳。
 - **PC 沉浸光感**：指针追光、系统材质、锚点弹窗、无边框窗口 chrome 与按压反馈。
 - **鸿蒙原生端**：ArkTS / ArkUI 导航与播控，应用接续、局域网同步、横屏沉浸。
@@ -60,20 +64,20 @@ LxMine 不是 LX Music 或 Mineradio 的官方版本，与两位作者无隶属�
 ### Windows
 
 从 [Releases](https://github.com/YuriLin1028/LxMine/releases/latest) 下载
-`LxMine-1.3.4-Setup.exe` 安装，或下载 `LxMine-1.3.4-Portable.exe` 运行。
+`LxMine-1.4.0-Setup.exe` 安装，或下载 `LxMine-1.4.0-Portable.exe` 运行。
 安装包没有商业代码签名，SmartScreen 可能提示
 “未知发布者”，选择“更多信息 → 仍要运行”即可。
 
 ### Android
 
-从 Releases 下载 `LxMine-1.3.4-Android.apk` 安装，最低支持 Android 8.0。
+从 Releases 下载 `LxMine-1.4.0-Android.apk` 安装，最低支持 Android 8.0。
 Android 13 及以上提供液态玻璃与水球导航交互，Android 12 及以下适配普通点击反馈。
 首次使用可在「设置 → 音源」多选导入自行获得的 JS/TXT 脚本。
 
 ### HarmonyOS（未签名 HAP）
 
-从 Releases 下载 `LxMine-1.3.4-HiCar-unsigned.hap`，`bundleName` 为
-`cn.migu.music`，支持 phone / tablet / car，versionName 1.3.4。
+从 Releases 下载 `LxMine-1.4.0-HiCar-unsigned.hap`，`bundleName` 为
+`cn.migu.music`，支持 phone / tablet / car，versionName 1.4.0。
 
 未签名 HAP **不能直接安装**，需要先完成签名：
 
@@ -91,26 +95,24 @@ Android 13 及以上提供液态玻璃与水球导航交互，Android 12 及以�
 
 ### HarmonyOS（应用市场邀请测试）
 
-[**加入 LxMine 1.3.4 邀请测试**](https://appgallery.huawei.com/link/invite-test-wap?taskId=8ea072f9b34bcb57df196ca1059968a1&invitationCode=1Klp9jEJXOp)
+[**加入 LxMine 1.4.0 邀请测试**](https://appgallery.huawei.com/apptest/join/e3e4c678d4d3a4fb0a895b5f525717f3)
 
 使用鸿蒙系统自带浏览器打开完整链接，点击「开始测试」，首次参与时点击「同意」加入
-测试群组，然后点击「安装」。1.3.4 沿用同一测试群组，已有用户可从应用市场「应用尝鲜」
-查看可用版本并更新。转发时请保留完整的
-`&invitationCode=1Klp9jEJXOp` 参数。
+测试群组，然后点击「安装」。1.4.0 沿用同一测试群组（`好友测试`），已有用户可直接从应用市场「应用尝鲜」
+查看可用版本并一键更新。
 
 在微信、QQ、抖音等应用中收到链接时，请复制下面的完整网址到手机系统自带浏览器的地址栏，
 再点击网页里的「开始测试」。
 
 ```text
-https://appgallery.huawei.com/link/invite-test-wap?taskId=8ea072f9b34bcb57df196ca1059968a1&invitationCode=1Klp9jEJXOp
+https://appgallery.huawei.com/apptest/join/e3e4c678d4d3a4fb0a895b5f525717f3
 ```
 
 当前测试包最低兼容 API 26.0.0，支持手机、平板和 PC/2in1，包名为 `com.lxmine.player`。
 邀请测试版无内置音源，音源由用户自行导入，HiCar 入口已隐藏。车机兼容包
 （`cn.migu.music`）通过上方的未签名 HAP 安装方式分发。
 
-邀请名额上限为 **10000 人**，邀请码有效至 **2026-12-16 12:46（北京时间）**。
-本轮测试至 **2027-02-28 00:00（北京时间）**。
+邀请名额上限为 **10000 人**，本轮测试至 **2027-03-09 00:00（北京时间）**。
 
 出包与 AGC 操作见 [docs/INVITE_TEST.md](docs/INVITE_TEST.md)，命令为
 `npm run build:store`。

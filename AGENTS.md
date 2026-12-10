@@ -1,7 +1,7 @@
 # LxMine 项目开发、架构与发布总规矩（全端铁律）
 
-> 沉淀自 LxMine 从 `v0.1.0` 至 `v1.3.0` 全历程的架构定案与踩坑经验。  
-> **所有在本仓库工作的 Agent、子 Agent 与协作者必须无条件遵守以下十条铁律，违者视为验收失败。**
+> 沉淀自 LxMine 从 `v0.1.0` 至 `v1.4.0` 全历程的架构定案与踩坑经验。  
+> **所有在本仓库工作的 Agent、子 Agent 与协作者必须无条件遵守以下十二条铁律，违者视为验收失败。**
 
 ---
 
@@ -47,7 +47,7 @@
 - **严禁擅自改版或私加 UI 元素**：以鸿蒙端及 `docs/MOBILE_PC_PARITY.md` 为唯一视觉基准，严禁在任意端私自增加额外按钮、标题下多余卡片、重复顶栏管理球或不一致的列表/横滑卡片样式：
   - 全场景歌曲列表统一复用唯一 `SongRow` / `songRow` 与 `SongListTools` / `createListBar`（禁止自造第二套歌曲行或列表工具条，来源标注统一使用封面右上角平台角标，禁止文字平台小胶囊）；
   - 二级及以下页面顶栏统一 `PageHeader`（38vp 材质球 / 28sp 标题 / 12sp 副标题，视觉球顶 `statusInset + 6vp`；歌单库首页操作球严禁泄漏到任何二级页）；
-  - 曲库统一为单次持久化随机种子的时刻相册式 Bento 拼贴（右上角提供「随机排列」刷新球重排种子，启动期不反复洗牌）。
+  - 曲库顶部提供与首页胶囊一致的 6 平台筛选栏（`LM` / `华为音乐` / `QQ 音乐` / `网易云` / `酷狗` / `酷我`），**默认以常规列表形式展示**，并支持自由切换为单次持久化随机种子的时刻相册式 Bento 拼贴（右上角提供「随机排列」与视图切换）。
 
 ---
 
@@ -107,11 +107,15 @@
 
 ---
 
-## 铁律八：零内置音源、无账号合规与隐私红线
+## 铁律八：华为音乐与多平台账号接入、零内置第三方音源与隐私红线
 
-- **绝对禁止预置音源**：所有对外分发包（Store `.app`、HiCar `.hap`、Android `.apk`、Windows 安装/便携包及后续苹果端 `.ipa` / `.dmg`）**严禁打包任何音源脚本或种子文件**（`sources/`、`dev-source.js`、`lx-sources-default.json`、`private-test-sources.json`）。每次打包完成后必须执行压缩包资产审计，确认 **`BadSources = 0`**。
+- **华为音乐 2.0.13 直连与五平台账号会员优先竞速及双向同步**：
+  - 全端统一提供「音乐平台账号」中心，按固定顺序排列五平台：**华为音乐 → QQ 音乐 → 网易云音乐 → 酷狗音乐 → 酷我音乐**（全平台采用官方内置网页登录 + Cookie 兜底，已彻底移除失效的网易云扫码登录）。
+  - **华为音乐**采用 `client_id=101444301` 内置网页直连 HMS OAuth（拦截 `hms://redirect_url`）+ 无引号 baseline Digest + 完整读写与官方播放接口；全部五平台均支持「登录后自动同步会员与歌单」、独立 4 项「曲库同步选项」（收藏歌曲 / 自建与收藏歌单 / 最近播放 / 登录后自动同步）、全局「合并各平台我的收藏 / 最近播放」开关、分开收藏时的多平台「选择收藏位置」弹窗，以及收藏/歌单增删改的全端云端双向同步。
+  - 按「**会员账号优先 + 无会员/受限时与已导入音源并发竞速无缝切换**」策略播放；严禁逆向第三方应用、硬编码/泄露私钥、伪造会员状态或解密受保护音频流；登录凭证与同步数据仅保存在本机，不自建第三方自有账号体系。
+- **严禁预置第三方非官方音源脚本**：所有对外分发包（Store `.app`、HiCar `.hap`、Android `.apk`、Windows 安装/便携包及后续苹果端 `.ipa` / `.dmg`）**严禁打包任何第三方音源脚本或种子文件**（`sources/`、`dev-source.js`、`lx-sources-default.json`、`private-test-sources.json`）。每次打包完成后必须执行压缩包资产审计，确认 **`BadSources = 0`**。
   - 仅个人私测包允许显式指定 `-Plxmine.privateTestSources=<本机快照>` 注入，且绝不覆盖用户已有/已删源，严禁流入任何对外产物。
-- **无账号与零追踪**：全端不设登录/账号体系，不集成任何统计、广告或第三方崩溃上报 SDK，歌单/音源/设置仅存本机或局域网点对点直连同步。
+- **零追踪与隐私保护**：全端不集成任何统计、广告或第三方崩溃上报 SDK，除用户主动授权的音乐平台本机会话外，歌单/音源/设置仅存本机或局域网点对点直连同步。
 - **鸿蒙 Store 审核红线**：`com.lxmine.player` Store `.app` 包必须按 `buildMode=release`、`debug=false` 构建签名，设备类型仅限 `["phone","tablet","2in1"]`，自动剥离 `car` 与 `ACCESS_CAR_DISTRIBUTED_ENGINE` 权限，并隐藏全部车机 HiCar 入口与连接通知。
 
 ---
@@ -131,3 +135,41 @@
 
 - 每次打包与本地验证完成后，**必须及时清理所有临时构建目录**（`apps/android/build`、`apps/android/app/build`、`apps/desktop/dist`、`apps/harmony/build`、`apps/harmony/entry/build` 等），保持仓库干净。
 - 严禁污染或删除只读基线目录与回归证据；后续新增或变更任何跨端重要约定，必须同步更新本文件（`AGENTS.md`）与 [docs/MOBILE_PC_PARITY.md](docs/MOBILE_PC_PARITY.md)。
+
+---
+
+## 铁律十一：全端按钮沉浸材质统一与页面/步骤切换动画铁律
+
+- **返回键与圆球操作按钮强制复用同一沉浸光感材质实现，严禁手搓平底/文字返回键**：
+  - **HarmonyOS**：所有二级页、浮层与多步骤独立页（含 `PageHeader`、`AddToPlaylistSheet`、评论页、板块详情、设置子页等）的返回按钮必须直接复用 `MaterialBall({ icon: $r('app.media.ic_back'), diameter: 38, symbol: true, ... })`（自带 `Navigation` 标题宿主 + 16vp 材质上伸空间，承载容器须设 `.clip(false)` 避免裁切光感）；独立页右上角「关闭 / 完成」统一使用 `ButtonStyleMode.TEXTUAL` + `uiMaterial.Material.empty` + `.attributeModifier(musicButtonPress)`；所有可点按钮统一具备按压缩放反馈。
+  - **Android**：所有二级页与多步骤独立页返回按钮必须直接复用 `MaterialIconButton(icon = "ic_back.svg", diameter = 38.dp, ...)`（与 `PageHeader` / `AppHeader` 同源液态玻璃与 1.03× 按压形变），配合 `AnimatedVisibility` 弹簧显隐；严禁使用扁平 `Box` + `Text("‹ 返回")` 替代；独立页右上角文字按钮统一使用 `SheetHeaderTextAction`，列表/卡片可点控件统一挂 `.pressDeform()`。
+  - **Windows**：所有返回按钮与顶栏圆球必须直接复用 `iconButton('back', ...)`（`<button class="icon-btn glass light">` + `ic_back` SVG），享受 `material.js` 动态指针光感折射及与 `#back-btn` 同款的 `.back-off` 弹簧展开/收拢，并在显隐后调用 `window.LxGlass?.refresh?.()` 刷新光学表面；严禁手搓普通文字返回按钮。
+  - **后续 Apple 端（iOS / iPadOS / macOS）**：全部返回键与圆球动作统一使用苹果原生 Liquid Glass 圆形导航控件，严禁混用无材质文字按钮。
+- **全应用页面、子页、页签与多步骤独立页切换必须平滑过渡，严禁生硬瞬切**：
+  - **一级 Tab 切换**：统一使用轻位移 + 淡入淡出弹簧过渡（HarmonyOS `TransitionEffect.OPACITY + translate({ y: 16..18 })`；Android `AnimatedContent` 纵向弹簧 + 淡入淡出；Windows `.view-in` / `transitionView`）。
+  - **二级详情页 / 搜索与实体详情 / 歌单与下载 / 设置子页**：统一使用方向性水平滑动 + 淡入淡出（前进右进左出、返回左进右出；HarmonyOS `TransitionEffect.OPACITY + translate({ x: 24..42 })` + `curves.springMotion(0.36..0.46, 0.84..0.94)`，Android `AnimatedContent` 方向性 `slideInHorizontally + fadeIn`，Windows `transitionView` / `.view-in`）。
+  - **多步骤独立页（如「添加到歌单」先选平台 → 再选歌单）与平台页签内容区（如「音乐平台账号」多平台切换）**：必须带方向性滑动 + 淡入淡出过渡，**严禁裸 `if/else` 替换节点或直接清空 `textContent` 生硬跳变**；且首次打开独立页第一步须保持静置（`IDENTITY`），仅在步骤实际推进/回退时触发方向动画。
+  - **歌曲行内四项核心按钮直出不折叠**：全端常规歌曲列表行内直接并排展示 `下载`、`喜欢`、`下一首播放`、`添加到歌单` 四个核心按钮（移动端及窄窗不再把「添加到歌单」折入展开箭头）；仅在具备「切换歌曲平台 / 移除」额外操作的编辑态歌单与播放队列中按需显示扩展入口。
+  - **灵动岛物理挖孔对齐、动效基准与缩小态可调设置**：全端统一 `500ms cubic-bezier(0.34, 1.38, 0.64, 1.0)` 涌出/展开与 `380ms cubic-bezier(0.24, 1.0, 0.38, 1.0)` 收拢/吸回；移动端必须读取真实硬件镜头坐标（HarmonyOS 始终以 `display.getDefaultDisplaySync().getCutoutInfo().boundingRects` 扣除窗口偏移为准；Android 12+ 优先 `DisplayCutout.cutoutPath` 裁剪顶部带并扣除 `getLocationOnScreen`），以物理镜头圆心同心对齐并保留适度黑边容错（`compactH ≈ lensH + 9`，居中挖孔 `compactW ≈ lensW + 96`、左右偏置挖孔 `compactW ≈ lensW + 76`）；缩小态所有内容（封面、音波条与描边外框）必须严格落在胶囊水平中轴线上且描边不挤压内容高度，**左/右偏置摄像头侧作为纯黑端点绝不放置内容，全部内容统一收敛在非摄像头一侧**；全端设置提供「灵动岛缩小态调节」（`自动/左/中/右`停靠位置、横向长度、纵向宽度、水平/垂直位置微调、单机实时校准预览、单项重置图标与一键「恢复默认」按钮），参数按设备本机持久化。
+
+---
+
+## 铁律十二：「官方多平台 + 第三方导入音源」双轨架构与新增官方平台全端接入铁律
+
+LxMine 采用 **「官方直连多平台 + 用户自导入第三方音源」** 双轨架构：
+- **当前官方直连五平台（固定默认顺序）**：`hw`（华为音乐）→ `tx`（QQ 音乐）→ `wy`（网易云音乐）→ `kg`（酷狗音乐）→ `kw`（酷我音乐）；加上本机域 `lm`（LxMine 本地歌单/自建曲库）与用户自主导入的第三方脚本音源 `sources`（对外安装包严格满足 `BadSources = 0`）。
+- **核心架构原则**：官方平台负责「本人账号登录、真实会员权益识别、曲库/收藏/歌单/最近播放双向同步、发现/搜索/榜单/评论/歌词元数据与会员优先官方播控」；第三方导入音源作为独立竞速轨，在未登录、非会员或官方受限曲目时与官方链路并发竞速无缝兜底，且**音质选项严格按当前实际生效的平台/源隔离，绝不跨平台混选串源**。
+
+**凡未来新增第 6 个及更多官方平台（记作新平台 `<pid>`），必须按以下 9 大模块在 Windows / Android / HarmonyOS（及后续 Apple 全端）逐项全量接入，缺一不可：**
+
+| 序号 | 接入层级 | 必须同步覆盖的功能点 | 三端核心落地位置 |
+| --- | --- | --- | --- |
+| **1** | **平台标识、排序与视觉图标** | 统一平台短码 `<pid>`、中文显示名、固定排序数组、封面右上角角标映射（`sourceBadge` / `srcBadge`，禁止文字小胶囊）、256×256 圆角方形官方图标资产 | Win：`app.js`（`ACCOUNT_PLATFORM_ORDER` / `ACCOUNT_PLATFORM_INFO` / `BADGE_SOURCE_FILES`）+ `public/lxmine/logo-<pid>.png`<br>Android：`AppViewModel.kt` / `Theme.kt`（`ACCOUNT_PLATFORM_ORDER` / `accountPlatformName` / `sourceBadge`）+ `assets/ic_src_<pid>.png`<br>Harmony：`Theme.ets` / `LibraryView.ets` / `AlignedSettings.ets`（`ACCOUNT_PLATFORM_ORDER` / `LIBRARY_PLATFORM_TABS` / `sourceBadge`）+ `resources/base/media/ic_src_<pid>.png` |
+| **2** | **设置 → 音乐平台账号中心** | 顶部横向无遮罩自适应平台胶囊栏（含 VIP/在线状态圆点）、官方内置网页登录 + Cookie 兜底（禁止不可靠扫码）、会员状态探测与刷新、本机私有沙箱凭证加密存储、独立 4 项同步开关（收藏歌曲 / 自建与收藏歌单 / 最近播放 / 登录后自动同步）、退出清理会话 | Win：`desktop/platform-accounts.cjs`（或专属直连服务）+ `desktop/lxmine-ipc.cjs` + `app.js` `renderAccountsSettings`<br>Android：`lx/PlatformAccountsService.kt` + `ui/ActionsAccounts.kt` + `ui/SettingsPage.kt`（`AccountsPlatformChips` / `AccountsSettingsPanel`）+ `ui/AppSheets.kt`（网页/Cookie 登录页）<br>Harmony：`services/PlatformAccountsService.ets` + `components/AlignedSettings.ets`（`AccountsPlatformChipsBar` / `accountsPanel`）+ `components/PlatformWebLoginSheet.ets` + `pages/Index.ets` |
+| **3** | **曲库分栏、双向同步与合并策略** | 曲库顶部平台筛选胶囊栏（`lm + 全部官方平台`）、未登录引导登录卡片、云端「我喜欢 / 自建歌单 / 收藏歌单 / 最近播放」拉取与增量刷新、全局「合并收藏 / 合并最近播放」开关支持、分开收藏时「选择收藏位置」多平台弹窗、收藏/增删歌单/歌单增删曲目全量云端双向写回 | Win：`desktop/platform-accounts.cjs` + `desktop/lxmine-ipc.cjs` + `app.js`（`renderLibrary` / `platformOfPlaylist` / 收藏弹窗）<br>Android：`ui/Pages.kt`（`LibraryPlatformChips` / `LibraryPage`）+ `ui/ActionsAccounts.kt` + `ui/ActionsLibrary.kt` + `ui/AppSheets.kt`<br>Harmony：`components/LibraryView.ets`（`LIBRARY_PLATFORM_TABS` / `libraryPlaylistOwner`）+ `pages/Index.ets` |
+| **4** | **「添加到歌单」两步独立页** | 第一步平台列表（`lm` + 已登录或有歌单的官方平台）→ 第二步该平台全部非收藏歌单（严格过滤 `isFavorite` / `:fav` / `:recent` / `local`），带沉浸光感返回球与方向性过渡动画，添加成功后触发该平台云端双向同步 | Win：`app.js`（`isAddTargetPlaylist` / `openAddMenu`）<br>Android：`ui/AppSheets.kt`（`AddToPlaylistSheetContent` / `addToPlaylistPlatformName` / `addToPlaylistPlatformIcon`）+ `ui/ActionsPlayback.kt`<br>Harmony：`components/AddToPlaylistSheet.ets` + `pages/Index.ets` |
+| **5** | **搜索与发现首页 / 榜单 / 板块** | 搜索页「平台」下拉选项（聚合 + 各官方平台 + 对应音源）与类型路由（单曲 / 歌单 / 专辑 / 歌手）、发现首页推荐流/榜单/分类板块聚合与去重、实体详情页拉取（歌单/专辑/歌手全部歌曲有界分页）与按链接/ID 导入歌单 | Win：`desktop/lx/catalogue.cjs` + `desktop/lx/playlist.cjs` + `desktop/lxmine-ipc.cjs` + `app.js`<br>Android：`lx/SearchApi.kt` + `lx/CatalogueApi.kt` + `lx/HomeFeedApi.kt` + `ui/ActionsHome.kt`<br>Harmony：`services/SearchApi.ets` + `services/CatalogueApi.ets` + `services/HomeFeed.ets` + `pages/Index.ets` |
+| **6** | **播放竞速、分源音质与歌词/评论** | 纳入「会员账号优先 + 无会员/受限时与第三方导入音源并发竞速」播放管线；音质列表与分源偏好设置（`qualityPrefs`）严格按平台/源键隔离，禁止同名音质跨平台误跳；接入该平台真实封面、逐字歌词/翻译/罗马音与热门/最新评论 | Win：`desktop/lxmine-ipc.cjs` + `app.js`（播放页音质菜单 & 设置分源音质）<br>Android：`lx/LxEngine.kt` + `ui/ActionsPlayback.kt` + `ui/PlayerMoreSheet.kt` + `ui/SettingsPage.kt`<br>Harmony：`services/QualityCatalog.ets` + `components/PlayerMoreSheet.ets` + `pages/Index.ets` |
+| **7** | **切换歌曲平台与自动跨平台兜底** | 播放页、播放队列与可编辑歌单的「切换歌曲平台」独立页自动并发检索新平台候选版本（含曲名/歌手匹配度与时长校验），选择后原地替换歌曲并同步回写歌单与队列；试听截断/坏链自动跨平台兜底时纳入新平台候选池 | Win：`desktop/lxmine-ipc.cjs` + `app.js`（`openPlatformSwitch`）<br>Android：`ui/AppSheets.kt`（`SwitchPlatformDialog`）+ `ui/ActionsPlayback.kt`<br>Harmony：`components/PlatformSwitchDialog.ets` + `pages/Index.ets`（`openSwitchPlatform` / `confirmSwitchPlatform`） |
+| **8** | **下载、局域网接续/同步与网络代理** | 单曲与批量下载复用「官方会员优先 + 音源竞速」真实流解析并保留平台元信息；局域网歌单同步与跨设备灵动岛接续播放兼容新平台 `source` 标识；移动端 `LxHost` 网络代理转发该平台域名时透传合规浏览器 UA、`Content-Type` 与重定向 `Location` | Win：`desktop/lansync/` + `desktop/lxmine-ipc.cjs`<br>Android：`lx/Lan.kt` + `lx/LxHost.kt` + `audio/`<br>Harmony：`services/LanDiscovery.ets` / `LanSyncClient.ets` + `services/LxRuntime.ets` |
+| **9** | **合规边界、零预置源与验收清单** | 严禁硬编码私有密钥、逆向第三方客户端、伪造会员或解密受保护流；严禁内置任何第三方脚本源（打包审计 `BadSources = 0`）；新增平台后必须补充单测并在三端完成「登录 → 自动同步 → 曲库分栏 → 搜索 → 播放/切音质 → 切换平台 → 添加到歌单 → 双向增删同步」全链路自检 | 全端验收：桌面 Node 单测 + `npm run test:material`、Android JUnit + Release 签名验真、HarmonyOS HiCar `.hap` + Store `.app` 双包验真与 `BadSources = 0` 审计 |

@@ -3,6 +3,8 @@ package com.lxlia.player.ui
 import androidx.lifecycle.viewModelScope
 import com.lxlia.player.audio.PlaybackController
 import com.lxlia.player.lx.LanDiscovery
+import com.lxlia.player.lx.LanHandoffClaimRequest
+import com.lxlia.player.lx.LanPlaybackSummary
 import com.lxlia.player.lx.LanSyncClient
 import com.lxlia.player.lx.LanDevice
 import com.lxlia.player.lx.mergeSyncedPlaylists
@@ -26,6 +28,8 @@ import org.json.JSONObject
 /** WebView 页面就绪（LX 运行时）：恢复当前音源并刷新首页。 */
 fun AppViewModel.onHostReady() {
     viewModelScope.launch {
+        refreshHuaweiStateFromService()
+        refreshAccountsStateFromService()
         if (engine.sources.isEmpty()) engine.setSources(sources, activeId)
         if (engine.sources.isNotEmpty()) runCatching { engine.restoreSource() }
         sourceReady = engine.ready
@@ -91,6 +95,8 @@ fun AppViewModel.syncDesktopLyricsOverlay() {
             locked = mobileDesktopLyricsLocked,
             fontScale = mobileDesktopLyricScale,
             lineCount = mobileDesktopLyricLines,
+            showTranslation = mobileDesktopLyricShowTranslation,
+            showRomaji = mobileDesktopLyricShowRomaji,
             colorMode = mobileDesktopLyricColorMode,
             primaryHex = desktopPreviewPrimary(),
             secondaryHex = desktopPreviewSecondary(),
@@ -100,7 +106,24 @@ fun AppViewModel.syncDesktopLyricsOverlay() {
         ),
     )
     com.lxlia.player.audio.DesktopLyricsOverlay.updatePlayback(selected, playing, PlaybackController.livePositionMs())
-    com.lxlia.player.audio.DesktopLyricsOverlay.updateLyrics(lyrics, stageTranslations, lyricOffset)
+    com.lxlia.player.audio.DesktopLyricsOverlay.updateLyrics(
+        lyrics,
+        com.lxlia.player.lx.LyricParser.alignAuxToMain(lyrics, translatedLyrics),
+        com.lxlia.player.lx.LyricParser.alignAuxToMain(lyrics, romajiLyrics),
+        lyricOffset,
+    )
+}
+
+fun AppViewModel.setMobileDesktopLyricShowTranslation(value: Boolean) {
+    mobileDesktopLyricShowTranslation = value
+    save()
+    syncDesktopLyricsOverlay()
+}
+
+fun AppViewModel.setMobileDesktopLyricShowRomaji(value: Boolean) {
+    mobileDesktopLyricShowRomaji = value
+    save()
+    syncDesktopLyricsOverlay()
 }
 
 fun AppViewModel.setMobileDesktopLyricsEnabled(enabled: Boolean) {
@@ -273,6 +296,10 @@ fun AppViewModel.confirmRemoveSource() {
 
 /** 分享回跳：lxmine://play?source=&id=&name=… 与 PC / 鸿蒙同一套参数。 */
 fun AppViewModel.handleDeepLink(uri: String) {
+    if (uri.startsWith("lxmine://huawei-auth", ignoreCase = true)) {
+        completeHuaweiAuthInput(uri)
+        return
+    }
     runCatching {
         val query = uri.substringAfter('?', "")
         val params = mutableMapOf<String, String>()
@@ -310,6 +337,32 @@ fun AppViewModel.onBackPress(): Boolean {
     fun consume(): Boolean {
         backGuardUntil = now + 1500
         return true
+    }
+    if (librarySearchOpen) {
+        librarySearchOpen = false
+        libraryQuery = ""
+        return consume()
+    }
+    if (listSearchOpen) {
+        listSearchOpen = false
+        listQuery = ""
+        return consume()
+    }
+    if (accountWebLoginPlatform.isNotEmpty()) {
+        accountWebLoginPlatform = ""
+        return consume()
+    }
+    if (accountCookieLoginPlatform.isNotEmpty()) {
+        accountCookieLoginPlatform = ""
+        return consume()
+    }
+    if (huaweiFavoritePickerSong != null) {
+        huaweiFavoritePickerSong = null
+        return consume()
+    }
+    if (huaweiManualLoginOpen) {
+        huaweiManualLoginOpen = false
+        return consume()
     }
     if (pendingDeletePlaylist != null) {
         pendingDeletePlaylist = null
@@ -380,7 +433,13 @@ fun AppViewModel.onBackPress(): Boolean {
         return consume()
     }
     if (showSheet) {
+        if (sheet == "添加到歌单" && addToPlaylistPlatform.isNotEmpty()) {
+            addToPlaylistPlatform = ""
+            return consume()
+        }
+        val ret = if (sheet == "添加到歌单" || sheet == "自组声场") returnSheetAfterSub else ""
         closeSheet()
+        if (ret.isNotEmpty()) openSheet(ret)
         return consume()
     }
     if (commentsOpen) {
@@ -435,6 +494,7 @@ fun AppViewModel.openSheet(name: String) {
     returnSheetAfterSub = ""
     error = ""
     addToPlaylistSong = null
+    addToPlaylistPlatform = ""
     showSheet = true
     if (name == "播放队列") {
         hydrateCoversFor(queue.take(40))
@@ -447,6 +507,7 @@ fun AppViewModel.closeSheet() {
     returnSheetAfterSub = ""
     draft = ""
     renamingPlaylistId = ""
+    addToPlaylistPlatform = ""
     busy = false
 }
 
@@ -481,10 +542,17 @@ fun AppViewModel.submitSheet() {
         try {
             when (sheet) {
                 "新建歌单" -> {
-                    val created = createPlaylist(draft.trim())
-                    playlists = playlists + created
-                    createdName = created.name
-                    playlistMutated = true
+                    val targetPlat = createPlaylistTargetPlatform.takeIf { it != "lm" && isPlatformLoggedIn(it) } ?: "lm"
+                    if (targetPlat != "lm") {
+                        createPlaylistOnTarget(targetPlat, draft.trim())
+                        createdName = ""
+                        playlistMutated = false
+                    } else {
+                        val created = createPlaylist(draft.trim())
+                        playlists = playlists + created
+                        createdName = created.name
+                        playlistMutated = true
+                    }
                 }
                 "重命名歌单" -> {
                     val targetName = draft.trim()
@@ -814,6 +882,295 @@ fun AppViewModel.setLanAutoSync(value: Boolean) {
         runCatching { lanDiscovery?.announceNow() }
     }
     if (value) scheduleAutoSyncReconcile(delayMs = 250L, forceLocalPush = true)
+}
+
+fun AppViewModel.setLanHandoffEnabled(value: Boolean) {
+    lanHandoffEnabled = value
+    if (!value && islandPreviewActive) islandPreviewActive = false
+    save()
+    refreshLanHandoffCandidate()
+}
+
+fun AppViewModel.setIslandAlign(value: String) {
+    islandAlign = if (value in listOf("left", "center", "right")) value else "auto"
+    if (lanHandoffEnabled && lanHandoffPeers.isEmpty()) islandPreviewActive = true
+    save()
+    refreshLanHandoffCandidate()
+}
+
+fun AppViewModel.setIslandWidthDelta(value: Int) {
+    islandWidthDelta = value.coerceIn(-40, 120)
+    if (lanHandoffEnabled && lanHandoffPeers.isEmpty()) {
+        islandPreviewActive = true
+        refreshLanHandoffCandidate()
+    }
+    save()
+}
+
+fun AppViewModel.setIslandHeightDelta(value: Int) {
+    islandHeightDelta = value.coerceIn(-8, 24)
+    if (lanHandoffEnabled && lanHandoffPeers.isEmpty()) {
+        islandPreviewActive = true
+        refreshLanHandoffCandidate()
+    }
+    save()
+}
+
+fun AppViewModel.setIslandOffsetX(value: Int) {
+    islandOffsetX = value.coerceIn(-80, 80)
+    if (lanHandoffEnabled && lanHandoffPeers.isEmpty()) {
+        islandPreviewActive = true
+        refreshLanHandoffCandidate()
+    }
+    save()
+}
+
+fun AppViewModel.setIslandOffsetY(value: Int) {
+    islandOffsetY = value.coerceIn(-16, 40)
+    if (lanHandoffEnabled && lanHandoffPeers.isEmpty()) {
+        islandPreviewActive = true
+        refreshLanHandoffCandidate()
+    }
+    save()
+}
+
+fun AppViewModel.setIslandPreviewActive(active: Boolean) {
+    islandPreviewActive = active && lanHandoffEnabled
+    refreshLanHandoffCandidate()
+}
+
+fun AppViewModel.resetIslandPrefs() {
+    islandAlign = "auto"
+    islandWidthDelta = 0
+    islandHeightDelta = 0
+    islandOffsetX = 0
+    islandOffsetY = 0
+    save()
+    notify("已恢复灵动岛默认设置")
+}
+
+private fun AppViewModel.buildIslandPreviewPeer(): LanDevice {
+    val song = selected
+    val now = System.currentTimeMillis()
+    return LanDevice(
+        id = "__island_preview__",
+        name = "本机校准预览",
+        platform = "android",
+        address = "127.0.0.1",
+        port = 0,
+        lastSeen = now,
+        autoSyncPlaylists = false,
+        playback = LanPlaybackSummary(
+            songKey = "__island_preview__",
+            id = "__island_preview__",
+            source = song?.source ?: "lm",
+            name = song?.name?.ifBlank { "灵动岛位置预览" } ?: "灵动岛位置预览",
+            singer = song?.singer?.ifBlank { "拖动设置滑块实时校准" } ?: "拖动设置滑块实时校准",
+            coverUrl = song?.coverUrl.orEmpty(),
+            durationMs = (song?.durationMs ?: 240_000L).coerceAtLeast(1000L),
+            positionMs = if (positionMs > 0L) positionMs else 65_000L,
+            playing = true,
+            rev = 1L,
+            updatedAt = now,
+            receivedAt = now,
+            peerClockAgeMs = 0L,
+        ),
+    )
+}
+
+private fun compactLanHandoffSong(song: Song): Song = Song(
+    source = song.source.ifEmpty { "wy" },
+    hash = song.hash?.take(80),
+    id = song.id.take(100),
+    name = song.name.take(120),
+    singer = song.singer.take(100),
+    albumName = song.albumName.take(100),
+    albumId = song.albumId.take(64),
+    durationMs = song.durationMs.coerceAtLeast(0L),
+    qualitys = song.qualitys.ifEmpty { listOf("128k", "320k", "flac") }.take(4),
+    coverUrl = song.coverUrl.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }?.take(260).orEmpty(),
+    strMediaMid = song.strMediaMid.take(80),
+    songId = song.songId.take(64),
+    mixSongId = song.mixSongId.take(64),
+)
+
+internal fun AppViewModel.buildLocalLanPlaybackSummary(): LanPlaybackSummary? {
+    val song = selected ?: return null
+    if (song.id.isEmpty() || song.name.isEmpty() || song.source == "local" || song.id.startsWith("local:")) return null
+    val key = song.key
+    val isPlaying = playing
+    val sig = "$key|${if (isPlaying) 1 else 0}"
+    if (sig != lastHandoffStateSig || lastHandoffRev <= 0L) {
+        lastHandoffStateSig = sig
+        lastHandoffRev = System.currentTimeMillis()
+    }
+    val now = System.currentTimeMillis()
+    val cover = song.coverUrl.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }?.take(260).orEmpty()
+    return LanPlaybackSummary(
+        rev = lastHandoffRev,
+        songKey = key,
+        source = song.source.ifEmpty { "wy" },
+        id = song.id,
+        name = song.name.take(96),
+        singer = song.singer.take(80),
+        albumName = song.albumName.take(80),
+        albumId = song.albumId.take(64),
+        coverUrl = cover,
+        durationMs = maxOf(duration, song.durationMs).coerceAtLeast(0L),
+        positionMs = livePositionMs.coerceAtLeast(0L),
+        playing = isPlaying,
+        updatedAt = now,
+        receivedAt = now,
+        peerClockAgeMs = 0L,
+        hash = song.hash.orEmpty().take(80),
+        strMediaMid = song.strMediaMid.take(80),
+        songId = song.songId.take(64),
+    )
+}
+
+fun AppViewModel.scheduleLanPlaybackAnnounce(force: Boolean = false) {
+    val discovery = lanDiscovery ?: return
+    val song = selected
+    val sig = if (song != null) "${song.key}|${if (playing) 1 else 0}" else ""
+    val changed = force || sig != lastHandoffStateSig
+    if (!changed) return
+    lastHandoffStateSig = sig
+    lastHandoffRev = System.currentTimeMillis()
+    val now = System.currentTimeMillis()
+    val elapsed = now - lastHandoffAnnounceAt
+    handoffAnnounceJob?.cancel()
+    if (elapsed >= 320L) {
+        lastHandoffAnnounceAt = now
+        viewModelScope.launch(Dispatchers.IO) { runCatching { discovery.announceNow() } }
+    } else {
+        val waitMs = (320L - elapsed).coerceAtLeast(30L)
+        handoffAnnounceJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(waitMs)
+            lastHandoffAnnounceAt = System.currentTimeMillis()
+            runCatching { discovery.announceNow() }
+        }
+    }
+}
+
+internal fun AppViewModel.handleIncomingLanHandoffClaim(claim: LanHandoffClaimRequest): JSONObject? {
+    val song = selected ?: return null
+    if (song.id.isEmpty() || song.source == "local" || song.id.startsWith("local:")) return null
+    val key = song.key
+    if (claim.viaUdp && claim.songKey.isNotEmpty() && claim.songKey != key) return null
+    val wasPlaying = playing
+    val posMs = livePositionMs.coerceAtLeast(0L)
+    val srcQueue = queue.ifEmpty { listOf(song) }
+    val curIdx = srcQueue.indexOfFirst { it.key == key }.coerceAtLeast(0)
+    val start = (curIdx - 20).coerceAtLeast(0)
+    val end = minOf(srcQueue.size, start + 40)
+    val trimmed = mutableListOf<Song>()
+    for (i in start until end) {
+        val item = srcQueue[i]
+        if (item.id.isNotEmpty() && item.source != "local" && !item.id.startsWith("local:")) {
+            trimmed.add(compactLanHandoffSong(item))
+        }
+    }
+    val safeSong = compactLanHandoffSong(song)
+    if (trimmed.none { it.key == key }) {
+        trimmed.add(0, safeSong)
+    }
+    if (claim.pausePeer && wasPlaying) {
+        viewModelScope.launch(Dispatchers.Main) {
+            if (playing) {
+                PlaybackController.pause()
+                playing = false
+                savePlayback(true)
+                notify("已接续至「${claim.peerName.ifBlank { "其他设备" }}」播放", 2000)
+            }
+        }
+    }
+    return JSONObject()
+        .put("accepted", true)
+        .put("paused", wasPlaying && claim.pausePeer)
+        .put("song", safeSong.toJson())
+        .put("queue", JSONArray().apply { trimmed.forEach { put(it.toJson()) } })
+        .put("positionMs", posMs)
+        .put("playing", wasPlaying)
+}
+
+private fun handoffDismissToken(pb: LanPlaybackSummary): String =
+    "${pb.songKey}|${if (pb.playing) 1 else 0}"
+
+fun AppViewModel.refreshLanHandoffCandidate() {
+    if (!lanHandoffEnabled || soundfieldState.mode == "master" || soundfieldState.mode == "slave") {
+        lanHandoffPeers = emptyList()
+        return
+    }
+    val now = System.currentTimeMillis()
+    val onlineIds = hashSetOf<String>()
+    val candidates = mutableListOf<LanDevice>()
+    for (dev in devices) {
+        onlineIds.add(dev.id)
+        val pb = dev.playback ?: continue
+        if (pb.id.isEmpty() || pb.name.isEmpty()) continue
+        val guardUntil = handoffClaimedGuard["${dev.id}|${pb.songKey}"] ?: 0L
+        if (guardUntil > now) continue
+        val dismissed = handoffDismissed[dev.id]
+        if (dismissed != null && dismissed == handoffDismissToken(pb)) continue
+        if (dismissed != null) handoffDismissed.remove(dev.id)
+        candidates.add(dev)
+    }
+    handoffDismissed.keys.retainAll(onlineIds)
+    if (candidates.isEmpty()) {
+        lanHandoffPeers = if (islandPreviewActive) listOf(buildIslandPreviewPeer()) else emptyList()
+        return
+    }
+    candidates.sortWith(
+        compareByDescending<LanDevice> { if (it.playback?.playing == true) 1 else 0 }
+            .thenByDescending { it.playback?.rev ?: 0L }
+            .thenBy { it.id },
+    )
+    lanHandoffPeers = candidates
+}
+
+fun AppViewModel.dismissLanHandoff(peers: List<LanDevice>) {
+    var previewDismissed = false
+    for (peer in peers) {
+        if (peer.id == "__island_preview__") {
+            previewDismissed = true
+            continue
+        }
+        val pb = peer.playback
+        if (pb != null) {
+            handoffDismissed[peer.id] = handoffDismissToken(pb)
+        }
+    }
+    if (previewDismissed) islandPreviewActive = false
+    refreshLanHandoffCandidate()
+}
+
+fun AppViewModel.acceptLanHandoff(peer: LanDevice) {
+    if (peer.id == "__island_preview__") {
+        islandPreviewActive = false
+        refreshLanHandoffCandidate()
+        notify("已结束灵动岛校准预览")
+        return
+    }
+    val pb = peer.playback ?: return
+    // 立即抑制对端暂停过渡期与暂停后的同曲回显，防止灵动岛重复弹出。
+    handoffClaimedGuard["${peer.id}|${pb.songKey}"] = System.currentTimeMillis() + 5000L
+    handoffDismissed[peer.id] = "${pb.songKey}|0"
+    val fallbackPosMs = pb.livePositionMs()
+    val fallbackSong = pb.toSong()
+    viewModelScope.launch {
+        val claimed = withContext(Dispatchers.IO) {
+            val res = LanSyncClient.claimHandoff(peer, deviceId, deviceName, pb.songKey)
+            if (res == null && peer.address.isNotEmpty()) {
+                lanDiscovery?.sendUdpHandoffClaim(peer.address, peer.id, pb.songKey)
+            }
+            res
+        }
+        val targetSong = claimed?.song?.takeIf { it.id.isNotEmpty() } ?: fallbackSong
+        val targetQueue = claimed?.queue?.takeIf { it.isNotEmpty() } ?: listOf(targetSong)
+        val targetPosMs = if (claimed != null && claimed.accepted) claimed.positionMs else fallbackPosMs
+        refreshLanHandoffCandidate()
+        playSong(targetSong, targetQueue, targetPosMs, autoPlay = true)
+    }
 }
 
 fun AppViewModel.scheduleAutoPlaylistSync() {

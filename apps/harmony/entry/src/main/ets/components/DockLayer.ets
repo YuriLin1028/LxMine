@@ -95,16 +95,24 @@ export class PlaybackClockModel {
   colorFirst: string = '#FFFFFF';
   colorLast: string = '#B8B8B8';
   stageDark: boolean = true;
+  dockDark: boolean = true;
 }
 @Component
 struct DockCoverRing {
   @ObjectLink progress: PlaybackClockModel;
   @Prop coverSize: number = 32;
+  private ringGradient(): LinearGradient {
+    const c1 = adaptProgressHex(this.progress.colorFirst, this.progress.dockDark);
+    const c2 = adaptProgressHex(this.progress.colorLast, this.progress.dockDark);
+    return new LinearGradient([{ color: c1, offset: 0 }, { color: c2, offset: 0.5 }, { color: c1, offset: 1 }]);
+  }
   build() {
     Progress({ value: Math.min(this.progress.positionMs, this.progress.duration), total: Math.max(1, this.progress.duration), type: ProgressType.Ring })
       .width(this.coverSize).height(this.coverSize)
-      .color(new LinearGradient([{ color: '#64D2FF', offset: 0 }, { color: this.progress.colorLast, offset: 1 }]))
-      .backgroundColor('#55FFFFFF').style({ strokeWidth: 3, enableSmoothEffect: true }).hitTestBehavior(HitTestMode.None)
+      .color(this.ringGradient())
+      .backgroundColor(this.progress.dockDark ? '#55FFFFFF' : '#33000000')
+      .style({ strokeWidth: 3, enableSmoothEffect: true })
+      .hitTestBehavior(HitTestMode.None)
   }
 }
 @Component

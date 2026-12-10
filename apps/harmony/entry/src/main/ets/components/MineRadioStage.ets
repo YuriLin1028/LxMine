@@ -65,6 +65,7 @@ export struct MineRadioStage {
   @StorageProp('lxmineBoostImmersive') @Watch('updateFrameRate') private boostImmersive: boolean = false;
   private controller: webview.WebviewController = new webview.WebviewController();
   private ready: boolean = false;
+  private jsReady: boolean = false;
   private plain: boolean = false;
   private stageKind: string = 'mine';
   private crashed: boolean = false;
@@ -107,10 +108,10 @@ export struct MineRadioStage {
     this.stageKind = this.stageKindForMode(this.mode);
     this.plain = this.stageKind === 'plain';
     this.inputHost.onReady = () => {
-      if (!this.ready) {
-        this.ready = true;
-        this.visibilityChanged();
-      }
+      this.ready = true;
+      this.jsReady = true;
+      this.lastMetadataJson = '';
+      this.visibilityChanged();
       this.onVisualReady();
     };
     this.inputHost.onVisualReady = () => this.onVisualReady();
@@ -145,7 +146,7 @@ export struct MineRadioStage {
     const plain = nextKind === 'plain';
     if (!plain || this.vocalCancelActive) this.ensureAudioProxy();
     if (nextKind !== this.stageKind) {
-      this.stageKind = nextKind; this.plain = plain; this.ready = false; this.recoveryCount = 0; this.lastMetadataJson = '';
+      this.stageKind = nextKind; this.plain = plain; this.ready = false; this.jsReady = false; this.recoveryCount = 0; this.lastMetadataJson = '';
       try { this.controller.loadUrl(this.stageUrlForKind(nextKind)); } catch (_) {}
     } else if (this.visible || this.vocalCancelActive) {
       this.pushMetadata(true);
@@ -303,13 +304,27 @@ export struct MineRadioStage {
       positionMs: 0, playing: false
     };
     const metaSig = JSON.stringify(metaSigObj);
-    const metadataCall = metaSig !== this.lastMetadataJson ? `window.lxmineStage?.metadata(${JSON.stringify(data)});` : '';
-    this.lastMetadataJson = metaSig;
+    const shouldSendMeta = !this.jsReady || metaSig !== this.lastMetadataJson;
+    const metadataCall = shouldSendMeta ? `window.lxmineStage.metadata(${JSON.stringify(data)});` : '';
+    if (this.jsReady && shouldSendMeta) {
+      this.lastMetadataJson = metaSig;
+    }
     const now = Date.now();
     this.lastPlaying = this.playing;
     this.lastPosition = livePos;
     this.lastClockAt = now;
-    this.controller.runJavaScript(`${metadataCall}window.lxmineStage?.clock(${JSON.stringify({ positionMs: livePos, playing: this.playing })});window.lxmineStage?.vocalCancel(${JSON.stringify({ active: this.vocalCancelActive, vocalGain: this.vocalGain })});window.lxmineStage?.presentation(${JSON.stringify({ visible: this.visible, detail: this.detail })})`).catch((error: Error) => console.error(`[MineRadioStage] ${error.message}`));
+    const script = `(function(){if(!window.lxmineStage)return "0";${metadataCall}window.lxmineStage.clock(${JSON.stringify({ positionMs: livePos, playing: this.playing })});window.lxmineStage.vocalCancel(${JSON.stringify({ active: this.vocalCancelActive, vocalGain: this.vocalGain })});window.lxmineStage.presentation(${JSON.stringify({ visible: this.visible, detail: this.detail })});return "1";})()`;
+    this.controller.runJavaScript(script).then((res: string) => {
+      if (res === '1' || res === '"1"') {
+        this.jsReady = true;
+        if (shouldSendMeta) this.lastMetadataJson = metaSig;
+      } else if (shouldSendMeta) {
+        this.lastMetadataJson = '';
+      }
+    }).catch((error: Error) => {
+      if (shouldSendMeta) this.lastMetadataJson = '';
+      console.error(`[MineRadioStage] ${error.message}`);
+    });
   }
   private clockChanged(): void {
     this.updateFrameRate();
@@ -331,6 +346,7 @@ export struct MineRadioStage {
           if (!this.plain && value.includes('false') && !value.includes('preset') && !value.includes('folia') && this.visible && this.recoveryCount < 2) {
             this.recoveryCount++;
             this.ready = false;
+            this.jsReady = false;
             try { this.controller.refresh(); } catch (_) {}
           }
         }).catch(() => {});
@@ -435,7 +451,7 @@ export struct MineRadioStage {
   aboutToDisappear(): void {
     clearTimeout(this.diagnosticTimer); clearTimeout(this.metadataTimer); clearTimeout(this.insetsTimer); clearTimeout(this.inactiveTimer); clearTimeout(this.settledDiagnosticTimer);
     try { this.frameSync?.stop(); this.frameSync?.off('frame'); } catch (_) {}
-    this.frameSync = null; this.highFrameRate = false; this.ready = false; this.audioProxy.stop().catch(() => {});
+    this.frameSync = null; this.highFrameRate = false; this.ready = false; this.jsReady = false; this.audioProxy.stop().catch(() => {});
   }
   build() {
     Web({ src: this.stageUrlForKind(this.stageKindForMode(this.mode)), controller: this.controller })
@@ -451,7 +467,7 @@ export struct MineRadioStage {
         this.visibilityChanged();
         this.onVisualReady();
       })
-      .onRenderExited(() => { this.ready = false; this.crashed = true; if (this.visible) this.recoverRenderer(); })
+      .onRenderExited(() => { this.ready = false; this.jsReady = false; this.crashed = true; if (this.visible) this.recoverRenderer(); })
       .onConsole((event) => { if (event) console.info(`[MineRadioStage] ${event.message.getMessage()}`); return false; })
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }

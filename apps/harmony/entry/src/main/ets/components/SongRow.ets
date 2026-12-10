@@ -75,9 +75,13 @@ export struct SongRow {
     }
   }
 
+  private hasExtraRowActions(): boolean {
+    return (this.showSwitchPlatform && this.song.source !== 'local') || this.showRemove;
+  }
+
   build() {
     Column({ space: 0 }) {
-      Row({ space: 10 }) {
+      Row({ space: 8 }) {
         Stack({ alignContent: Alignment.TopEnd }) {
           Stack() {
             Column() {
@@ -100,44 +104,46 @@ export struct SongRow {
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         if (this.wide) {
           Text(formatTime(this.song.durationMs)).fontSize(11).fontColor(MUTED)
-          MaterialIcon({ icon: this.isRowLiked() ? $r('app.media.ic_heart_fill') : $r('app.media.ic_heart'), tint: !this.isRowLiked(), label: this.isRowLiked() ? '取消收藏' : '收藏', selected: this.isRowLiked(), grouped: true, action: () => this.onLike() })
-          if (this.showPlayNext) {
-            MaterialIcon({ icon: $r('app.media.ic_play_next'), label: '下一首播放', grouped: true, action: () => this.onPlayNext() })
+          if (this.showDownload && !this.hideDownload && this.song.source !== 'local') {
+            MaterialIcon({ icon: $r('app.media.ic_download'), diameter: 44, label: '下载歌曲', grouped: true, action: () => this.onDownload() })
           }
           if (this.showSwitchPlatform && this.song.source !== 'local') {
             MaterialIcon({ icon: $r('app.media.ic_switch_platform'), label: '切换歌曲平台', grouped: true, action: () => this.onSwitchPlatform() })
+          }
+          MaterialIcon({ icon: this.isRowLiked() ? $r('app.media.ic_heart_fill') : $r('app.media.ic_heart'), tint: !this.isRowLiked(), label: this.isRowLiked() ? '取消收藏' : '收藏', selected: this.isRowLiked(), grouped: true, action: () => this.onLike() })
+          if (this.showPlayNext) {
+            MaterialIcon({ icon: $r('app.media.ic_play_next'), label: '下一首播放', grouped: true, action: () => this.onPlayNext() })
           }
           MaterialIcon({ icon: $r('app.media.ic_plus'), label: '加入歌单', grouped: true, action: () => this.onMore() })
           if (this.showRemove) {
             MaterialIcon({ icon: $r('app.media.ic_trash'), label: this.removeLabel, grouped: true, action: () => this.onRemove() })
           }
-          if (this.showDownload && !this.hideDownload && this.song.source !== 'local') {
-            MaterialIcon({ icon: $r('app.media.ic_download'), diameter: 44, label: '下载歌曲', grouped: true, action: () => this.onDownload() })
-          }
         } else {
-          Row({ space: 2 }) {
-            MaterialIcon({ icon: this.isRowLiked() ? $r('app.media.ic_heart_fill') : $r('app.media.ic_heart'), diameter: 34, tint: !this.isRowLiked(), label: this.isRowLiked() ? '取消收藏' : '收藏', selected: this.isRowLiked(), grouped: true, action: () => this.onLike() })
-            if (this.showPlayNext) {
-              MaterialIcon({ icon: $r('app.media.ic_play_next'), diameter: 34, label: '下一首播放', grouped: true, action: () => this.onPlayNext() })
-            }
+          Row({ space: 0 }) {
             if (this.showDownload && !this.hideDownload && this.song.source !== 'local') {
-              MaterialIcon({ icon: $r('app.media.ic_download'), diameter: 34, label: '下载歌曲', grouped: true, action: () => this.onDownload() })
+              MaterialIcon({ icon: $r('app.media.ic_download'), diameter: this.hasExtraRowActions() ? 30 : 32, label: '下载歌曲', grouped: true, action: () => this.onDownload() })
             }
-            Button({ type: ButtonType.Circle }) {
-              Image($r('app.media.ic_down')).width(18).height(18).fillColor(MUTED).rotate({ angle: this.expanded ? 180 : 0 })
-            }.attributeModifier(musicButtonPress)
-              .width(30).height(40).padding(0).stateEffect(false).backgroundColor(Color.Transparent).accessibilityText('展开歌曲操作')
-              .onClick(() => { this.getUIContext().animateTo({ duration: 220, curve: Curve.Friction }, () => { this.expanded = !this.expanded; }); })
+            MaterialIcon({ icon: this.isRowLiked() ? $r('app.media.ic_heart_fill') : $r('app.media.ic_heart'), diameter: this.hasExtraRowActions() ? 30 : 32, tint: !this.isRowLiked(), label: this.isRowLiked() ? '取消收藏' : '收藏', selected: this.isRowLiked(), grouped: true, action: () => this.onLike() })
+            if (this.showPlayNext) {
+              MaterialIcon({ icon: $r('app.media.ic_play_next'), diameter: this.hasExtraRowActions() ? 30 : 32, label: '下一首播放', grouped: true, action: () => this.onPlayNext() })
+            }
+            MaterialIcon({ icon: $r('app.media.ic_plus'), diameter: this.hasExtraRowActions() ? 30 : 32, label: '加入歌单', grouped: true, action: () => this.onMore() })
+            if (this.hasExtraRowActions()) {
+              Button({ type: ButtonType.Circle }) {
+                Image($r('app.media.ic_down')).width(16).height(16).fillColor(MUTED).rotate({ angle: this.expanded ? 180 : 0 })
+              }.attributeModifier(musicButtonPress)
+                .width(24).height(36).padding(0).stateEffect(false).backgroundColor(Color.Transparent).accessibilityText('展开更多歌曲操作')
+                .onClick(() => { this.getUIContext().animateTo({ duration: 220, curve: Curve.Friction }, () => { this.expanded = !this.expanded; }); })
+            }
           }.alignItems(VerticalAlign.Center)
         }
       }.width('100%').padding({ top: 9, bottom: 9, left: 8, right: 4 })
-      if (this.expanded && !this.wide) {
+      if (this.expanded && !this.wide && this.hasExtraRowActions()) {
         Row({ space: 12 }) {
           Blank()
           if (this.showSwitchPlatform && this.song.source !== 'local') {
             MaterialIcon({ icon: $r('app.media.ic_switch_platform'), label: '切换歌曲平台', grouped: true, action: () => this.onSwitchPlatform() })
           }
-          MaterialIcon({ icon: $r('app.media.ic_plus'), label: '加入歌单', grouped: true, action: () => this.onMore() })
           if (this.showRemove) {
             MaterialIcon({ icon: $r('app.media.ic_trash'), label: this.removeLabel, grouped: true, action: () => this.onRemove() })
           }

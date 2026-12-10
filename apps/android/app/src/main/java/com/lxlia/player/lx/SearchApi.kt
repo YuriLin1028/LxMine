@@ -12,10 +12,11 @@ import org.json.JSONObject
 
 enum class SearchSource(val id: String, val label: String) {
     ALL("all", "聚合搜索"),
-    KW("kw", "酷我"),
-    KG("kg", "酷狗"),
-    WY("wy", "网易云"),
-    TX("tx", "QQ 音乐");
+    HW("hw", "华为音乐"),
+    TX("tx", "QQ 音乐"),
+    WY("wy", "网易云音乐"),
+    KG("kg", "酷狗音乐"),
+    KW("kw", "酷我音乐");
 
     companion object {
         fun of(id: String): SearchSource = entries.firstOrNull { it.id == id } ?: ALL
@@ -31,20 +32,67 @@ data class SearchResult(
 
 /** 鸿蒙端 LX 内置源搜索：酷我 / 酷狗 / 网易云 / QQ。只做搜索，播放地址仍由自定义源提供。 */
 object SearchApi {
+    private fun shouldAugmentLyricSearch(query: String): Boolean {
+        val trimmed = query.trim()
+        val compact = trimmed.replace(Regex("[\\s\\p{P}]"), "")
+        return compact.length >= 4 || trimmed.contains(' ')
+    }
+
+    private fun mergeAndRankWithLyrics(query: String, primary: List<Song>, lyricHits: List<Song>): List<Song> {
+        if (lyricHits.isEmpty()) return primary
+        val qNorm = query.trim().lowercase().replace(Regex("\\s+"), "")
+        val seen = LinkedHashSet<String>()
+        val combined = ArrayList<Pair<Song, Int>>(primary.size + lyricHits.size)
+        fun score(song: Song, fromLyric: Boolean, idx: Int): Int {
+            val n = song.name.trim().lowercase().replace(Regex("\\s+"), "")
+            val a = song.singer.trim().lowercase().replace(Regex("\\s+"), "")
+            var s = 0
+            if (n == qNorm) s += 100
+            else if (n.isNotEmpty() && (n.contains(qNorm) || qNorm.contains(n))) s += 68
+            if (a.isNotEmpty() && qNorm.contains(a)) s += 26
+            if (fromLyric) s += if (idx < 3) 76 - idx * 6 else 42
+            return s - idx
+        }
+        primary.forEachIndexed { i, song ->
+            if (seen.add("${song.source}:${song.id}")) combined.add(song to score(song, false, i))
+        }
+        lyricHits.forEachIndexed { i, song ->
+            if (seen.add("${song.source}:${song.id}")) combined.add(song to score(song, true, i))
+        }
+        return combined.sortedByDescending { it.second }.map { it.first }
+    }
+
     fun search(source: SearchSource, keyword: String, page: Int = 1, limit: Int = 30): SearchResult {
         val query = keyword.trim()
         if (query.isEmpty()) return SearchResult()
+        val wantLyricAugment = page == 1 && shouldAugmentLyricSearch(query)
         return when (source) {
             SearchSource.ALL -> searchAllPlatforms(query, page, limit)
             SearchSource.KW -> searchKuwo(query, page, limit)
             SearchSource.KG -> searchKugou(query, page, limit)
-            SearchSource.WY -> searchNetease(query, page, limit)
-            SearchSource.TX -> searchQQ(query, page, limit)
+            SearchSource.WY -> {
+                val base = runCatching { searchNetease(query, page, limit) }.getOrNull()
+                val lyric = if (wantLyricAugment) runCatching { searchNeteaseLyrics(query, 1, minOf(limit, 12)) }.getOrNull() else null
+                if (base == null && lyric == null) throw IllegalStateException("网易云音乐搜索暂时不可用")
+                val merged = mergeAndRankWithLyrics(query, base?.items.orEmpty(), lyric?.items.orEmpty())
+                SearchResult(merged, maxOf(base?.total ?: 0L, merged.size.toLong()))
+            }
+            SearchSource.TX -> {
+                val base = runCatching { searchQQ(query, page, limit) }.getOrNull()
+                val lyric = if (wantLyricAugment) runCatching { searchQQLyrics(query, 1, minOf(limit, 12)) }.getOrNull() else null
+                if (base == null && lyric == null) throw IllegalStateException("QQ 音乐搜索暂时不可用")
+                val merged = mergeAndRankWithLyrics(query, base?.items.orEmpty(), lyric?.items.orEmpty())
+                SearchResult(merged, maxOf(base?.total ?: 0L, merged.size.toLong()))
+            }
+            SearchSource.HW -> HuaweiMusicService.searchSongsSync(query, page, limit)
         }
     }
 
     private fun searchAllPlatforms(query: String, page: Int, limit: Int): SearchResult {
-        val platforms = listOf(SearchSource.KW, SearchSource.KG, SearchSource.WY, SearchSource.TX)
+        val platforms = buildList {
+            add(SearchSource.KW); add(SearchSource.KG); add(SearchSource.WY); add(SearchSource.TX)
+            if (HuaweiMusicService.isDigestConfigured()) add(SearchSource.HW)
+        }
         val results = platforms.map { runCatching { search(it, query, page, limit) } }
         val fulfilled = results.mapNotNull { it.getOrNull() }
         if (fulfilled.isEmpty()) throw IllegalStateException("检索平台暂时不可用，请稍后重试")
@@ -66,7 +114,12 @@ object SearchApi {
         onProgress: (List<Song>, Long) -> Unit = { _, _ -> },
         cancelled: () -> Boolean = { false },
     ): SearchResult = withContext(Dispatchers.IO) {
-        val sources = if (source == SearchSource.ALL) listOf(SearchSource.KW, SearchSource.KG, SearchSource.WY, SearchSource.TX) else listOf(source)
+        val sources = if (source == SearchSource.ALL) {
+            buildList {
+                add(SearchSource.KW); add(SearchSource.KG); add(SearchSource.WY); add(SearchSource.TX)
+                if (HuaweiMusicService.isDigestConfigured()) add(SearchSource.HW)
+            }
+        } else listOf(source)
         val collected = mutableListOf<Song>()
         val progressLock = Mutex()
         val totals = Array(sources.size) { 0L }
@@ -162,6 +215,7 @@ object SearchApi {
                     singer = formatSinger(entry.optString("SingerName")),
                     albumName = decodeName(entry.optString("AlbumName")),
                     albumId = entry.optString("AlbumID"),
+                    mixSongId = entry.optString("MixSongID").ifBlank { entry.optString("Audioid") },
                     durationMs = duration * 1000,
                     qualitys = buildList {
                         add("128k")
@@ -229,11 +283,151 @@ object SearchApi {
         return SearchResult(items, total)
     }
 
-    /** QQ 音乐：client_search_cp（new_json），album.mid 为空时回退 album.pmid。 */
+    /** 网易云歌词搜歌（type=1006）：支持输入一句歌词精准找到对应歌曲。 */
+    private fun searchNeteaseLyrics(keyword: String, page: Int, limit: Int): SearchResult {
+        val offset = (page - 1).coerceAtLeast(0) * limit
+        val body = "s=${java.net.URLEncoder.encode(keyword, "UTF-8")}&type=1006&offset=$offset&limit=$limit&total=true"
+        val payload = JSONObject(Http.postForm("https://music.163.com/api/cloudsearch/pc", body, "https://music.163.com/"))
+        val songs = payload.optJSONObject("result")?.optJSONArray("songs") ?: return SearchResult()
+        val items = mutableListOf<Song>()
+        for (index in 0 until songs.length()) {
+            val song = songs.optJSONObject(index) ?: continue
+            val id = song.optString("id")
+            if (id.isEmpty()) continue
+            val artists = song.optJSONArray("ar") ?: song.optJSONArray("artists")
+            val singers = mutableListOf<String>()
+            if (artists != null) for (artistIndex in 0 until artists.length()) {
+                artists.optJSONObject(artistIndex)?.optString("name")?.takeIf { it.isNotEmpty() }?.let(singers::add)
+            }
+            val album = song.optJSONObject("al") ?: song.optJSONObject("album")
+            val durationMs = song.optLong("dt").takeIf { it > 0 } ?: song.optLong("duration")
+            items.add(
+                Song(
+                    source = "wy",
+                    id = id,
+                    name = decodeName(song.optString("name")),
+                    singer = singers.joinToString("、"),
+                    albumName = decodeName(album?.optString("name")),
+                    albumId = album?.optString("id").orEmpty(),
+                    durationMs = durationMs,
+                    qualitys = listOf("128k", "320k", "flac"),
+                    coverUrl = normalizeCoverUrl(album?.optString("picUrl")),
+                )
+            )
+        }
+        val total = payload.optJSONObject("result")?.optLong("songCount") ?: items.size.toLong()
+        return SearchResult(items, total)
+    }
+
+    private fun parseJsonOrJsonp(raw: String): JSONObject {
+        val text = raw.trim()
+        val jsonStart = text.indexOf('{')
+        val jsonEnd = text.lastIndexOf('}')
+        if (jsonStart >= 0 && jsonEnd > jsonStart) {
+            return JSONObject(text.substring(jsonStart, jsonEnd + 1))
+        }
+        return JSONObject(text)
+    }
+
+    private fun parseQQSongsFromList(list: org.json.JSONArray?): List<Song> {
+        if (list == null) return emptyList()
+        val items = mutableListOf<Song>()
+        for (index in 0 until list.length()) {
+            val song = list.optJSONObject(index) ?: continue
+            val mid = song.optString("mid").ifBlank { song.optString("songmid") }
+            if (mid.isEmpty()) continue
+            val singersJson = song.optJSONArray("singer")
+            val singers = mutableListOf<String>()
+            if (singersJson != null) for (singerIndex in 0 until singersJson.length()) {
+                singersJson.optJSONObject(singerIndex)?.optString("name")?.takeIf { it.isNotEmpty() }?.let(singers::add)
+            }
+            val albumObj = song.optJSONObject("album")
+            val albumMid = albumObj?.optString("mid").orEmpty()
+                .ifEmpty { albumObj?.optString("pmid").orEmpty() }
+                .ifEmpty { song.optString("albummid") }
+            val albumName = albumObj?.optString("name").orEmpty().ifEmpty { song.optString("albumname") }
+            val name = song.optString("name").ifBlank { song.optString("songname") }
+            val mediaMid = song.optJSONObject("file")?.optString("media_mid").orEmpty()
+                .ifEmpty { song.optString("strMediaMid", mid) }
+            items.add(
+                Song(
+                    source = "tx",
+                    id = mid,
+                    name = decodeName(name),
+                    singer = singers.joinToString("、"),
+                    albumName = decodeName(albumName),
+                    albumId = albumMid,
+                    durationMs = song.optLong("interval") * 1000L,
+                    qualitys = listOf("128k", "320k", "flac"),
+                    coverUrl = if (albumMid.isNotEmpty()) "https://y.gtimg.cn/music/photo_new/T002R500x500M000$albumMid.jpg" else "",
+                    strMediaMid = mediaMid,
+                    songId = song.optString("id", song.optString("songid", mid)),
+                )
+            )
+        }
+        return items
+    }
+
+    private fun searchQQMusicu(keyword: String, page: Int, limit: Int, searchType: Int): SearchResult? {
+        val cookie = PlatformAccountsService.getCookie("tx")
+        val reqBody = JSONObject()
+            .put("comm", JSONObject().put("ct", "19").put("cv", "1859").put("uin", "0"))
+            .put(
+                "req",
+                JSONObject()
+                    .put("method", "DoSearchForQQMusicDesktop")
+                    .put("module", "music.search.SearchCgiService")
+                    .put(
+                        "param",
+                        JSONObject()
+                            .put("grp", 1)
+                            .put("num_per_page", limit)
+                            .put("page_num", page)
+                            .put("query", keyword)
+                            .put("search_type", searchType),
+                    ),
+            )
+        val raw = Http.postJson("https://u.y.qq.com/cgi-bin/musicu.fcg", reqBody.toString(), "https://y.qq.com/", cookie)
+        val payload = parseJsonOrJsonp(raw)
+        val req = payload.optJSONObject("req") ?: return null
+        if (req.optInt("code", -1) != 0) return null
+        val data = req.optJSONObject("data") ?: return null
+        val body = data.optJSONObject("body")
+        val list = if (searchType == 7) {
+            body?.optJSONObject("lyrics")?.optJSONArray("list") ?: body?.optJSONObject("song")?.optJSONArray("list")
+        } else {
+            body?.optJSONObject("song")?.optJSONArray("list")
+        }
+        val items = parseQQSongsFromList(list)
+        val total = data.optJSONObject("meta")?.optLong("sum") ?: items.size.toLong()
+        return SearchResult(items, total)
+    }
+
+    /** QQ 音乐：优先 musicu.fcg 与 search_for_qq_cp，失败依次回退 shc/c.y client_search_cp（兼容 JSONP 去壳）。 */
     private fun searchQQ(keyword: String, page: Int, limit: Int): SearchResult {
+        val cookie = PlatformAccountsService.getCookie("tx")
+        val encoded = java.net.URLEncoder.encode(keyword, "UTF-8")
+
+        val musicu = runCatching { searchQQMusicu(keyword, page, limit, 0) }.getOrNull()
+        if (musicu != null && musicu.items.isNotEmpty()) return musicu
+
+        val legacy = runCatching {
+            val legacyUrl = "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp?g_tk=5381&uin=0&format=json&inCharset=utf-8&outCharset=utf-8&platform=h5&needNewCode=1&w=$encoded&zhidaqu=1&catZhida=1&t=0&flag=1&ie=utf-8&sem=1&aggr=0&perpage=$limit&n=$limit&p=$page&new_json=1"
+            val payload = parseJsonOrJsonp(Http.get(legacyUrl, "https://y.qq.com/", timeoutMs = 7000, cookie = cookie))
+            if (payload.optInt("code", 0) == 0) {
+                val songObj = payload.optJSONObject("data")?.optJSONObject("song")
+                val items = parseQQSongsFromList(songObj?.optJSONArray("list"))
+                val total = songObj?.optLong("totalnum", items.size.toLong()) ?: items.size.toLong()
+                SearchResult(items, total)
+            } else null
+        }.getOrNull()
+        if (legacy != null && legacy.items.isNotEmpty()) return legacy
+
         val params = listOf(
-            "w=" + java.net.URLEncoder.encode(keyword, "UTF-8"),
+            "w=$encoded",
             "format=json",
+            "outCharset=utf-8",
+            "inCharset=utf8",
             "n=$limit",
             "p=$page",
             "new_json=1",
@@ -244,38 +438,46 @@ object SearchApi {
             "flag_qc=0",
             "g_tk=5381",
         ).joinToString("&")
-        val payload = JSONObject(Http.get("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?$params", "https://y.qq.com/"))
-        if (payload.optInt("code", 0) != 0) throw IllegalStateException("QQ 搜索失败")
-        val songList = payload.optJSONObject("data")?.optJSONObject("song")
-        val list = songList?.optJSONArray("list") ?: return SearchResult()
-        val items = mutableListOf<Song>()
-        for (index in 0 until list.length()) {
-            val song = list.optJSONObject(index) ?: continue
-            val mid = song.optString("mid")
-            if (mid.isEmpty()) continue
-            val singersJson = song.optJSONArray("singer")
-            val singers = mutableListOf<String>()
-            if (singersJson != null) for (singerIndex in 0 until singersJson.length()) {
-                singersJson.optJSONObject(singerIndex)?.optString("name")?.takeIf { it.isNotEmpty() }?.let(singers::add)
-            }
-            val albumObj = song.optJSONObject("album")
-            val albumMid = albumObj?.optString("mid").orEmpty().ifEmpty { albumObj?.optString("pmid").orEmpty() }
-            items.add(
-                Song(
-                    source = "tx",
-                    id = mid,
-                    name = decodeName(song.optString("name")),
-                    singer = singers.joinToString("、"),
-                    albumName = decodeName(albumObj?.optString("name")),
-                    albumId = albumMid,
-                    durationMs = song.optLong("interval") * 1000,
-                    qualitys = listOf("128k", "320k"),
-                    coverUrl = if (albumMid.isNotEmpty()) "https://y.gtimg.cn/music/photo_new/T002R500x500M000$albumMid.jpg" else "",
-                )
-            )
+        var cpFallback: SearchResult? = null
+        for (host in listOf("https://shc.y.qq.com", "https://c.y.qq.com")) {
+            val hit = runCatching {
+                val payload = parseJsonOrJsonp(Http.get("$host/soso/fcgi-bin/client_search_cp?$params", "https://y.qq.com/", timeoutMs = 6500, cookie = cookie))
+                if (payload.optInt("code", 0) == 0) {
+                    val songObj = payload.optJSONObject("data")?.optJSONObject("song")
+                    val items = parseQQSongsFromList(songObj?.optJSONArray("list"))
+                    val total = songObj?.optLong("totalnum", items.size.toLong()) ?: items.size.toLong()
+                    SearchResult(items, total)
+                } else null
+            }.getOrNull()
+            if (hit != null && hit.items.isNotEmpty()) return hit
+            if (hit != null && cpFallback == null) cpFallback = hit
         }
-        val total = songList.optLong("totalnum", items.size.toLong())
-        return SearchResult(items, total)
+        if (musicu != null) return musicu
+        if (legacy != null) return legacy
+        if (cpFallback != null) return cpFallback
+        throw IllegalStateException("QQ 音乐搜索暂时不可用")
+    }
+
+    /** QQ 音乐歌词搜歌（优先 musicu search_type=7，失败回退 shc/c.y t=7）。 */
+    private fun searchQQLyrics(keyword: String, page: Int, limit: Int): SearchResult {
+        val musicu = runCatching { searchQQMusicu(keyword, page, limit, 7) }.getOrNull()
+        if (musicu != null && musicu.items.isNotEmpty()) return musicu
+        val cookie = PlatformAccountsService.getCookie("tx")
+        val encoded = java.net.URLEncoder.encode(keyword, "UTF-8")
+        for (host in listOf("https://shc.y.qq.com", "https://c.y.qq.com")) {
+            val hit = runCatching {
+                val url = "$host/soso/fcgi-bin/client_search_cp?w=$encoded&format=json&outCharset=utf-8&inCharset=utf8&n=$limit&p=$page&new_json=1&cr=1&t=7&aggr=1&g_tk=5381"
+                val payload = parseJsonOrJsonp(Http.get(url, "https://y.qq.com/", timeoutMs = 6500, cookie = cookie))
+                if (payload.optInt("code", 0) == 0) {
+                    val lyricObj = payload.optJSONObject("data")?.optJSONObject("lyric")
+                    val items = parseQQSongsFromList(lyricObj?.optJSONArray("list"))
+                    val total = lyricObj?.optLong("totalnum", items.size.toLong()) ?: items.size.toLong()
+                    SearchResult(items, total)
+                } else null
+            }.getOrNull()
+            if (hit != null && hit.items.isNotEmpty()) return hit
+        }
+        return musicu ?: SearchResult()
     }
 
     /** 鸿蒙端 LX 内置源搜索（酷我）：移植自 lx-music-desktop 的 kw/musicSearch.js。 */

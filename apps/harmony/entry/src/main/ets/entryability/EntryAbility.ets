@@ -53,7 +53,10 @@ export default class EntryAbility extends UIAbility {
     if (configuration.colorMode !== undefined) AppStorage.setOrCreate('lxmineSystemColorMode', configuration.colorMode);
   }
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
-    if (level >= AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW) AppStorage.setOrCreate('lxmineStageMemoryPressure', Date.now());
+    if (level >= AbilityConstant.MemoryLevel.MEMORY_LEVEL_MODERATE) {
+      AppStorage.setOrCreate('lxmineStageMemoryPressureLevel', level);
+      AppStorage.setOrCreate('lxmineStageMemoryPressure', Date.now());
+    }
   }
 
   /** App continuation: hand a compact (<40KB) playback snapshot to the target device. */

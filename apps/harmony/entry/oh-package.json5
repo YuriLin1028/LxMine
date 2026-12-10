@@ -2,5 +2,7 @@
   "name": "entry",
   "version": "1.0.0",
   "description": "LxMine 原生音乐播放器",
-  "dependencies": {}
+  "dependencies": {
+    "liblxmine_fx_player.so": "file:./src/main/cpp/types/liblxmine_fx_player"
+  }
 }

@@ -2,6 +2,7 @@ import { http } from '@kit.NetworkKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { LanDevice } from './LanDiscovery';
+import { Song } from '../model/Song';
 
 // 鸿蒙端局域网同步发送：把本机的音源（以及设置/歌单）推给已信任设备，
 // 对方确认后覆盖。协议见 docs/LANSYNC.md。
@@ -412,6 +413,60 @@ export async function exchangeAutoPlaylists(address: string, port: number, bundl
 export async function pushDirect(address: string, port: number, bundle: SyncBundle, path: string = '/lxlia-sync/push', readTimeout: number = 130000): Promise<boolean> {
   const res = await pushDirectDetailed(address, port, bundle, path, readTimeout);
   return res.accepted;
+}
+
+export interface LanHandoffClaimResult {
+  accepted: boolean;
+  paused: boolean;
+  song?: Song;
+  queue?: Song[];
+  positionMs?: number;
+  playing?: boolean;
+  message?: string;
+}
+
+interface HandoffClaimPayloadDevice {
+  id: string;
+  name: string;
+  platform: string;
+}
+
+interface HandoffClaimPayload {
+  protocol: string;
+  type: string;
+  device: HandoffClaimPayloadDevice;
+  songKey: string;
+  pausePeer: boolean;
+}
+
+export async function claimLanHandoff(device: LanDevice, selfId: string, selfName: string, songKey: string): Promise<LanHandoffClaimResult | null> {
+  if (!device || !device.address || !device.port || device.port <= 0) return null;
+  const client = http.createHttp();
+  try {
+    const devMeta: HandoffClaimPayloadDevice = { id: selfId, name: selfName, platform: 'harmony' };
+    const bodyObj: HandoffClaimPayload = {
+      protocol: PROTOCOL,
+      type: 'handoff-claim',
+      device: devMeta,
+      songKey,
+      pausePeer: true,
+    };
+    const response = await client.request(`http://${device.address.trim()}:${device.port}/lxlia-sync/handoff-claim`, {
+      method: http.RequestMethod.POST,
+      header: { 'content-type': 'application/json; charset=utf-8' },
+      extraData: JSON.stringify(bodyObj),
+      connectTimeout: 1500,
+      readTimeout: 1800,
+    });
+    if (response.responseCode !== 200) return null;
+    const parsed = JSON.parse(response.result as string) as LanHandoffClaimResult;
+    if (!parsed || !parsed.accepted || !parsed.song) return null;
+    return parsed;
+  } catch (_) {
+    return null;
+  } finally {
+    client.destroy();
+  }
 }
 
 export async function pushDirectDetailed(address: string, port: number, bundle: SyncBundle, path: string = '/lxlia-sync/push', readTimeout: number = 130000): Promise<LanPushResponse> {

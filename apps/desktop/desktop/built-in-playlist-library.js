@@ -9,7 +9,7 @@ const FAVORITE_ID = crypto.createHash('sha256').update(FAVORITE_PORTABLE_ID).dig
 const MAX_PLAYLISTS = 100;
 const MAX_INDEX_BYTES = 32 * 1024 * 1024;
 const MAX_TRACK_BYTES = 48 * 1024;
-const ALLOWED_PROVIDERS = new Set(['netease', 'qq', 'kugou', 'qishui', 'local', 'kuwo', 'migu']);
+const ALLOWED_PROVIDERS = new Set(['netease', 'qq', 'kugou', 'qishui', 'local', 'kuwo', 'migu', 'huawei']);
 
 const TRACK_FIELDS = [
   'lxSource', 'singer', 'albumName', 'coverUrl', 'qualitys', 'hashes', '_types', 'songmid',
@@ -37,6 +37,7 @@ function normalizeProvider(song) {
   if (source === 'qq' || source === 'tx') return 'qq';
   if (source === 'kugou' || source === 'kg' || song && (song.hash || song.fileHash || song.audioHash)) return 'kugou';
   if (source === 'qishui') return 'qishui';
+  if (source === 'huawei' || source === 'hw') return 'huawei';
   if (source === 'kuwo' || source === 'kw') return 'kuwo';
   if (source === 'migu' || source === 'mg') return 'migu';
   return 'netease';
@@ -68,7 +69,7 @@ function trackIdentity(track) {
   if (provider === 'local') value = track.localFileId || track.localKey || String(track.id || '').replace(/^local:/, '');
   else if (provider === 'qq') value = track.mid || track.songmid || track.id;
   else if (provider === 'kugou') value = track.hash || track.fileHash || track.audioHash || track.id;
-  else if (provider === 'qishui') value = track.id || track.providerSongId || track.trackId || track.track_id;
+  else if (provider === 'qishui' || provider === 'huawei') value = track.id || track.providerSongId || track.trackId || track.track_id;
   else value = track.id;
   value = cleanText(value, '', 512);
   return value ? `${provider}:${provider === 'kugou' ? value.toLowerCase() : value}` : '';
@@ -178,6 +179,67 @@ function normalizeSingleFavorite(playlists) {
   });
 }
 
+function canonicalCloudPlaylistKey(portableId) {
+  const pid = cleanText(portableId, '', 160);
+  if (!pid) return '';
+  const low = pid.toLowerCase();
+  if (low === 'huawei-favorites' || low === 'huawei-recent') return low;
+  const hwMatch = /^huawei-(?:owned|saved)-(.+)$/i.exec(pid);
+  if (hwMatch) return `hw:${hwMatch[1]}`;
+  const m = /^(tx|wy|kg|kw):(fav|recent|pl|owned|saved)(?::(.+))?$/i.exec(pid);
+  if (!m) return '';
+  const p = m[1].toLowerCase();
+  const kind = m[2].toLowerCase();
+  if (kind === 'fav' || kind === 'recent') return `${p}:${kind}`;
+  let rest = (m[3] || '').trim();
+  if (!rest) return '';
+  // QQ 音乐旧版为 tx:pl:<tid>，新版为 tx:owned:<tid>:<dirid>，按 tid 归并杜绝重复。
+  if (p === 'tx' && rest.includes(':')) rest = rest.split(':')[0];
+  return `${p}:list:${rest.toLowerCase()}`;
+}
+
+function deduplicateCloudPlaylists(playlists) {
+  const list = Array.isArray(playlists) ? playlists : [];
+  const out = [];
+  const keyToIdx = new Map();
+  let removed = 0;
+  const isLegacyPortable = (pid) => /^(?:tx|wy|kg|kw):pl:/i.test(String(pid || ''));
+  for (const item of list) {
+    if (!item || item.isFavorite === true) {
+      out.push(item);
+      continue;
+    }
+    const ckey = canonicalCloudPlaylistKey(item.portableId);
+    if (!ckey) {
+      out.push(item);
+      continue;
+    }
+    if (!keyToIdx.has(ckey)) {
+      keyToIdx.set(ckey, out.length);
+      out.push(item);
+      continue;
+    }
+    removed += 1;
+    const prevIdx = keyToIdx.get(ckey);
+    const prev = out[prevIdx];
+    const prevLegacy = isLegacyPortable(prev.portableId);
+    const curLegacy = isLegacyPortable(item.portableId);
+    // 优先保留新版 owned/saved portableId，或更新更完整的那条记录
+    const preferCur = (prevLegacy && !curLegacy)
+      || (prevLegacy === curLegacy && ((item.updatedAt || 0) > (prev.updatedAt || 0) || (item.tracks || []).length > (prev.tracks || []).length));
+    if (preferCur) {
+      out[prevIdx] = {
+        ...item,
+        customCover: item.customCover || prev.customCover || '',
+        createdAt: Math.min(prev.createdAt || Date.now(), item.createdAt || Date.now()),
+      };
+    } else if (!prev.customCover && item.customCover) {
+      out[prevIdx] = { ...prev, customCover: item.customCover };
+    }
+  }
+  return { list: out, removed };
+}
+
 class BuiltInPlaylistLibrary {
   constructor(options = {}) {
     this.userDataPath = path.resolve(String(options.userDataPath || process.cwd()));
@@ -199,7 +261,14 @@ class BuiltInPlaylistLibrary {
         seen.add(playlist.id);
         return true;
       });
-      this.playlists = normalizeSingleFavorite(loaded);
+      const deduped = deduplicateCloudPlaylists(normalizeSingleFavorite(loaded));
+      this.playlists = deduped.list;
+      if (deduped.removed > 0) {
+        try {
+          const payload = JSON.stringify({ version: BUILT_IN_PLAYLIST_VERSION, playlists: this.playlists });
+          fs.writeFileSync(this.indexPath, payload, 'utf8');
+        } catch (_) {}
+      }
     } catch (_) {}
   }
 
@@ -207,6 +276,7 @@ class BuiltInPlaylistLibrary {
     const firstWithCover = playlist.tracks.find((item) => item && (item.cover || item.coverUrl)) || playlist.tracks[0] || {};
     return {
       id: playlist.id,
+      portableId: playlist.portableId || '',
       provider: 'mineradio',
       source: 'mineradio',
       builtin: true,
@@ -231,6 +301,11 @@ class BuiltInPlaylistLibrary {
       count: this.playlists.length,
       playlists: this.playlists.map((playlist) => this.summary(playlist)),
     };
+  }
+
+  findById(id) {
+    const target = cleanText(id, '', 64).toLowerCase();
+    return this.playlists.find((item) => item.id === target) || null;
   }
 
   page(id, options = {}) {
@@ -304,6 +379,152 @@ class BuiltInPlaylistLibrary {
       if (next.length + imported.length > MAX_PLAYLISTS) throw new Error('歌单超过存储数量限制');
       next.unshift(...imported);
       return { imported: imported.reduce((sum, list) => sum + list.tracks.length, 0), importedLists: imported.length };
+    });
+  }
+
+  upsertSyncedLists(lists) {
+    const incoming = (Array.isArray(lists) ? lists : []).map((list) => {
+      const portableId = cleanText(list && (list.portableId || list.externalId), '', 120);
+      const id = portableId
+        ? crypto.createHash('sha256').update(portableId).digest('hex').slice(0, 24)
+        : crypto.randomBytes(12).toString('hex');
+      const cleaned = [];
+      const seen = new Set();
+      for (const rawTrack of Array.isArray(list && list.tracks) ? list.tracks : []) {
+        const track = sanitizeTrack(rawTrack);
+        if (!track || seen.has(track.builtInIdentity)) continue;
+        seen.add(track.builtInIdentity);
+        cleaned.push(track);
+      }
+      const coverRaw = typeof (list && list.customCover) === 'string' ? list.customCover.trim() : '';
+      const customCover = coverRaw && (coverRaw.startsWith('data:image/') || /^https?:\/\//i.test(coverRaw) || coverRaw.startsWith('file://'))
+        ? coverRaw.slice(0, 600000)
+        : '';
+      return {
+        id,
+        portableId: portableId || id,
+        isFavorite: false,
+        name: cleanText(list && list.name, '华为音乐歌单', 80),
+        customCover,
+        tracks: cleaned,
+      };
+    });
+    return this.mutate((next) => {
+      const now = Date.now();
+      let createdCount = 0;
+      let updatedCount = 0;
+      let trackTotal = 0;
+      for (const item of incoming) {
+        const itemKey = canonicalCloudPlaylistKey(item.portableId);
+        const existingIndex = next.findIndex((p) => !p.isFavorite && (
+          p.id === item.id
+          || (item.portableId && p.portableId === item.portableId)
+          || (itemKey && canonicalCloudPlaylistKey(p.portableId) === itemKey)
+        ));
+        if (existingIndex >= 0) {
+          const existing = next[existingIndex];
+          existing.name = item.name;
+          existing.portableId = item.portableId;
+          if (!existing.customCover && item.customCover) existing.customCover = item.customCover;
+          existing.tracks = item.tracks;
+          existing.updatedAt = now;
+          // 同步清理同一远端歌单可能残留的其余历史重复副本
+          if (itemKey) {
+            for (let k = next.length - 1; k >= 0; k -= 1) {
+              if (k === existingIndex || !next[k] || next[k].isFavorite) continue;
+              if (canonicalCloudPlaylistKey(next[k].portableId) === itemKey) {
+                if (!existing.customCover && next[k].customCover) existing.customCover = next[k].customCover;
+                next.splice(k, 1);
+              }
+            }
+          }
+          updatedCount += 1;
+        } else {
+          if (next.length >= MAX_PLAYLISTS) throw new Error('歌单超过存储数量限制');
+          next.push({
+            id: item.id,
+            portableId: item.portableId,
+            isFavorite: false,
+            name: item.name,
+            customCover: item.customCover,
+            createdAt: now,
+            updatedAt: now,
+            tracks: item.tracks,
+          });
+          createdCount += 1;
+        }
+        trackTotal += item.tracks.length;
+      }
+      return {
+        syncedLists: incoming.length,
+        createdLists: createdCount,
+        updatedLists: updatedCount,
+        syncedTracks: trackTotal,
+      };
+    });
+  }
+
+  deleteByPortableId(portableId) {
+    const cleanPortable = cleanText(portableId, '', 120);
+    if (!cleanPortable) return Promise.resolve({ removed: false });
+    const targetId = crypto.createHash('sha256').update(cleanPortable).digest('hex').slice(0, 24);
+    return this.mutate((next) => {
+      const idx = next.findIndex((p) => !p.isFavorite && (p.id === targetId || p.portableId === cleanPortable));
+      if (idx < 0) return { removed: false };
+      const removed = next.splice(idx, 1)[0];
+      return { removed: true, removedId: removed.id };
+    });
+  }
+
+  deleteByPortablePrefix(prefix) {
+    const cleanPrefix = cleanText(prefix, '', 120);
+    if (!cleanPrefix) return Promise.resolve({ removedCount: 0 });
+    return this.mutate((next) => {
+      let removedCount = 0;
+      for (let i = next.length - 1; i >= 0; i -= 1) {
+        const p = next[i];
+        if (!p || p.isFavorite) continue;
+        if (typeof p.portableId === 'string' && p.portableId.startsWith(cleanPrefix)) {
+          next.splice(i, 1);
+          removedCount += 1;
+        }
+      }
+      return { removedCount };
+    });
+  }
+
+  toggleTrackInPortableList(portableId, listName, sourceTrack) {
+    const cleanPortable = cleanText(portableId, '', 120);
+    const track = sanitizeTrack(sourceTrack);
+    if (!cleanPortable || !track) return Promise.reject(new Error('INVALID_PORTABLE_TRACK'));
+    const targetId = crypto.createHash('sha256').update(cleanPortable).digest('hex').slice(0, 24);
+    return this.mutate((next) => {
+      const now = Date.now();
+      let list = next.find((p) => !p.isFavorite && (p.id === targetId || p.portableId === cleanPortable));
+      if (!list) {
+        if (next.length >= MAX_PLAYLISTS) throw new Error('歌单超过存储数量限制');
+        list = {
+          id: targetId,
+          portableId: cleanPortable,
+          isFavorite: false,
+          name: cleanText(listName, '华为音乐 · 收藏', 80),
+          customCover: track.cover || track.coverUrl || '',
+          createdAt: now,
+          updatedAt: now,
+          tracks: [track],
+        };
+        next.push(list);
+        return { added: true, count: 1, playlist: this.summary(list) };
+      }
+      const existingIdx = list.tracks.findIndex((t) => t.builtInIdentity === track.builtInIdentity);
+      if (existingIdx >= 0) {
+        list.tracks.splice(existingIdx, 1);
+        list.updatedAt = now;
+        return { added: false, count: list.tracks.length, playlist: this.summary(list) };
+      }
+      list.tracks.unshift(track);
+      list.updatedAt = now;
+      return { added: true, count: list.tracks.length, playlist: this.summary(list) };
     });
   }
 

@@ -52,17 +52,6 @@ export struct LocalMusicView {
             wide: this.wide, showBatchCollect: this.songs.length > 0,
             onPlayAll: () => this.onPlayAll(), onSort: (mode: string) => this.onSort(mode),
             onManual: () => this.onManualSort(), onBatchCollect: () => this.onBatchCollect(this.songs) })
-          if (this.searchOpen) {
-            Row({ space: 8 }) {
-              Image($r('app.media.ic_search')).width(18).height(18).opacity(0.7)
-              TextInput({ text: this.searchQuery, placeholder: '搜索本列表' }).layoutWeight(1).height(40).fontSize(14)
-                .fontColor(TEXT).placeholderColor(MUTED).backgroundColor(Color.Transparent).padding(0)
-                .onChange((value: string) => this.onSearchChange(value))
-              Text('取消').fontSize(13).fontColor(MUTED).padding({ left: 6, right: 2, top: 8, bottom: 8 })
-                .onClick(() => this.onSearchClose())
-            }.width('100%').height(44).padding({ left: 14, right: 14 })
-              .backgroundColor('#0DFFFFFF').borderRadius(16).border({ width: 1, color: '#14FFFFFF' })
-          }
         }.width('100%')
       }
       LazyForEach(this.source, (song: Song, index: number) => {

@@ -15,7 +15,15 @@ export class CoverPalette {
     let source: image.ImageSource | null = null;
     let pixels: image.PixelMap | null = null;
     try {
-      const result = await client.request(url, { expectDataType: http.HttpDataType.ARRAY_BUFFER, connectTimeout: 6000, readTimeout: 8000 });
+      const low = url.toLowerCase();
+      const headers: Record<string, string> = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+      };
+      if (low.indexOf('126.net') >= 0 || low.indexOf('music.163.com') >= 0) headers['Referer'] = 'https://music.163.com/';
+      else if (low.indexOf('gtimg.cn') >= 0 || low.indexOf('qq.com') >= 0) headers['Referer'] = 'https://y.qq.com/';
+      else if (low.indexOf('kugou.com') >= 0) headers['Referer'] = 'https://www.kugou.com/';
+      else if (low.indexOf('kuwo.cn') >= 0) headers['Referer'] = 'https://www.kuwo.cn/';
+      const result = await client.request(url, { header: headers, expectDataType: http.HttpDataType.ARRAY_BUFFER, connectTimeout: 6000, readTimeout: 8000 });
       const bytes = result.result as ArrayBuffer;
       if (result.responseCode !== 200 || bytes.byteLength > 4 * 1024 * 1024) return EMPTY_COVER_COLORS;
       source = image.createImageSource(bytes);

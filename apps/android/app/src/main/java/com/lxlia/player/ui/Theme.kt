@@ -10,10 +10,14 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.layout.size
+import coil.size.Precision
+import kotlin.math.roundToInt
 
 internal object AppAppearance {
     var light by mutableStateOf(false)
@@ -88,12 +92,13 @@ fun formatTime(ms: Long): String {
 
 fun platformName(source: String): String = when (source) {
     "all" -> "聚合"
-    "wy" -> "网易云"
+    "wy" -> "网易云音乐"
     "tx" -> "QQ 音乐"
-    "kg" -> "酷狗"
-    "kw" -> "酷我"
-    "mg" -> "咪咕"
-    "qishui" -> "汽水"
+    "kg" -> "酷狗音乐"
+    "kw" -> "酷我音乐"
+    "mg" -> "咪咕音乐"
+    "qishui" -> "汽水音乐"
+    "hw", "huawei" -> "华为音乐"
     "local" -> "本地"
     else -> "聚合"
 }
@@ -104,6 +109,7 @@ fun sourceBadgeAsset(source: String?): String? = when (source) {
     "tx" -> "ic_src_tx.png"
     "kg" -> "ic_src_kg.png"
     "kw" -> "ic_src_kw.png"
+    "hw", "huawei" -> "ic_src_hw.png"
     else -> null
 }
 
@@ -138,50 +144,72 @@ fun AssetIcon(
         else -> name
     }
     val effectiveTint = if (isMulticolor) null else tint
+    val density = LocalDensity.current
+    // 2× 超采样精确像素栅格化，并把像素尺寸纳入内存缓存键，彻底杜绝 SVG 按 24px 原始尺寸被低清缓存或跨尺寸复用发糊。
+    val targetPx = remember(size, density.density) {
+        with(density) { (size.toPx() * 2f).roundToInt().coerceIn(64, 256) }
+    }
     AsyncImage(
-        model = remember(context, asset) {
+        model = remember(context, asset, targetPx) {
             ImageRequest.Builder(context)
                 .data("file:///android_asset/icons/$asset")
-                .memoryCacheKey("asset_icon:$asset")
+                .size(targetPx, targetPx)
+                .precision(Precision.EXACT)
+                .allowRgb565(false)
+                .memoryCacheKey("asset_icon:$asset:$targetPx")
                 .crossfade(false)
                 .build()
         },
         contentDescription = null,
         colorFilter = effectiveTint?.let { ColorFilter.tint(it) },
         alpha = alpha,
+        filterQuality = FilterQuality.High,
         modifier = modifier.size(size),
     )
 }
 
-/** 封面等远程图片：与 Harmony Image(objectFit=Cover) 同语义。 */
+/** 封面等远程图片：与 Harmony Image(objectFit=Cover) 同语义；按显示像素上限解码，避免大图拖慢滚动。 */
 @Composable
 fun RemoteImage(
     url: String?,
     modifier: Modifier = Modifier,
     contentScale: androidx.compose.ui.layout.ContentScale = androidx.compose.ui.layout.ContentScale.Crop,
+    sizePx: Int = 0,
+    onError: (() -> Unit)? = null,
 ) {
     if (url.isNullOrEmpty()) return
     val context = LocalContext.current
-    val request = remember(context, url) {
+    val effectiveSizePx = remember(sizePx) {
+        when {
+            sizePx > 0 -> sizePx
+            com.lxlia.player.LxMineApp.instance.isLowMemoryDevice -> 256
+            else -> 420
+        }
+    }
+    val request = remember(context, url, effectiveSizePx) {
         val isLocalPath = url.startsWith("/") || url.startsWith("file://")
-        if (isLocalPath) {
+        val builder = if (isLocalPath) {
             val cleanPath = url.removePrefix("file://").substringBefore('?')
             ImageRequest.Builder(context)
                 .data(java.io.File(cleanPath))
-                .memoryCacheKey(url)
-                .crossfade(false)
-                .build()
+                .memoryCacheKey("$url#$effectiveSizePx")
         } else {
             ImageRequest.Builder(context)
                 .data(url)
-                .crossfade(false)
-                .build()
+                .memoryCacheKey("$url#$effectiveSizePx")
         }
+        builder
+            .size(effectiveSizePx, effectiveSizePx)
+            .precision(coil.size.Precision.INEXACT)
+            .allowRgb565(true)
+            .crossfade(false)
+            .build()
     }
     AsyncImage(
         model = request,
         contentDescription = null,
         contentScale = contentScale,
+        onError = if (onError != null) { { onError() } } else null,
         modifier = modifier,
     )
 }

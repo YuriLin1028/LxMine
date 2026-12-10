@@ -56,22 +56,34 @@ export struct StickyHomeChipsHost {
 @Component
 export struct HomeChips {
   @Prop active: string = 'banner';
-  @Prop hiddenSectionsJson: string = '[]';
+  @Prop @Watch('onHiddenChanged') hiddenSectionsJson: string = '[]';
   @Prop wide: boolean = false;
   @StorageProp('lxmineBoostImmersive') private boostImmersive: boolean = false;
   @State private barWidth: number = 0;
   @State private pressed: string = '';
+  private cachedVisibleChips: HomeChipItem[] = HOME_CHIP_ITEMS;
   onChip: (anchor: string) => void = () => {};
 
-  private visibleChips(): HomeChipItem[] {
+  aboutToAppear(): void {
+    this.onHiddenChanged();
+  }
+
+  private onHiddenChanged(): void {
     let hidden: string[] = [];
     try {
       const parsed = JSON.parse(this.hiddenSectionsJson || '[]') as Object;
       if (Array.isArray(parsed)) hidden = parsed.filter((v: Object) => typeof v === 'string').map((v: Object) => v as string);
     } catch (_) {}
-    if (!hidden.length) return HOME_CHIP_ITEMS;
+    if (!hidden.length) {
+      this.cachedVisibleChips = HOME_CHIP_ITEMS;
+      return;
+    }
     const set = new Set<string>(hidden);
-    return HOME_CHIP_ITEMS.filter((c: HomeChipItem) => !set.has(c.anchor));
+    this.cachedVisibleChips = HOME_CHIP_ITEMS.filter((c: HomeChipItem) => !set.has(c.anchor));
+  }
+
+  private visibleChips(): HomeChipItem[] {
+    return this.cachedVisibleChips;
   }
 
   private sidePad(): number {
@@ -171,6 +183,7 @@ export struct HomeChips {
             }
               .width('100%')
               .height(40 + HOME_CHIPS_VERTICAL_PAD * 2)
+              .align(Alignment.Start)
               .scrollable(ScrollDirection.Horizontal)
               .scrollBar(BarState.Off)
               .fadingEdge(false)

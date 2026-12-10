@@ -1,7 +1,8 @@
 import { socket } from '@kit.NetworkKit';
 import { buffer } from '@kit.ArkTS';
-import { PullSyncRequest, AnnounceMessage } from './LanDiscovery';
+import { PullSyncRequest, AnnounceMessage, LanHandoffClaimRequest } from './LanDiscovery';
 import { LanPushResponse, PeerSummary, IntroducedPeer } from './LanSyncClient';
+import { Song } from '../model/Song';
 
 // 鸿蒙端局域网同步接收端：最小 HTTP 服务（TCPSocketServer）。
 // 实现 /ping、/pair、/vouch、/unpair、/push、/auto-playlists、/pull、/receipt。
@@ -77,6 +78,24 @@ export interface AutoSyncServerReply {
   changed: boolean;
   syncDigest: string;
   playlists: Object[];
+}
+
+export interface HandoffClaimServerReply {
+  accepted: boolean;
+  paused: boolean;
+  song?: Song;
+  queue?: Song[];
+  positionMs?: number;
+  playing?: boolean;
+  message?: string;
+}
+
+interface HandoffClaimBody {
+  protocol?: string;
+  type?: string;
+  device?: BundleDevice;
+  songKey?: string;
+  pausePeer?: boolean;
 }
 
 interface BundleShape {
@@ -158,6 +177,7 @@ export class LanSyncServer {
   private vouchHandler: ((voucherId: string, introduced: IntroducedPeer) => VouchHandlerReply) | null = null;
   private unpairHandler: ((peerId: string) => void) | null = null;
   private peerAnnounceHandler: ((peer: AnnounceMessage, remoteAddress: string) => void) | null = null;
+  private handoffClaimHandler: ((claim: LanHandoffClaimRequest) => HandoffClaimServerReply | null) | null = null;
   private autoSyncEnabled: boolean = false;
   private queue: SyncIncoming[] = [];
   private connections: Map<number, socket.TCPSocketConnection> = new Map();
@@ -170,6 +190,7 @@ export class LanSyncServer {
   onAcceptVouch(handler: (voucherId: string, introduced: IntroducedPeer) => VouchHandlerReply): void { this.vouchHandler = handler; }
   onUnpair(handler: (peerId: string) => void): void { this.unpairHandler = handler; }
   onPeerAnnounce(handler: (peer: AnnounceMessage, remoteAddress: string) => void): void { this.peerAnnounceHandler = handler; }
+  onHandoffClaim(handler: (claim: LanHandoffClaimRequest) => HandoffClaimServerReply | null): void { this.handoffClaimHandler = handler; }
   onAutoPlaylists(handler: (peerId: string, peerName: string, peerDigest: string, playlistsJson: string) => AutoSyncServerReply): void { this.autoPlaylistHandler = handler; }
 
   private isTrusted(peerId: string, token: string): boolean {
@@ -416,6 +437,31 @@ export class LanSyncServer {
     }
     if (head.method === 'POST' && head.path === '/lxlia-sync/unpair') {
       this.handleUnpair(conn, body);
+      return;
+    }
+    if (head.method === 'POST' && head.path === '/lxlia-sync/handoff-claim') {
+      try {
+        const req = JSON.parse(body) as HandoffClaimBody;
+        const peerId = req?.device?.id ?? '';
+        if (!req || req.protocol !== PROTOCOL || !peerId || peerId === this.deviceId) {
+          this.reply(conn, 400, '{"accepted":false,"message":"invalid handoff claim"}');
+          return;
+        }
+        const reply = this.handoffClaimHandler ? this.handoffClaimHandler({
+          peerId,
+          peerName: req.device?.name ?? 'LxMine',
+          peerPlatform: req.device?.platform ?? 'unknown',
+          songKey: typeof req.songKey === 'string' ? req.songKey : '',
+          pausePeer: req.pausePeer !== false,
+        }) : null;
+        if (!reply || !reply.accepted || !reply.song) {
+          this.reply(conn, 404, '{"accepted":false,"message":"no active playback"}');
+          return;
+        }
+        this.reply(conn, 200, JSON.stringify(reply));
+      } catch (_) {
+        this.reply(conn, 400, '{"accepted":false,"message":"invalid json"}');
+      }
       return;
     }
     if (head.method === 'POST' && head.path === '/lxlia-sync/auto-playlists') {

@@ -33,6 +33,16 @@ object LyricParser {
                     val time = (if (relative) part.groupValues[1].toLong() else start + part.groupValues[1].toLong()) + offset
                     words.add(LyricWord(part.groupValues[3], time, part.groupValues[2].toLongOrNull() ?: 0))
                 }
+                if (words.isEmpty()) {
+                    val qrcMatcher = Regex("([^(\\n]+)\\((\\d+),(\\d+)\\)").findAll(body)
+                    for (part in qrcMatcher) {
+                        val wText = part.groupValues[1]
+                        if (wText.isNotEmpty()) {
+                            val time = (part.groupValues[2].toLongOrNull() ?: start) + offset
+                            words.add(LyricWord(wText, time, part.groupValues[3].toLongOrNull() ?: 0))
+                        }
+                    }
+                }
                 val text = if (words.isNotEmpty()) {
                     words.joinToString("") { it.text }
                 } else {
@@ -47,10 +57,10 @@ object LyricParser {
             val tagBody = tagRegex.replace(row, "").trim()
             val text = tagBody
                 .replace(Regex("<\\d{1,3}:\\d{2}(?:[.:]\\d{1,3})?>"), "")
-                .replace(Regex("<-?\\d+,-?\\d+>"), "")
+                .replace(Regex("<-?\\d+,-?\\d+(?:,-?\\d+)?>"), "")
             for (tag in tags) {
                 val words = mutableListOf<LyricWord>()
-                val relativeMatcher = Regex("<(-?\\d+),(-?\\d+)>([^<]*)").findAll(tagBody)
+                val relativeMatcher = Regex("<(-?\\d+),(-?\\d+)(?:,-?\\d+)?>([^<]*)").findAll(tagBody)
                 for (relative in relativeMatcher) {
                     words.add(
                         LyricWord(
@@ -60,20 +70,22 @@ object LyricParser {
                         )
                     )
                 }
-                val matcher = Regex("(<\\d{1,3}:\\d{2}(?:[.:]\\d{1,3})?>)([^<]*)").findAll(tagBody)
-                for (part in matcher) {
-                    words.add(
-                        LyricWord(
-                            part.groupValues[2],
-                            stamp(part.groupValues[1]) + offset + stamp(tag) - stamp(tags[0]),
-                            0,
+                if (words.isEmpty()) {
+                    val matcher = Regex("(<\\d{1,3}:\\d{2}(?:[.:]\\d{1,3})?>)([^<]*)").findAll(tagBody)
+                    for (part in matcher) {
+                        words.add(
+                            LyricWord(
+                                part.groupValues[2],
+                                stamp(part.groupValues[1]) + offset + stamp(tag) - stamp(tags[0]),
+                                0,
+                            )
                         )
-                    )
-                }
-                for (index in 0 until words.size - 1) {
-                    words[index] = words[index].copy(
-                        durationMs = (words[index + 1].timeMs - words[index].timeMs).coerceAtLeast(0)
-                    )
+                    }
+                    for (index in 0 until words.size - 1) {
+                        words[index] = words[index].copy(
+                            durationMs = (words[index + 1].timeMs - words[index].timeMs).coerceAtLeast(0)
+                        )
+                    }
                 }
                 result.add(LyricLine(stamp(tag) + offset, text, words))
             }
@@ -140,20 +152,27 @@ object LyricService {
         val id = java.net.URLEncoder.encode(song.id, "UTF-8")
         return when (song.source) {
             "wy" -> {
-                val data = runCatching {
-                    JSONObject(Http.get("https://music.163.com/api/song/lyric?id=$id&lv=-1&kv=-1&tv=-1&rv=-1&yv=-1&ytv=-1&yrv=-1", "https://music.163.com/"))
-                }.getOrNull() ?: return PublicLyricBundle()
+                val v1 = runCatching {
+                    JSONObject(Http.get("https://music.163.com/api/song/lyric/v1?id=$id&lv=0&kv=0&tv=0&rv=0&yv=0&ytv=0&yrv=0", "https://music.163.com/"))
+                }.getOrNull()
+                val legacy = if (v1 == null || (text(v1, "yrc") == null && text(v1, "lrc") == null)) {
+                    runCatching {
+                        JSONObject(Http.get("https://music.163.com/api/song/lyric?id=$id&lv=-1&kv=-1&tv=-1&rv=-1&yv=-1&ytv=-1&yrv=-1", "https://music.163.com/"))
+                    }.getOrNull()
+                } else null
+                val data = v1 ?: legacy ?: return PublicLyricBundle()
                 PublicLyricBundle(
-                    lines = LyricParser.parse(text(data, "yrc") ?: text(data, "lrc")),
-                    translation = LyricParser.parse(text(data, "ytlrc") ?: text(data, "tlyric")),
-                    romaji = LyricParser.parse(text(data, "yromalrc") ?: text(data, "romalrc")),
+                    lines = LyricParser.parse(text(data, "yrc") ?: legacy?.let { text(it, "yrc") } ?: text(data, "lrc") ?: legacy?.let { text(it, "lrc") }),
+                    translation = LyricParser.parse(text(data, "ytlrc") ?: text(data, "tlyric") ?: legacy?.let { text(it, "ytlrc") ?: text(it, "tlyric") }),
+                    romaji = LyricParser.parse(text(data, "yromalrc") ?: text(data, "romalrc") ?: legacy?.let { text(it, "yromalrc") ?: text(it, "romalrc") }),
                 )
             }
             "tx" -> {
+                val param = if (song.id.all { it.isDigit() }) "songid=$id" else "songmid=$id"
                 val data = runCatching {
                     JSONObject(
                         Http.get(
-                            "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=$id&format=json&nobase64=1",
+                            "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?$param&format=json&nobase64=1",
                             "https://y.qq.com/",
                         )
                     )
@@ -187,9 +206,9 @@ object LyricService {
                 val decoded = if (content.isEmpty()) "" else String(android.util.Base64.decode(content, android.util.Base64.DEFAULT))
                 PublicLyricBundle(LyricParser.parse(decoded))
             }
-            else -> {
+            "kw" -> {
                 val data = runCatching {
-                    JSONObject(Http.get("https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=$id"))
+                    JSONObject(Http.get("https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=$id", "https://m.kuwo.cn/"))
                 }.getOrNull() ?: return PublicLyricBundle()
                 val list = data.optJSONObject("data")?.optJSONArray("lrclist") ?: return PublicLyricBundle()
                 val lines = mutableListOf<LyricLine>()
@@ -199,6 +218,35 @@ object LyricService {
                     lines.add(LyricLine(Math.round(seconds * 1000), row.optString("lineLyric")))
                 }
                 PublicLyricBundle(lines = lines)
+            }
+            else -> {
+                // 华为音乐（hw）及其他平台：直查酷狗公开歌词作首屏秒出通道，精准逐字与封面由 song-assets 并发补齐。
+                val primaryArtist = song.singer.split('、', ',', '&', '/', ';', '，').firstOrNull()?.trim().orEmpty()
+                val kw = listOf(song.name.trim(), primaryArtist).filter { it.isNotEmpty() }.joinToString(" ").trim()
+                if (kw.isEmpty()) return PublicLyricBundle()
+                val search = runCatching {
+                    JSONObject(
+                        Http.get(
+                            "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=" +
+                                java.net.URLEncoder.encode(kw, "UTF-8") +
+                                "&duration=${song.durationMs}"
+                        )
+                    )
+                }.getOrNull() ?: return PublicLyricBundle()
+                val candidate = search.optJSONArray("candidates")?.optJSONObject(0) ?: return PublicLyricBundle()
+                val data = runCatching {
+                    JSONObject(
+                        Http.get(
+                            "https://lyrics.kugou.com/download?ver=1&client=pc&id=" +
+                                java.net.URLEncoder.encode(candidate.optString("id"), "UTF-8") +
+                                "&accesskey=" + java.net.URLEncoder.encode(candidate.optString("accesskey"), "UTF-8") +
+                                "&fmt=lrc&charset=utf8"
+                        )
+                    )
+                }.getOrNull() ?: return PublicLyricBundle()
+                val content = data.optString("content")
+                val decoded = if (content.isEmpty()) "" else String(android.util.Base64.decode(content, android.util.Base64.DEFAULT))
+                PublicLyricBundle(LyricParser.parse(decoded))
             }
         }
     }

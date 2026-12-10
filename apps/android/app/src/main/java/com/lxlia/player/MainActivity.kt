@@ -64,6 +64,15 @@ class MainActivity : ComponentActivity() {
             splashScreen.setOnExitAnimationListener { it.remove() }
         }
         enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) window.isNavigationBarContrastEnforced = false
         @Suppress("DEPRECATION")
         if (Build.VERSION.SDK_INT < 35) window.navigationBarColor = android.graphics.Color.TRANSPARENT
@@ -209,8 +218,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        val pressure = level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+        val moderate = level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE ||
+            level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
             level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        if (moderate) {
+            runCatching { coil.Coil.imageLoader(this).memoryCache?.clear() }
+            runCatching { LxMineApp.instance.server.clearCaches() }
+        }
+        val critical = level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+        val pressure = level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            critical ||
             level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
         if (pressure && (!viewModel.foreground || !viewModel.showPlayer)) {
             viewModel.stageMounted = false
@@ -220,8 +239,30 @@ class MainActivity : ComponentActivity() {
             viewModel.mineStageReady = false
             viewModel.foliaStageReady = false
             viewModel.dynamicStageReady = false
-            LxMineApp.instance.server.clearCaches()
+        } else if (critical && viewModel.showPlayer) {
+            // 前台播放页遭遇系统临界内存告警时，优先释放非活跃 WebGL 槽位；低配机自动平滑降级到轻量纯歌词防止被 LMKD 强杀。
+            val eff = viewModel.effectiveStyleName()
+            if (LxMineApp.instance.isLowMemoryDevice && eff != "off") {
+                viewModel.mineStageMounted = false
+                viewModel.foliaStageMounted = false
+                viewModel.mineStageReady = false
+                viewModel.foliaStageReady = false
+                viewModel.dynamicStageReady = false
+                viewModel.dynamicStageFailed = true
+                viewModel.plainStageMounted = true
+            } else if (eff.startsWith("folia-")) {
+                viewModel.mineStageMounted = false
+                viewModel.mineStageReady = false
+            } else {
+                viewModel.foliaStageMounted = false
+                viewModel.foliaStageReady = false
+            }
         }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
     }
 
     override fun onDestroy() {

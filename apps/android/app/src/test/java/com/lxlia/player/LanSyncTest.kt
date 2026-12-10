@@ -530,4 +530,61 @@ class LanSyncTest {
             server.stop()
         }
     }
+
+    @Test
+    fun lanHandoffPlaybackSummaryAndHttpClaimWorkEndToEnd() {
+        val now = System.currentTimeMillis()
+        val playingJson = JSONObject()
+            .put("rev", now)
+            .put("songKey", "wy:1901371647")
+            .put("source", "wy")
+            .put("id", "1901371647")
+            .put("name", "孤勇者")
+            .put("singer", "陈奕迅")
+            .put("albumName", "孤勇者")
+            .put("durationMs", 256_000L)
+            .put("positionMs", 30_000L)
+            .put("playing", true)
+            .put("updatedAt", now - 400L)
+        val summary = com.lxlia.player.lx.LanPlaybackSummary.fromJson(playingJson, now)
+        assertNotNull(summary)
+        assertEquals("wy:1901371647", summary!!.songKey)
+        assertTrue(summary.livePositionMs(summary.receivedAt + 1000L) in 31_300L..31_500L)
+        val pausedSummary = summary.copy(playing = false)
+        assertEquals(30_000L, pausedSummary.livePositionMs(summary.receivedAt + 5000L))
+        assertTrue(com.lxlia.player.lx.LanPlaybackSummary.changed(summary, pausedSummary))
+
+        val server = LanSyncServer()
+        server.setIdentity("dev-source", "Harmony Phone")
+        var pausedCalled = false
+        val song1 = Song(source = "wy", id = "1901371647", name = "孤勇者", singer = "陈奕迅", durationMs = 256_000L)
+        val song2 = Song(source = "tx", id = "0039MnYb0qxYhV", name = "晴天", singer = "周杰伦", durationMs = 269_000L)
+        server.onHandoffClaim = { claim ->
+            assertEquals("dev-receiver", claim.peerId)
+            assertEquals("wy:1901371647", claim.songKey)
+            if (claim.pausePeer) pausedCalled = true
+            JSONObject()
+                .put("accepted", true)
+                .put("paused", claim.pausePeer)
+                .put("song", song1.toJson())
+                .put("queue", org.json.JSONArray().put(song1.toJson()).put(song2.toJson()))
+                .put("positionMs", 45_678L)
+                .put("playing", true)
+        }
+        try {
+            val port = server.start()
+            val peer = LanDevice("dev-source", "Harmony Phone", "harmony", "127.0.0.1", port, now)
+            val result = LanSyncClient.claimHandoff(peer, "dev-receiver", "Android Tablet", "wy:1901371647")
+            assertNotNull(result)
+            assertTrue(result!!.accepted)
+            assertTrue(result.paused)
+            assertTrue(pausedCalled)
+            assertEquals(45_678L, result.positionMs)
+            assertEquals("1901371647", result.song?.id)
+            assertEquals(2, result.queue.size)
+            assertEquals("0039MnYb0qxYhV", result.queue[1].id)
+        } finally {
+            server.stop()
+        }
+    }
 }

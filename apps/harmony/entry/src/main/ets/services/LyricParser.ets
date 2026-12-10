@@ -31,22 +31,40 @@ export function parseLrc(lrc: string): LyricLine[] {
     const tags = row.match(/\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/g);
     if (!tags) continue;
     const body = row.replace(/\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/g, '').trim();
-    const text = body.replace(/<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>/g, '').replace(/<-?\d+,-?\d+>/g, '');
+    const text = body
+      .replace(/<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>/g, '')
+      .replace(/<-?\d+,-?\d+(?:,-?\d+)?>/g, '')
+      .replace(/\(-?\d+,-?\d+(?:,-?\d+)?\)/g, '');
     for (const tag of tags) {
       const words: LyricWord[] = [];
-      const relativeMatcher = /<(-?\d+),(-?\d+)>([^<]*)/g;
+      let hasExplicitDur = false;
+      const relativeMatcher = /<(-?\d+),(-?\d+)(?:,-?\d+)?>([^<]*)/g;
       let relative: RegExpExecArray | null = relativeMatcher.exec(body);
       while (relative) {
         words.push({ text: relative[3], timeMs: stamp(tag) + Number(relative[1]) + offset, durationMs: Math.max(0, Number(relative[2])) });
+        hasExplicitDur = true;
         relative = relativeMatcher.exec(body);
       }
-      const matcher = /(<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>)([^<]*)/g;
-      let part: RegExpExecArray | null = matcher.exec(body);
-      while (part) {
-        words.push({ text: part[2], timeMs: stamp(part[1]) + offset + stamp(tag) - stamp(tags[0]), durationMs: 0 });
-        part = matcher.exec(body);
+      if (!words.length) {
+        const qrcMatcher = /([^\(\r\n]+?)\((\d+),(\d+)(?:,\d+)?\)/g;
+        let qrcPart: RegExpExecArray | null = qrcMatcher.exec(body);
+        while (qrcPart) {
+          words.push({ text: qrcPart[1], timeMs: Number(qrcPart[2]) + offset, durationMs: Math.max(0, Number(qrcPart[3])) });
+          hasExplicitDur = true;
+          qrcPart = qrcMatcher.exec(body);
+        }
       }
-      for (let i = 0; i < words.length - 1; i++) words[i].durationMs = Math.max(0, words[i + 1].timeMs - words[i].timeMs);
+      if (!words.length) {
+        const matcher = /(<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>)([^<]*)/g;
+        let part: RegExpExecArray | null = matcher.exec(body);
+        while (part) {
+          words.push({ text: part[2], timeMs: stamp(part[1]) + offset + stamp(tag) - stamp(tags[0]), durationMs: 0 });
+          part = matcher.exec(body);
+        }
+      }
+      if (!hasExplicitDur) {
+        for (let i = 0; i < words.length - 1; i++) words[i].durationMs = Math.max(0, words[i + 1].timeMs - words[i].timeMs);
+      }
       result.push({ timeMs: stamp(tag) + offset, text, words });
     }
   }

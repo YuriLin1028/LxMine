@@ -2,7 +2,7 @@
  * independently normalized here; transport and encryption are injected for Node / ArkWeb. */
 (function (root) {
   'use strict';
-  const sources = ['kw', 'kg', 'wy', 'tx', 'mg', 'qishui'];
+  const sources = ['kw', 'kg', 'wy', 'tx', 'mg', 'qishui', 'hw'];
   const str = value => value == null ? '' : String(value);
   const clean = value => str(value).replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'");
   const number = value => Math.max(0, Number(value) || 0);
@@ -241,7 +241,7 @@
     return clean(value).normalize('NFKC').toLowerCase().replace(/[\s·・]/g, '').replace(/[（]/g, '(').replace(/[）]/g, ')');
   }
   async function matchSong(original, io) {
-    if (original.source !== 'qishui' && original.source !== 'mg') return original;
+    if (original.source !== 'qishui' && original.source !== 'mg' && original.source !== 'hw') return original;
     const pref = Array.isArray(original.matchSources) && original.matchSources.length ? original.matchSources : ['wy', 'tx', 'kg', 'kw'];
     return findMatchingSong(original, io, pref);
   }

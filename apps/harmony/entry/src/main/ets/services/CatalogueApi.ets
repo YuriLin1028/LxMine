@@ -1,13 +1,22 @@
 import { Song } from '../model/Song';
 import { LxHost } from './LxRuntime';
 import { LxSearchSource, LxSearchResult } from './SearchApi';
+import { huaweiMusic } from './HuaweiMusicService';
 
 export interface CatalogueEntity { id: string; source: string; kind: string; name: string; artist: string; cover: string; count?: number; song?: Song; }
 export interface CatalogueResult { items: CatalogueEntity[]; total: number; page: number; limit: number; warning?: string; hasMore?:boolean; }
 export const SEARCH_KINDS: string[] = ['歌曲', '歌单', '歌手', '专辑', '歌词', '播客'];
 export const SEARCH_KIND_IDS: string[] = ['music', 'songlist', 'artist', 'album', 'lyric', 'podcast'];
 export async function searchCatalogue(host: LxHost, source: LxSearchSource, kind: string, query: string, page: number, cancelled:()=>boolean=()=>false, onProgress:(items:CatalogueEntity[],total:number)=>void=()=>{}): Promise<CatalogueResult> {
-  const sources: string[] = source === 'all' ? (kind === 'songlist' ? ['kw', 'kg', 'wy', 'tx'] : ['wy']) : [source];
+  const sources: string[] = source === 'all'
+    ? (kind === 'songlist'
+        ? ['kw', 'kg', 'wy', 'tx']
+        : kind === 'lyric'
+          ? ['wy', 'tx']
+          : (kind === 'album' || kind === 'artist')
+            ? (huaweiMusic.isDigestConfigured() ? ['wy', 'tx', 'hw'] : ['wy', 'tx'])
+            : ['wy'])
+    : [source];
   const items: CatalogueEntity[] = [];
   const totals: number[] = sources.map(() => 0);
   const responses = await Promise.allSettled(sources.map(async (platform: string, index: number) => {
@@ -15,7 +24,14 @@ export async function searchCatalogue(host: LxHost, source: LxSearchSource, kind
     for (;;) {
       if(cancelled())break;
       let result:CatalogueResult;
-      try{result=JSON.parse(await host.catalogue('search',JSON.stringify({source:platform,type:kind,query,page:next,limit:30}))) as CatalogueResult;}
+      try {
+        if (platform === 'hw') {
+          const hwRes = await huaweiMusic.searchEntities(kind, query, next, 30);
+          result = { items: hwRes.items as CatalogueEntity[], total: hwRes.total, page: next, limit: 30, hasMore: hwRes.hasMore };
+        } else {
+          result = JSON.parse(await host.catalogue('search', JSON.stringify({ source: platform, type: kind, query, page: next, limit: 30 }))) as CatalogueResult;
+        }
+      }
       catch(error){if(!all.length)throw new Error((error as Error).message);warning='网络中断，已保留获取的结果，请重新搜索重试';break;}
       if (cancelled()) break;
       total=Math.max(total,result.total);let added=0;
@@ -39,6 +55,11 @@ export async function searchCatalogue(host: LxHost, source: LxSearchSource, kind
   return { items, total, page, limit: 30, warning:warnings.join('；') };
 }
 export async function catalogueTracks(host: LxHost, entity: CatalogueEntity, page: number = 1, onProgress:(items:Song[],total:number)=>void=()=>{}, cancelled:()=>boolean=()=>false): Promise<LxSearchResult> {
+  if (entity.source === 'hw' || entity.source === 'huawei') {
+    const hwSongs = await huaweiMusic.entityTracks(entity.id, entity.kind);
+    if (!cancelled()) onProgress(hwSongs.slice(), hwSongs.length);
+    return { items: hwSongs, total: hwSongs.length, warning: '' };
+  }
   const items:Song[]=[];const seen:Set<string>=new Set<string>();let total=0,next=1,warning='';
   for(;;){
     if (cancelled()) break;

@@ -26,12 +26,14 @@ fun AppViewModel.playSong(
     preserveQueue: Boolean = false,
     preserveRoam: Boolean = false,
     fromSoundfieldRemote: Boolean = false,
+    preferredBucket: String = "",
 ) {
     if (!fromSoundfieldRemote && soundfieldState.mode == "slave") {
         com.lxlia.player.audio.SoundfieldEngine.sendRemotePlaySong(song)
         return
     }
     pendingPlayback = null
+    matchedFromSongKey = ""
     if (!preserveRoam && roamMode) {
         selected?.let { cur ->
             val dur = duration.takeIf { it > 0L } ?: cur.durationMs
@@ -93,8 +95,8 @@ fun AppViewModel.playSong(
         }
     }
     val index = playList.indexOfFirst { it.key == targetSong.key }.coerceAtLeast(0)
-    // 仅在尚未导入任何音源时跳转设置；已有导入音源时直接全源并发竞速，不因单一激活源失败而阻断播放。
-    if (local.isEmpty() && sources.isEmpty()) {
+    // 仅在尚未导入任何音源且未登录任何可播放平台账号时跳转设置；有账号或音源时并发竞速播放。
+    if (local.isEmpty() && sources.isEmpty() && !com.lxlia.player.lx.PlatformAccountsService.hasAnyPlaybackAccount()) {
         tab = "设置"
         return
     }
@@ -114,11 +116,15 @@ fun AppViewModel.playSong(
     resolving = true
     error = ""
     playbackUrl = ""
+    if (preferredBucket.isEmpty()) {
+        currentResolvedSourceId = ""
+        currentResolvedSourceName = ""
+    }
     updateSmartStage(false)
     loadCoverColors(targetSong)
     loadLyricsFor(targetSong)
     refreshAutoMixPlan()
-    PlaybackController.playFromList(playList, index, startMs, autoPlay)
+    PlaybackController.playFromList(playList, index, startMs, autoPlay, preferredBucket = preferredBucket)
 }
 
 fun AppViewModel.togglePlayback() {
@@ -213,6 +219,7 @@ fun AppViewModel.seek(timeMs: Long) {
     positionMs = target
     livePositionMs = target
     lastPositionUiAt = System.currentTimeMillis()
+    scheduleLanPlaybackAnnounce(force = true)
     autoMixTriggeredKey = ""
     autoMixPreloadRetryAt = 0L
     PlaybackController.seek(target)
@@ -225,14 +232,33 @@ fun AppViewModel.setPlayMode(value: String) {
     save()
 }
 
-fun AppViewModel.setQuality(value: String) {
-    val changed = quality != value
-    quality = value
-    engine.setQuality(value)
+fun AppViewModel.setQuality(value: String, bucketOverride: String? = null, showToast: Boolean = false) {
+    val bucket = com.lxlia.player.model.QualityCatalog.normalizeBucket(bucketOverride ?: activeQualityBucket())
+    val normVal = com.lxlia.player.model.QualityCatalog.normalizeValue(bucket, value, quality)
+    val nextPrefs = qualityPrefs.toMutableMap().apply { put(bucket, normVal) }
+    val changed = qualityPrefs[bucket] != normVal
+    qualityPrefs = com.lxlia.player.model.QualityCatalog.normalizePrefs(nextPrefs, quality)
+    if (bucket == "lx") quality = normVal
+    engine.setQualityPrefs(qualityPrefs)
     save()
+    if (showToast) {
+        val bLabel = com.lxlia.player.model.QualityCatalog.bucketLabel(bucket)
+        val qLabel = com.lxlia.player.model.QualityCatalog.labelFor(bucket, normVal)
+        notify("已切换${bLabel}音质为 $qLabel", 1600)
+    }
     val cur = selected
-    if (changed && cur != null && cur.source != "local") {
-        playSong(cur, queue.ifEmpty { listOf(cur) }, startMs = positionMs, autoPlay = playing)
+    val curBucket = activeQualityBucket()
+    if (changed && cur != null && cur.source != "local" && (bucket == curBucket || currentResolvedSourceId.isEmpty())) {
+        val resumeMs = maxOf(livePositionMs, positionMs).coerceAtLeast(0L)
+        playSong(
+            cur,
+            queue.ifEmpty { listOf(cur) },
+            startMs = resumeMs,
+            autoPlay = playing,
+            preserveQueue = true,
+            preserveRoam = roamMode,
+            preferredBucket = bucket,
+        )
     }
 }
 
@@ -270,23 +296,59 @@ private fun AppViewModel.switchSearchQueueToPlaylist(song: Song, target: MusicPl
     return false
 }
 
-fun AppViewModel.like(song: Song) {
+fun AppViewModel.likeLocalDirect(song: Song, silent: Boolean = false): Boolean {
     val existingFav = playlists.firstOrNull { it.isFavorite }
     val favorite = (existingFav ?: createPlaylist("我的收藏", true)).copy(
         isFavorite = true,
         name = existingFav?.name?.takeIf { it.isNotEmpty() && it != "我喜欢的" } ?: "我的收藏",
     )
     val baseLists = if (existingFav == null) playlists + favorite else playlists
-    val wasLiked = song.key in likedKeys
+    val wasLiked = favorite.songs.any { it.key == song.key }
     val next = playlistWithSong(favorite, song, wasLiked)
     playlists = baseLists.map { if (it.id == next.id) next else it }
-    if (openedPlaylist?.id == next.id) openedPlaylist = next
+    if (openedPlaylist?.id == next.id) {
+        openedPlaylist = next.copy(songs = displayFavoriteSongs())
+    }
     if (!wasLiked && switchSearchQueueToPlaylist(song, next)) {
-        notify("已收藏，后续播放已切换为「我的收藏」", 2200)
+        if (!silent) notify("已收藏，后续播放已切换为「我的收藏」", 2200)
+    } else if (!silent) {
+        notify(if (wasLiked) "已取消收藏" else "已添加到「我的收藏」", 1600)
     }
     save()
     scheduleAutoPlaylistSync()
     refreshPersonalizationIfNeeded()
+    return !wasLiked
+}
+
+fun AppViewModel.like(song: Song) {
+    val loggedIn = loggedInAccountPlatforms()
+    if (!isMergedPlatformFavorites() && loggedIn.isNotEmpty()) {
+        openHuaweiFavoritePicker(song)
+        return
+    }
+    val want = !liked(song)
+    if (want != isLocalLiked(song)) {
+        likeLocalDirect(song, silent = loggedIn.isNotEmpty())
+    }
+    if (isMergedPlatformFavorites() && loggedIn.isNotEmpty()) {
+        val nativePlat = com.lxlia.player.lx.PlaybackRacer.normalizeAccountPlatform(song.source)
+        val targets = if (want) {
+            if (nativePlat.isNotEmpty() && nativePlat in loggedIn) listOf(nativePlat)
+            else loggedIn.filter { p ->
+                if (p == "hw") huaweiStatus.config.syncFavorites
+                else accountsStatus.accounts[p]?.syncOptions?.syncFavorites != false
+            }
+        } else {
+            loggedIn.filter { isSongLikedOnPlatform(song, it) }
+        }
+        if (targets.isEmpty()) {
+            notify(if (want) "已添加到「我的收藏」" else "已取消收藏", 1600)
+        } else {
+            targets.forEachIndexed { idx, p ->
+                togglePlatformFavoriteBidirectional(p, song, forceWant = want, silent = idx > 0)
+            }
+        }
+    }
 }
 
 fun AppViewModel.collectSongsBatch(songs: List<Song>) {
@@ -402,6 +464,9 @@ fun AppViewModel.collectSongsToPlaylist(
     save()
     scheduleAutoPlaylistSync()
     refreshPersonalizationIfNeeded()
+    if (playlistPlatformOf(target) != "lm") {
+        toAdd.forEach { s -> syncCloudPlaylistSongIfNeeded(target.id, s, add = true) }
+    }
     notify(
         if (skipped > 0) "已收藏 ${toAdd.size} 首到「${target.name}」（跳过 $skipped 首重复）"
         else "已收藏 ${toAdd.size} 首到「${target.name}」",
@@ -409,11 +474,25 @@ fun AppViewModel.collectSongsToPlaylist(
     )
 }
 
-/** 与鸿蒙相同，居中对话框列出全部 LX 歌单，包含「我喜欢的」。 */
-fun AppViewModel.addToPlaylist(song: Song) {
-    val candidates = playlists.filter { it.kind == "lx" }
+/** 严格过滤掉收藏/我喜欢、最近播放与本地音乐，仅保留可添加歌曲的目标歌单。 */
+fun isAddTargetPlaylist(playlist: MusicPlaylist): Boolean {
+    if (playlist.isFavorite) return false
+    if (playlist.kind.isNotEmpty() && playlist.kind != "lx") return false
+    val id = playlist.id.trim().lowercase()
+    if (id.isEmpty()) return false
+    if (id == "huawei-favorites" || id == "huawei-recent") return false
+    if (id.endsWith(":fav") || id.endsWith(":recent")) return false
+    return true
+}
+
+/** 固定独立页两步流程（先选平台、再选该平台下的非收藏歌单，可随时返回重选平台）。 */
+fun AppViewModel.addToPlaylist(song: Song, preserveReturnParent: Boolean = false) {
+    val candidates = playlists.filter { isAddTargetPlaylist(it) }
+    moreSubSheet = ""
+    if (!preserveReturnParent) returnSheetAfterSub = ""
     addToPlaylistSong = song
     addToPlaylistChoices = candidates
+    addToPlaylistPlatform = ""
     sheet = "添加到歌单"
     showSheet = true
 }
@@ -424,6 +503,8 @@ fun AppViewModel.commitAddToPlaylist(playlistId: String) {
     if (song == null || list == null) {
         showSheet = false
         addToPlaylistSong = null
+        addToPlaylistPlatform = ""
+        returnSheetAfterSub = ""
         return
     }
     val next = playlistWithSong(list, song)
@@ -432,10 +513,13 @@ fun AppViewModel.commitAddToPlaylist(playlistId: String) {
     val switched = switchSearchQueueToPlaylist(song, next)
     save()
     scheduleAutoPlaylistSync()
+    syncCloudPlaylistSongIfNeeded(list.id, song, add = true)
     message = if (switched) "已添加到「${list.name}」，后续播放已切换为该歌单" else "已添加到「${list.name}」"
-    if (switched) notify(message, 2200)
+    notify(message, if (switched) 2200 else 1800)
     showSheet = false
     addToPlaylistSong = null
+    addToPlaylistPlatform = ""
+    returnSheetAfterSub = ""
 }
 
 fun AppViewModel.downloadSong(song: Song) {
@@ -450,7 +534,7 @@ fun AppViewModel.downloadSong(song: Song) {
         return
     }
     val added = downloads.enqueueBatch(
-        listOf(com.lxlia.player.lx.DownloadEnqueueSpec(song = song, quality = quality))
+        listOf(com.lxlia.player.lx.DownloadEnqueueSpec(song = song, quality = effectiveQualityForSong(song)))
     )
     if (added > 0) {
         message = "已加入下载队列「${song.name}」，可在曲库下载页精准管理"
@@ -517,7 +601,7 @@ fun AppViewModel.executeBatchDownloadToTree(treeUri: android.net.Uri) {
         for (song in songs) {
             if (downloads.offline(song).isNotEmpty()) cachedSongs.add(song)
             else if (!downloads.isDownloadedOrActive(song)) {
-                toQueue.add(com.lxlia.player.lx.DownloadEnqueueSpec(song = song, quality = quality, targetTreeUri = treeUri))
+                toQueue.add(com.lxlia.player.lx.DownloadEnqueueSpec(song = song, quality = effectiveQualityForSong(song), targetTreeUri = treeUri))
             }
         }
         val queued = if (toQueue.isNotEmpty()) downloads.enqueueBatch(toQueue) else 0
@@ -913,12 +997,15 @@ fun AppViewModel.loadCoverColors(song: Song) {
         if (cover.isNotEmpty() && cover != song.coverUrl) {
             applyHydratedCovers(mapOf(song.key to cover))
         }
-        if (selected?.key != song.key) return@launch
+        if (selected?.key != song.key && matchedFromSongKey != song.key) return@launch
+        val activeSongKey = selected?.key ?: song.key
         val publicLines = LyricParser.parse(assets?.optString("lyric").orEmpty())
         val publicExact = assets?.optBoolean("exactIdMatch", false) == true && publicLines.isNotEmpty()
-        val sameSongLyrics = lyricsSongKey == song.key
-        if (publicLines.isNotEmpty() && (!sameSongLyrics || publicExact || (!lyricsExactMatched && publicLines.size > lyrics.size) || lyrics.isEmpty())) {
-            lyricsSongKey = song.key
+        val sameSongLyrics = lyricsSongKey == activeSongKey
+        val publicHasWords = publicLines.any { it.words.size > 1 }
+        val currentHasWords = lyrics.any { it.words.size > 1 }
+        if (publicLines.isNotEmpty() && (!sameSongLyrics || publicExact || (publicHasWords && !currentHasWords) || (!lyricsExactMatched && publicLines.size > lyrics.size) || lyrics.isEmpty())) {
+            lyricsSongKey = activeSongKey
             if (publicExact) lyricsExactMatched = true
             lyrics = publicLines
             if (!sameSongLyrics || publicExact || translatedLyrics.isEmpty()) translatedLyrics = LyricParser.parse(assets?.optString("tlyric").orEmpty())
@@ -929,7 +1016,7 @@ fun AppViewModel.loadCoverColors(song: Song) {
         }
         if (cover.isNotEmpty()) {
             val colors = app.coverPalette.colors(cover)
-            if (selected?.key == song.key) {
+            if (selected?.key == activeSongKey) {
                 coverColors = colors
                 updateSmartStage(false)
                 syncDesktopLyricsOverlay()
@@ -938,13 +1025,15 @@ fun AppViewModel.loadCoverColors(song: Song) {
     }
 }
 
-/** 歌词 100% 级联兜底：无论自定义源返回结果如何，缺词或缺封面均合并 song-assets 并回写全局状态。 */
+/** 歌词渐进流式秒出 + 100% 级联兜底：直连原生通道、song-assets 与自定义源三路并发，先到先显，逐字/翻译/封面后到无缝原地升级。 */
 fun AppViewModel.loadLyricsFor(song: Song, retryCount: Int = 0) {
     val token = ++lyricLoadToken
+    lyricLoadingKey = song.key
     if (song.source == "local") {
         val localLines = LyricParser.parse(localMusic.lyricFor(song))
-        if (localLines.isNotEmpty() && selected?.key == song.key) {
-            lyricsSongKey = song.key
+        if (localLines.isNotEmpty() && (selected?.key == song.key || matchedFromSongKey == song.key)) {
+            lyricLoadingKey = ""
+            lyricsSongKey = selected?.key ?: song.key
             lyrics = localLines
             translatedLyrics = emptyList()
             romajiLyrics = emptyList()
@@ -954,46 +1043,93 @@ fun AppViewModel.loadLyricsFor(song: Song, retryCount: Int = 0) {
         }
     }
     viewModelScope.launch {
-        val media = runCatching {
-            engine.lyricAndCoverBundle(song, lyricPrefs.showTranslation, lyricPrefs.showRomaji)
-        }.getOrNull()
-        if (token != lyricLoadToken || selected?.key != song.key) return@launch
-        if (media != null) {
-            val sameSongLyrics = lyricsSongKey == song.key
-            if (media.lines.isNotEmpty() && (!sameSongLyrics || media.exactIdMatch || (!lyricsExactMatched && media.lines.size >= lyrics.size) || lyrics.isEmpty())) {
-                lyricsSongKey = song.key
+        suspend fun applyIncoming(media: com.lxlia.player.lx.ResolvedSongMedia) {
+            if (token != lyricLoadToken || (selected?.key != song.key && matchedFromSongKey != song.key)) return
+            val activeSongKey = selected?.key ?: song.key
+            val sameSongLyrics = lyricsSongKey == activeSongKey
+            val incomingHasWords = media.lines.any { it.words.size > 1 }
+            val currentHasWords = lyrics.any { it.words.size > 1 }
+            var changed = false
+            if (media.lines.isNotEmpty() && (!sameSongLyrics || lyrics.isEmpty() || (media.exactIdMatch && !(currentHasWords && !incomingHasWords)) || (incomingHasWords && !currentHasWords) || (!lyricsExactMatched && media.lines.size > lyrics.size))) {
+                lyricsSongKey = activeSongKey
                 if (media.exactIdMatch) lyricsExactMatched = true
                 lyrics = media.lines
+                changed = true
             }
-            if (media.translation.isNotEmpty()) {
-                lyricsSongKey = song.key
+            if (media.translation.isNotEmpty() && (!sameSongLyrics || translatedLyrics.isEmpty() || media.exactIdMatch)) {
+                lyricsSongKey = activeSongKey
                 translatedLyrics = media.translation
-            } else if (!sameSongLyrics) {
+                changed = true
+            } else if (!sameSongLyrics && translatedLyrics.isNotEmpty()) {
                 translatedLyrics = emptyList()
+                changed = true
             }
-            if (media.romaji.isNotEmpty()) {
-                lyricsSongKey = song.key
+            if (media.romaji.isNotEmpty() && (!sameSongLyrics || romajiLyrics.isEmpty() || media.exactIdMatch)) {
+                lyricsSongKey = activeSongKey
                 romajiLyrics = media.romaji
-            } else if (!sameSongLyrics) {
+                changed = true
+            } else if (!sameSongLyrics && romajiLyrics.isNotEmpty()) {
                 romajiLyrics = emptyList()
+                changed = true
             }
-            updateStageTranslations()
-            PlaybackController.setLyrics(if (lyricsSongKey == song.key) lyrics else emptyList(), lyricOffset)
+            if (changed) {
+                updateStageTranslations()
+                PlaybackController.setLyrics(if (lyricsSongKey == activeSongKey) lyrics else emptyList(), lyricOffset)
+                updateSmartStage(true)
+                refreshAutoMixPlan()
+            }
             if (media.coverUrl.isNotEmpty() && media.coverUrl != song.coverUrl) {
                 applyHydratedCovers(mapOf(song.key to media.coverUrl))
                 val colors = app.coverPalette.colors(media.coverUrl)
-                if (selected?.key == song.key) {
+                if (selected?.key == activeSongKey) {
                     coverColors = colors
                     syncDesktopLyricsOverlay()
                 }
             }
-            updateSmartStage(true)
-            refreshAutoMixPlan()
         }
-        val currentSongHasLyrics = lyricsSongKey == song.key && lyrics.isNotEmpty()
+
+        // 三路并发，先到先显，彻底消除"歌词缓好几秒"与"需来回切歌才出现"。
+        val fastJob = if (song.source != "local") {
+            viewModelScope.launch {
+                val direct = withContext(Dispatchers.IO) {
+                    runCatching { com.lxlia.player.lx.LyricService.publicBundle(song) }.getOrNull()
+                }
+                if (direct != null && (direct.lines.isNotEmpty() || direct.translation.isNotEmpty() || direct.romaji.isNotEmpty())) {
+                    applyIncoming(
+                        com.lxlia.player.lx.ResolvedSongMedia(
+                            lines = direct.lines,
+                            translation = direct.translation,
+                            romaji = direct.romaji,
+                            coverUrl = song.coverUrl,
+                            exactIdMatch = false,
+                        )
+                    )
+                }
+            }
+        } else null
+        val publicJob = viewModelScope.launch {
+            val pub = runCatching { engine.publicSongAssetsMedia(song) }.getOrNull()
+            if (pub != null) applyIncoming(pub)
+        }
+        val customJob = if (song.source != "local") {
+            viewModelScope.launch {
+                val custom = runCatching { engine.customLyricMedia(song) }.getOrNull()
+                if (custom != null && (custom.lines.isNotEmpty() || custom.translation.isNotEmpty() || custom.romaji.isNotEmpty())) {
+                    applyIncoming(custom)
+                }
+            }
+        } else null
+
+        fastJob?.join()
+        publicJob.join()
+        customJob?.join()
+        if (lyricLoadingKey == song.key) lyricLoadingKey = ""
+        if (token != lyricLoadToken || (selected?.key != song.key && matchedFromSongKey != song.key)) return@launch
+        val activeSongKey = selected?.key ?: song.key
+        val currentSongHasLyrics = lyricsSongKey == activeSongKey && lyrics.isNotEmpty()
         if (retryCount < 2 && (!currentSongHasLyrics || selected?.coverUrl.isNullOrEmpty())) {
             delay(if (retryCount == 0) 1200 else 3200)
-            if (token == lyricLoadToken && selected?.key == song.key) {
+            if (token == lyricLoadToken && (selected?.key == song.key || matchedFromSongKey == song.key)) {
                 loadCoverColors(selected ?: song)
                 loadLyricsFor(selected ?: song, retryCount = retryCount + 1)
             }
@@ -1007,10 +1143,12 @@ fun AppViewModel.reloadLyricExtras() {
 
 /** 翻译与罗马音按 ±650ms 就近对齐主歌词时间戳后合并为舞台副歌词。 */
 fun AppViewModel.updateStageTranslations() {
+    val alignedTrans = LyricParser.alignAuxToMain(lyrics, translatedLyrics)
+    val alignedRoma = LyricParser.alignAuxToMain(lyrics, romajiLyrics)
     val grouped = linkedMapOf<Long, MutableList<String>>()
     val merged = buildList {
-        if (lyricPrefs.showTranslation) addAll(LyricParser.alignAuxToMain(lyrics, translatedLyrics))
-        if (lyricPrefs.showRomaji) addAll(LyricParser.alignAuxToMain(lyrics, romajiLyrics))
+        if (lyricPrefs.showTranslation) addAll(alignedTrans)
+        if (lyricPrefs.showRomaji) addAll(alignedRoma)
     }
     val placeholderRe = Regex("^[\\\\/\\-—–_~·•\\s]+$")
     for (line in merged) {
@@ -1023,6 +1161,7 @@ fun AppViewModel.updateStageTranslations() {
         LyricLine(time, values.joinToString("\n"))
     }
     PlaybackController.setTranslationLines(stageTranslations)
+    PlaybackController.setAuxLyrics(alignedTrans, alignedRoma)
 }
 
 fun AppViewModel.setLyricColorMode(value: String) {
@@ -1156,6 +1295,7 @@ fun AppViewModel.syncPeerPlayerFromSoundfield(snap: com.lxlia.player.audio.Sound
         if (nextKey != sfPeerSongKey) {
             sfPeerSongKey = nextKey
             pendingPlayback = null
+    matchedFromSongKey = ""
             selected = remoteSong
             duration = remoteSong.durationMs
             positionMs = sl.posMs
@@ -1200,6 +1340,7 @@ fun AppViewModel.exitPeerPlayerFromSoundfield() {
     sfPeerTickJob = null
     sfPeerSongKey = ""
     pendingPlayback = null
+    matchedFromSongKey = ""
     resolving = false
     val cur = selected
     if (cur != null && cur.source == "local" && localMusic.pathFor(cur).isEmpty() && downloads.offline(cur).isEmpty()) {
@@ -1655,7 +1796,14 @@ fun AppViewModel.persistAutoMatchedSong(original: Song, matched: Song) {
         PlaybackController.replaceQueueSong(qIdx, original.key, merged)
     }
     if (selected?.key == original.key) {
+        matchedFromSongKey = original.key
         selected = merged
+        if (lyricsSongKey == original.key) {
+            lyricsSongKey = merged.key
+        }
+        if (lyrics.isEmpty() && lyricLoadingKey != original.key && lyricLoadingKey != merged.key) {
+            loadLyricsFor(merged)
+        }
     }
     if (recentSongs.any { it.key == original.key }) {
         recentSongs = recentSongs.map { if (it.key == original.key) merged else it }.distinctBy { it.key }
@@ -1950,6 +2098,7 @@ fun AppViewModel.advanceRoam(step: Int, completed: Boolean = false, skipHistory:
     if (completed) flushListenHabit(completed = true)
     if (step < 0) {
         if (roamHistory.isEmpty()) {
+            PlaybackController.clearSeamlessSwitch()
             notify("已经是随心听第一首了", 1600)
             return
         }
@@ -1978,6 +2127,7 @@ fun AppViewModel.advanceRoam(step: Int, completed: Boolean = false, skipHistory:
             next = popValid()
         }
         if (next == null) {
+            PlaybackController.clearSeamlessSwitch()
             notify("暂时没有获取到新的随心听推荐，请检查网络后重试", 2200)
             return@launch
         }
@@ -2247,6 +2397,7 @@ fun AppViewModel.previewSecondary(): String = lyricSecondary(lyricPrefs, coverCo
 fun AppViewModel.savePlayback(persist: Boolean = false) {
     val song = selected ?: return
     if (!storeReady || pendingPlayback != null) return
+    scheduleLanPlaybackAnnounce(force = persist)
     val now = System.currentTimeMillis()
     if (!persist && now - lastDiskSaveAt < 15000) return
     lastDiskSaveAt = now
@@ -2264,8 +2415,8 @@ fun AppViewModel.restorePlaybackIfReady() {
     if (intro || !storeReady) return
     val saved = pendingPlayback ?: return
     if (!resumeOnStartup && !saved.explicit) {
-        if (saved.song.source != "local" && !engine.ready) return
         pendingPlayback = null
+    matchedFromSongKey = ""
         playing = false
         loadCoverColors(saved.song)
         loadLyricsFor(saved.song)
@@ -2273,6 +2424,7 @@ fun AppViewModel.restorePlaybackIfReady() {
     }
     if (!engine.ready && localMusic.pathFor(saved.song).isEmpty() && downloads.offline(saved.song).isEmpty()) return
     pendingPlayback = null
+    matchedFromSongKey = ""
     playSong(
         saved.song,
         saved.queue.ifEmpty { listOf(saved.song) },

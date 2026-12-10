@@ -18,9 +18,18 @@ export interface DesktopLyricDisplayLine {
   active: boolean;
 }
 
+export interface DesktopLyricWordSpan {
+  text: string;
+  state: number;
+}
+
 export interface DesktopLyricState {
   mainText: string;
   subText: string;
+  translationText: string;
+  romajiText: string;
+  wordSpans: DesktopLyricWordSpan[];
+  progress: number;
   lines: DesktopLyricDisplayLine[];
   lineCount: number;
   primaryColor: string;
@@ -69,6 +78,10 @@ export class HarmonyPcWindowService {
   syncLyrics(state: DesktopLyricState): void {
     AppStorage.setOrCreate('lxmine_pc_lyric_main', state.mainText || 'LxMine');
     AppStorage.setOrCreate('lxmine_pc_lyric_sub', state.subText || '');
+    AppStorage.setOrCreate('lxmine_pc_lyric_trans', state.translationText || '');
+    AppStorage.setOrCreate('lxmine_pc_lyric_roma', state.romajiText || '');
+    AppStorage.setOrCreate('lxmine_pc_lyric_spans_json', JSON.stringify(state.wordSpans || []));
+    AppStorage.setOrCreate('lxmine_pc_lyric_progress', Math.max(0, Math.min(1, Number(state.progress) || 0)));
     AppStorage.setOrCreate('lxmine_pc_lyric_lines_json', JSON.stringify(state.lines || []));
     AppStorage.setOrCreate('lxmine_pc_lyric_line_count', Math.max(1, Math.min(5, Math.round(state.lineCount || 3))));
     AppStorage.setOrCreate('lxmine_pc_lyric_color', state.primaryColor || '#7DD3FC');
@@ -77,6 +90,17 @@ export class HarmonyPcWindowService {
     AppStorage.setOrCreate('lxmine_pc_lyric_scale', Math.max(0.72, Math.min(1.55, Number(state.fontSizeScale) || 1)));
     AppStorage.setOrCreate('lxmine_pc_lyric_playing', !!state.playing);
     AppStorage.setOrCreate('lxmine_pc_lyric_locked', !!state.locked);
+  }
+
+  async focusMainWindow(): Promise<void> {
+    const stage = AppStorage.get<window.WindowStage>('lxmine_window_stage');
+    if (!stage) return;
+    try {
+      const main = stage.getMainWindowSync();
+      try { await main.restore(); } catch (_) {}
+      try { await main.recover(); } catch (_) {}
+      try { await main.showWindow(); } catch (_) {}
+    } catch (_) {}
   }
 
   syncWallpaperState(state: WallpaperStageState): void {
@@ -113,7 +137,7 @@ export class HarmonyPcWindowService {
         const minW = Math.round(360 * density);
         const minH = Math.round(112 * density);
         const defaultW = Math.min(Math.round(1040 * density), Math.max(Math.round(600 * density), Math.round(disp.width * 0.52)));
-        const defaultH = Math.round((lineCount >= 5 ? 276 : (lineCount >= 3 ? 218 : (lineCount >= 2 ? 186 : 158))) * density);
+        const defaultH = Math.round((lineCount >= 5 ? 316 : (lineCount >= 3 ? 256 : (lineCount >= 2 ? 224 : 196))) * density);
         const winW = savedBounds && savedBounds.width >= minW
           ? Math.min(disp.width, Math.max(minW, Math.round(savedBounds.width)))
           : defaultW;
@@ -169,15 +193,17 @@ export class HarmonyPcWindowService {
     }
   }
 
-  async resizeDesktopLyricsForLines(lineCount: number): Promise<void> {
+  async resizeDesktopLyricsForLines(lineCount: number, auxCount: number = 0): Promise<void> {
     if (!this.lyricWin) return;
     try {
       const disp = display.getDefaultDisplaySync();
       const density = Math.max(1, Number(disp.densityPixels) || 1);
       const rect = this.lyricWin.getWindowProperties().windowRect;
+      const baseH = lineCount >= 5 ? 296 : (lineCount >= 3 ? 236 : (lineCount >= 2 ? 204 : 176));
+      const extraH = Math.max(0, Math.min(2, auxCount)) * 28;
       const targetH = Math.min(
         Math.round(disp.height * 0.68),
-        Math.round((lineCount >= 5 ? 276 : (lineCount >= 3 ? 218 : (lineCount >= 2 ? 186 : 158))) * density)
+        Math.round((baseH + extraH) * density)
       );
       const curW = rect && rect.width > 0 ? rect.width : Math.round(760 * density);
       await this.lyricWin.resize(curW, targetH);

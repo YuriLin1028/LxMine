@@ -195,7 +195,7 @@ function createLxManager(options) {
   };
 
   const requestFromSource = async (source, info, timeoutMs, expectedDurationMs, excludeUrlSet) => {
-    const runtime = await withTimeout(getRuntime(source.id), Math.max(9500, timeoutMs), 'init_timeout');
+    const runtime = await withTimeout(getRuntime(source.id), Math.min(Math.max(3500, timeoutMs), 5000), 'init_timeout');
     const declared = runtime.sourceInfo?.sources?.[info?.source];
     if (!declared || !Array.isArray(declared.actions) || !declared.actions.includes('musicUrl')) {
       throw new Error('unsupported_platform');
@@ -257,20 +257,28 @@ function createLxManager(options) {
     };
 
     const runRace = async () => {
-      // 音质阶梯自动降级（flac24bit -> flac -> 320k -> 128k），同时保留 7.5s 宽裕并发超时
-      // 防止响应 4-6s 的高可用音源被 3.6s 过早掐断。
+      // 音质阶梯自动降级（flac24bit -> flac -> 320k -> 128k），同时受总墙钟预算与取消令牌约束，
+      // 避免单首失效曲目挂死 30~90 秒或阻塞后续切歌。
+      const isCancelled = typeof opts.isCancelled === 'function' ? opts.isCancelled : () => false;
+      const totalBudgetMs = Math.max(2500, Number(opts.maxTotalMs) || 8500);
+      const deadline = Date.now() + totalBudgetMs;
       const qualityChain = buildQualityChain(info?.type || '128k');
       for (let qi = 0; qi < qualityChain.length; qi++) {
+        if (isCancelled()) throw new Error('cancelled');
+        const remain = deadline - Date.now();
+        if (remain < 700) break;
         const q = qualityChain[qi];
         const reqInfo = { ...info, type: q };
-        const roundTimeout = qi === 0 ? 7500 : 6000;
+        const roundTimeout = Math.min(remain, qi === 0 ? 4500 : 3000);
         try {
           return await racePool(pool, reqInfo, roundTimeout);
         } catch (_) {
+          if (isCancelled()) throw new Error('cancelled');
+          const remain2 = deadline - Date.now();
           const fallbackPool = candidates.filter(s => !pool.includes(s));
-          if (fallbackPool.length) {
+          if (fallbackPool.length && remain2 >= 900) {
             try {
-              return await racePool(fallbackPool, reqInfo, 5500);
+              return await racePool(fallbackPool, reqInfo, Math.min(remain2, 2500));
             } catch (_) {}
           }
         }

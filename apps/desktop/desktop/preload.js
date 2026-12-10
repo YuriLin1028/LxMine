@@ -20,10 +20,12 @@ contextBridge.exposeInMainWorld('lxMusic', {
   syncSetTransitive: enabled => ipcRenderer.invoke('lansync-set-transitive', Boolean(enabled)),
   syncTriggerAuto: () => ipcRenderer.invoke('lansync-trigger-auto'),
   syncRespond: (id, accepted) => ipcRenderer.invoke('lansync-respond', id, accepted),
-  onSyncEvent: (name, callback) => { if (!['devices-changed','incoming','applied','trusted-changed'].includes(name)) throw Error('Invalid sync event'); const channel='lansync-'+name; const listener=(_event,data)=>callback(data); ipcRenderer.on(channel,listener); return ()=>ipcRenderer.removeListener(channel,listener); },
+  syncUpdatePlayback: payload => ipcRenderer.invoke('lansync-update-playback', payload || null),
+  syncClaimHandoff: (id, songKey) => ipcRenderer.invoke('lansync-claim-handoff', String(id || ''), String(songKey || '')),
+  onSyncEvent: (name, callback) => { if (!['devices-changed','incoming','applied','trusted-changed','handoff-claimed'].includes(name)) throw Error('Invalid sync event'); const channel='lansync-'+name; const listener=(_event,data)=>callback(data); ipcRenderer.on(channel,listener); return ()=>ipcRenderer.removeListener(channel,listener); },
   downloads: () => ipcRenderer.invoke('lxmine-downloads'),
-  download: (song, quality) => ipcRenderer.invoke('lxmine-download', song, quality),
-  downloadBatch: (songs, quality) => ipcRenderer.invoke('lxmine-download-batch', songs, quality),
+  download: (song, quality, options) => ipcRenderer.invoke('lxmine-download', song, quality, options),
+  downloadBatch: (songs, quality, options) => ipcRenderer.invoke('lxmine-download-batch', songs, quality, options),
   cancelDownload: id => ipcRenderer.invoke('lxmine-cancel-download', id),
   pauseDownload: id => ipcRenderer.invoke('lxmine-pause-download', id),
   resumeDownload: id => ipcRenderer.invoke('lxmine-resume-download', id),
@@ -62,6 +64,48 @@ contextBridge.exposeInMainWorld('lxMusic', {
     const listener = (_event, payload) => callback(payload || {});
     ipcRenderer.on('lxmine-update-progress', listener);
     return () => ipcRenderer.removeListener('lxmine-update-progress', listener);
+  },
+  huaweiStatus: () => ipcRenderer.invoke('lxmine-huawei-status'),
+  huaweiSaveConfig: patch => ipcRenderer.invoke('lxmine-huawei-save-config', patch || {}),
+  huaweiImportCredentials: () => ipcRenderer.invoke('lxmine-huawei-import-credentials'),
+  huaweiStartLogin: () => ipcRenderer.invoke('lxmine-huawei-start-login'),
+  huaweiPasswordLogin: payload => ipcRenderer.invoke('lxmine-huawei-password-login', payload || {}),
+  huaweiSaveCredential: payload => ipcRenderer.invoke('lxmine-huawei-save-credential', payload || {}),
+  huaweiClearCredential: () => ipcRenderer.invoke('lxmine-huawei-clear-credential'),
+  huaweiReloginNow: () => ipcRenderer.invoke('lxmine-huawei-relogin-now'),
+  huaweiCancelLogin: () => ipcRenderer.invoke('lxmine-huawei-cancel-login'),
+  huaweiCompleteLogin: input => ipcRenderer.invoke('lxmine-huawei-complete-login', String(input || '')),
+  huaweiRefreshMembership: () => ipcRenderer.invoke('lxmine-huawei-refresh-membership'),
+  huaweiSync: options => ipcRenderer.invoke('lxmine-huawei-sync', options || {}),
+  huaweiCachedTracks: () => ipcRenderer.invoke('lxmine-huawei-cached-tracks'),
+  huaweiToggleFavorite: (song, want) => ipcRenderer.invoke('lxmine-huawei-toggle-favorite', song || {}, want),
+  huaweiFavoriteExists: songCode => ipcRenderer.invoke('lxmine-huawei-favorite-exists', String(songCode || '')),
+  huaweiLogout: opts => ipcRenderer.invoke('lxmine-huawei-logout', opts || {}),
+  onHuaweiChanged: callback => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload || {});
+    ipcRenderer.on('lxmine-huawei-changed', listener);
+    return () => ipcRenderer.removeListener('lxmine-huawei-changed', listener);
+  },
+  accountsStatus: () => ipcRenderer.invoke('lxmine-accounts-status'),
+  accountsCachedFavorites: () => ipcRenderer.invoke('lxmine-accounts-cached-favorites'),
+  accountsCachedRecent: () => ipcRenderer.invoke('lxmine-accounts-cached-recent'),
+  accountsUpdateSettings: patch => ipcRenderer.invoke('lxmine-accounts-update-settings', patch || {}),
+  accountsUpdateSyncOptions: (platform, patch) => ipcRenderer.invoke('lxmine-accounts-update-sync-options', String(platform || ''), patch || {}),
+  accountsBrowserLogin: platform => ipcRenderer.invoke('lxmine-accounts-browser-login', String(platform || '')),
+  accountsCookieLogin: (platform, cookie) => ipcRenderer.invoke('lxmine-accounts-cookie-login', String(platform || ''), String(cookie || '')),
+  accountsRefresh: platform => ipcRenderer.invoke('lxmine-accounts-refresh', platform ? String(platform) : ''),
+  accountsSync: platform => ipcRenderer.invoke('lxmine-accounts-sync', String(platform || '')),
+  accountsLogout: platform => ipcRenderer.invoke('lxmine-accounts-logout', String(platform || '')),
+  accountsToggleFavorite: payload => ipcRenderer.invoke('lxmine-accounts-toggle-favorite', payload || {}),
+  accountsPlaylistCreate: payload => ipcRenderer.invoke('lxmine-accounts-playlist-create', payload || {}),
+  accountsPlaylistDelete: payload => ipcRenderer.invoke('lxmine-accounts-playlist-delete', payload || {}),
+  accountsPlaylistSong: payload => ipcRenderer.invoke('lxmine-accounts-playlist-song', payload || {}),
+  onAccountsChanged: callback => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload || {});
+    ipcRenderer.on('lxmine-accounts-changed', listener);
+    return () => ipcRenderer.removeListener('lxmine-accounts-changed', listener);
   },
 });
 
