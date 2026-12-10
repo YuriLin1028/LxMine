@@ -28,9 +28,12 @@
     #wp-bg { position: fixed; inset: 0; z-index: -1; display: none; overflow: hidden; background: rgba(9, 11, 16, var(--wp-bg-opacity, 0.42)); opacity: var(--wp-bg-opacity, 0.42); transition: opacity .2s ease; }
     body.wallpaper-host #wp-bg { display: block; }
     body.wallpaper-host #viewport { opacity: var(--wp-overall-opacity, 0.95); }
-    #wp-bg-img { position: absolute; inset: -32px; background-position: center; background-size: cover; filter: blur(42px) saturate(1.28) brightness(.52); transform: scale(1.08); transition: background-image .55s ease; }
+    #wp-bg-back { position: absolute; inset: 0; background-position: center; background-size: cover; background-repeat: no-repeat; display: none; }
+    #wp-bg-img { position: absolute; inset: -32px; background-position: center; background-size: cover; background-repeat: no-repeat; filter: blur(42px) saturate(1.28) brightness(.52); transform: scale(1.08); transition: background-image .55s ease; }
+    #wp-bg.custom-mode #wp-bg-img { inset: 0; transition: none; }
+    #wp-bg-vig { position: absolute; inset: 0; pointer-events: none; display: none; }
     body.light-theme #wp-bg { background: rgba(220, 224, 229, var(--wp-bg-opacity, 0.42)); }
-    body.light-theme #wp-bg-img { filter: blur(44px) saturate(1.18) brightness(1.05); opacity: .42; }
+    body.light-theme #wp-bg:not(.custom-mode) #wp-bg-img { filter: blur(44px) saturate(1.18) brightness(1.05); opacity: .42; }
     #wp-bg-scrim { position: absolute; inset: 0; background: radial-gradient(circle at 30% 25%, rgba(125,211,252,.16), rgba(7,9,13,.62) 72%); }
     body.light-theme #wp-bg-scrim { background: radial-gradient(circle at 30% 25%, rgba(255,255,255,.32), rgba(220,224,229,.78) 72%); }
     body.light-theme .line { color: var(--primary, #26303c); }
@@ -44,14 +47,94 @@
   <script src="mine-stage-gestures.js"></script>
 </head>
 <body>
-  <div id="wp-bg"><div id="wp-bg-img"></div><div id="wp-bg-scrim"></div></div>
+  <div id="wp-bg"><div id="wp-bg-back"></div><div id="wp-bg-img"></div><div id="wp-bg-vig"></div><div id="wp-bg-scrim"></div></div>
   <div id="viewport"><div id="lyrics"></div></div><div id="empty">选择一首歌</div>
   <script>
     (() => {
       if (new URLSearchParams(location.search).get('wallpaper') === '1') {
         document.body.classList.add('wallpaper-host');
       }
+      const wpBg = document.getElementById('wp-bg');
+      const wpBgBack = document.getElementById('wp-bg-back');
       const wpBgImg = document.getElementById('wp-bg-img');
+      const wpBgVig = document.getElementById('wp-bg-vig');
+      function applyWallpaperBg(srcObj) {
+        if (!wpBg || !wpBgImg || !document.body.classList.contains('wallpaper-host')) return;
+        const customSrc = String(srcObj.bgImage || '').trim();
+        const bgSrc = customSrc || String(srcObj.cover || '').trim();
+        const urlCss = bgSrc ? `url("${bgSrc.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}")` : 'none';
+        wpBg.classList.toggle('custom-mode', !!customSrc);
+        if (customSrc) {
+          const rawMode = String(srcObj.bgMode || 'cover').toLowerCase();
+          const mode = (rawMode === 'contain' || rawMode === 'stretch' || rawMode === 'tile' || rawMode === 'depth') ? rawMode : 'cover';
+          const blurPx = Math.max(0, Math.min(24, Number(srcObj.bgBlur) || 0));
+          const scaleVal = Math.max(1.0, Math.min(1.6, Number(srcObj.bgScale) || 1.0));
+          const bleed = blurPx > 0 ? (1 + blurPx * 0.0045) : 1;
+          wpBgImg.style.backgroundImage = urlCss;
+          wpBgImg.style.maskImage = 'none';
+          wpBgImg.style.webkitMaskImage = 'none';
+          wpBgImg.style.opacity = '1';
+          wpBgBack.style.display = 'none';
+          wpBgVig.style.display = 'none';
+          if (mode === 'contain') {
+            wpBgBack.style.display = 'block';
+            wpBgBack.style.backgroundImage = urlCss;
+            wpBgBack.style.filter = `blur(${Math.max(24, blurPx + 20)}px) saturate(1.18) brightness(0.68)`;
+            wpBgBack.style.transform = 'scale(1.14)';
+            wpBgImg.style.backgroundSize = 'contain';
+            wpBgImg.style.backgroundRepeat = 'no-repeat';
+            wpBgImg.style.filter = blurPx > 0.1 ? `blur(${blurPx}px)` : 'none';
+            wpBgImg.style.transform = `scale(${scaleVal.toFixed(3)})`;
+          } else if (mode === 'stretch') {
+            wpBgImg.style.backgroundSize = '100% 100%';
+            wpBgImg.style.backgroundRepeat = 'no-repeat';
+            wpBgImg.style.filter = blurPx > 0.1 ? `blur(${blurPx}px)` : 'none';
+            wpBgImg.style.transform = `scale(${(scaleVal * bleed).toFixed(3)})`;
+          } else if (mode === 'tile') {
+            wpBgImg.style.backgroundSize = `${Math.round(240 * scaleVal)}px auto`;
+            wpBgImg.style.backgroundRepeat = 'repeat';
+            wpBgImg.style.filter = blurPx > 0.1 ? `blur(${blurPx}px)` : 'none';
+            wpBgImg.style.transform = bleed > 1.001 ? `scale(${bleed.toFixed(3)})` : 'none';
+          } else if (mode === 'depth') {
+            const frontBlur = Math.round(blurPx * 0.25 * 10) / 10;
+            wpBgBack.style.display = 'block';
+            wpBgBack.style.backgroundImage = urlCss;
+            wpBgBack.style.filter = `blur(${Math.max(18, blurPx + 18)}px) saturate(1.24) brightness(0.82)`;
+            wpBgBack.style.transform = `scale(${(scaleVal * 1.12).toFixed(3)})`;
+            wpBgImg.style.backgroundSize = 'cover';
+            wpBgImg.style.backgroundRepeat = 'no-repeat';
+            wpBgImg.style.filter = frontBlur > 0.1 ? `blur(${frontBlur}px)` : 'none';
+            wpBgImg.style.transform = `scale(${(scaleVal * 1.02).toFixed(3)})`;
+            const mask = 'radial-gradient(ellipse 68% 62% at 50% 46%, #000 24%, rgba(0,0,0,0.82) 48%, transparent 86%)';
+            wpBgImg.style.maskImage = mask;
+            wpBgImg.style.webkitMaskImage = mask;
+            wpBgVig.style.display = 'block';
+            wpBgVig.style.background = 'radial-gradient(ellipse 76% 72% at 50% 46%, transparent 38%, rgba(0,0,0,0.34) 100%)';
+          } else {
+            wpBgImg.style.backgroundSize = 'cover';
+            wpBgImg.style.backgroundRepeat = 'no-repeat';
+            wpBgImg.style.filter = blurPx > 0.1 ? `blur(${blurPx}px)` : 'none';
+            wpBgImg.style.transform = `scale(${(scaleVal * bleed).toFixed(3)})`;
+          }
+        } else {
+          wpBgBack.style.display = 'none';
+          wpBgVig.style.display = 'none';
+          wpBgImg.style.backgroundImage = urlCss;
+          wpBgImg.style.backgroundSize = '';
+          wpBgImg.style.backgroundRepeat = '';
+          wpBgImg.style.filter = '';
+          wpBgImg.style.transform = '';
+          wpBgImg.style.maskImage = '';
+          wpBgImg.style.webkitMaskImage = '';
+          wpBgImg.style.opacity = '';
+        }
+        if (srcObj.wallpaperBgOpacity !== undefined && isFinite(Number(srcObj.wallpaperBgOpacity))) {
+          document.body.style.setProperty('--wp-bg-opacity', String(Math.max(0, Math.min(1, Number(srcObj.wallpaperBgOpacity)))));
+        }
+        if (srcObj.wallpaperOverallOpacity !== undefined && isFinite(Number(srcObj.wallpaperOverallOpacity))) {
+          document.body.style.setProperty('--wp-overall-opacity', String(Math.max(0.2, Math.min(1, Number(srcObj.wallpaperOverallOpacity)))));
+        }
+      }
       const viewport = document.getElementById('viewport');
       const root = document.getElementById('lyrics');
       const empty = document.getElementById('empty');
@@ -413,16 +496,7 @@
             resumePending = false;
             cancelFollow();
           }
-          if (wpBgImg && document.body.classList.contains('wallpaper-host')) {
-            const bgSrc = String(value.bgImage || value.cover || '').trim();
-            wpBgImg.style.backgroundImage = bgSrc ? `url("${bgSrc.replace(/"/g, '\\"')}")` : 'none';
-            if (value.wallpaperBgOpacity !== undefined && isFinite(Number(value.wallpaperBgOpacity))) {
-              document.body.style.setProperty('--wp-bg-opacity', String(Math.max(0, Math.min(1, Number(value.wallpaperBgOpacity)))));
-            }
-            if (value.wallpaperOverallOpacity !== undefined && isFinite(Number(value.wallpaperOverallOpacity))) {
-              document.body.style.setProperty('--wp-overall-opacity', String(Math.max(0.2, Math.min(1, Number(value.wallpaperOverallOpacity)))));
-            }
-          }
+          applyWallpaperBg(value);
           LxMineAppearance.apply(value.appearance);
           const colors = palette = LxMineAppearance.colors({ primary: '#7dd3fc', secondary: '#a5b4fc', ...(value.lyricColors || {}) });
           palette.primary = colors.primary || '#7dd3fc'; palette.secondary = colors.secondary || palette.primary;
@@ -484,6 +558,11 @@
           if (metaVisualChanged) tick(true, initial);
           if (window.__lxmineNative && typeof window.__lxmineNative.visualReady === 'function') window.__lxmineNative.visualReady();
           if (parent !== window) parent.postMessage({ type: 'lxmine-stage-visual-ready' }, location.origin);
+        },
+        setBackground(opts) {
+          if (!opts) return;
+          data = Object.assign({}, data, opts);
+          applyWallpaperBg(data);
         },
         clock(value) {
           applyPlainClockSample(Number(value && value.positionMs) || 0, !!(value && value.playing), false);

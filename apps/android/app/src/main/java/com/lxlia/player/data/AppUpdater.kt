@@ -234,13 +234,16 @@ object AppUpdater {
             ?: assets.firstOrNull { it.first.name.endsWith(".apk", ignoreCase = true) }
         val picked = pickedPair?.first
         val cmp = compareVersions(latest, current)
-        val remoteTimeMs = parseIsoMs(pickedPair?.second?.ifBlank { best.optString("published_at", "") } ?: best.optString("published_at", ""))
+        val pubMs = parseIsoMs(best.optString("published_at", ""))
+        val assetMs = parseIsoMs(pickedPair?.second.orEmpty())
+        val remoteTimeMs = if (assetMs > 0L) assetMs else pubMs
+        val isTrueHotfixAsset = assetMs > 0L && pubMs > 0L && (assetMs - pubMs) > 30 * 60 * 1000L
         val installedSha = if (context != null && cmp == 0 && !picked?.digest.isNullOrEmpty()) installedApkSha256(context) else ""
         val sameVersionNewer = cmp == 0 && picked != null && (
             if (picked.digest.isNotEmpty() && installedSha.isNotEmpty()) {
                 !picked.digest.equals(installedSha, ignoreCase = true) && remoteTimeMs > com.lxlia.player.BuildConfig.BUILD_TIME_MS - 300_000L
             } else {
-                remoteTimeMs > com.lxlia.player.BuildConfig.BUILD_TIME_MS + 60_000L
+                isTrueHotfixAsset && assetMs > com.lxlia.player.BuildConfig.BUILD_TIME_MS + 120_000L
             }
         )
 

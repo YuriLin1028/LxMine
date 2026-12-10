@@ -362,6 +362,12 @@ private fun PlaybackSettingsPanel(vm: AppViewModel) {
             current = vm.mode,
             onSelect = { vm.setPlayMode(it) },
         )
+        ToggleRow(
+            title = "启动时继续播放上次内容",
+            detail = "默认关闭，保留上次歌曲和进度，打开软件保持暂停",
+            value = vm.resumeOnStartup,
+            onChange = { vm.setResumeOnStartup(it) },
+        )
         var autoMixTipOpen by remember { mutableStateOf(false) }
         Row(
             modifier = Modifier.fillMaxWidth().padding(18.dp),
@@ -539,6 +545,78 @@ private fun PlaybackSettingsPanel(vm: AppViewModel) {
     }
 }
 
+private fun bgModeDescription(mode: String): String = when (normalizeBgMode(mode)) {
+    "contain" -> "保持原图比例完整展示不裁切，四周以同图柔焦自然补边"
+    "stretch" -> "忽略原图比例，按容器宽高直接拉伸铺满整个画面"
+    "tile" -> "保持原图比例等比缩放，无缝重复平铺为纹理壁纸"
+    "depth" -> "保持原图比例自动裁切居中，外围光学虚化并叠加景深暗角"
+    else -> "默认模式：保持原图比例自动居中裁切铺满画面，绝不拉伸变形"
+}
+
+@Composable
+private fun WallpaperTuningSection(
+    mode: String,
+    blurDp: Int,
+    scale: Float,
+    onMode: (String) -> Unit,
+    onBlur: (Int) -> Unit,
+    onScale: (Float) -> Unit,
+) {
+    val norm = normalizeBgMode(mode)
+    SelectRow(
+        title = "壁纸显示模式",
+        detail = bgModeDescription(norm),
+        labels = listOf("自动裁切", "完整适应", "拉伸铺满", "无缝平铺", "景深虚化"),
+        values = listOf("cover", "contain", "stretch", "tile", "depth"),
+        current = norm,
+        onSelect = onMode,
+    )
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            RowCopy(
+                if (norm == "depth") "景深虚化强度" else "背景模糊",
+                "柔化背景细节、提升前景歌词与文字可读性（景深模式下控制外围虚化与柔焦）",
+                Modifier.weight(1f),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(if (blurDp <= 0) "关闭" else "$blurDp dp", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ACCENT)
+                SliderResetIcon(active = blurDp > 0, onClick = { onBlur(0) })
+            }
+        }
+        GlassSlider(
+            value = blurDp.coerceIn(0, 24).toFloat(),
+            onValueChange = { onBlur(it.roundToInt().coerceIn(0, 24)) },
+            valueRange = 0f..24f,
+            step = 1f,
+        )
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            RowCopy(
+                "画面缩放",
+                if (norm == "tile") "调节平铺纹理的单块尺寸与重复密度" else "微调背景图画面放大比例（100%–160%）",
+                Modifier.weight(1f),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("${(scale * 100f).roundToInt()}%", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ACCENT)
+                SliderResetIcon(active = abs(scale - 1.0f) > 0.005f, onClick = { onScale(1.0f) })
+            }
+        }
+        GlassSlider(
+            value = (scale * 100f).roundToInt().coerceIn(100, 160).toFloat(),
+            onValueChange = { onScale((it / 100f).coerceIn(1.0f, 1.6f)) },
+            valueRange = 100f..160f,
+            step = 2f,
+        )
+    }
+}
+
 @Composable
 private fun AppearanceSettingsPanel(vm: AppViewModel) {
     var tipOpen by remember { mutableStateOf(false) }
@@ -605,13 +683,23 @@ private fun AppearanceSettingsPanel(vm: AppViewModel) {
                 modifier = Modifier.weight(1f),
             )
             Box(
-                modifier = Modifier.clip(RoundedCornerShape(16.dp)).background(ACCENT).clickable { pickStageBgLauncher.launch("image/*") }.padding(horizontal = 12.dp, vertical = 7.dp),
+                modifier = Modifier.pressDeform().clip(RoundedCornerShape(16.dp)).background(ACCENT).clickable { pickStageBgLauncher.launch("image/*") }.padding(horizontal = 12.dp, vertical = 7.dp),
             ) { Text("选择图片", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = ON_ACCENT) }
             if (vm.stageBgImagePath.isNotEmpty()) {
                 Box(
-                    modifier = Modifier.clip(RoundedCornerShape(16.dp)).background(CHIP_BG).clickable { vm.clearStageBgImage() }.padding(horizontal = 12.dp, vertical = 7.dp),
+                    modifier = Modifier.pressDeform().clip(RoundedCornerShape(16.dp)).background(CHIP_BG).clickable { vm.clearStageBgImage() }.padding(horizontal = 12.dp, vertical = 7.dp),
                 ) { Text("恢复默认", fontSize = 12.sp, color = TEXT) }
             }
+        }
+        if (vm.stageBgImagePath.isNotEmpty()) {
+            WallpaperTuningSection(
+                mode = vm.stageBgMode,
+                blurDp = vm.stageBgBlur,
+                scale = vm.stageBgScale,
+                onMode = { vm.updateStageBgMode(it) },
+                onBlur = { vm.updateStageBgBlur(it) },
+                onScale = { vm.updateStageBgScale(it) },
+            )
         }
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -638,15 +726,23 @@ private fun AppearanceSettingsPanel(vm: AppViewModel) {
                 modifier = Modifier.weight(1f),
             )
             Box(
-                modifier = Modifier.clip(RoundedCornerShape(16.dp)).background(ACCENT).clickable { pickPageBgLauncher.launch("image/*") }.padding(horizontal = 12.dp, vertical = 7.dp),
+                modifier = Modifier.pressDeform().clip(RoundedCornerShape(16.dp)).background(ACCENT).clickable { pickPageBgLauncher.launch("image/*") }.padding(horizontal = 12.dp, vertical = 7.dp),
             ) { Text("选择图片", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = ON_ACCENT) }
             if (vm.pageBgImagePath.isNotEmpty()) {
                 Box(
-                    modifier = Modifier.clip(RoundedCornerShape(16.dp)).background(CHIP_BG).clickable { vm.clearPageBgImage() }.padding(horizontal = 12.dp, vertical = 7.dp),
+                    modifier = Modifier.pressDeform().clip(RoundedCornerShape(16.dp)).background(CHIP_BG).clickable { vm.clearPageBgImage() }.padding(horizontal = 12.dp, vertical = 7.dp),
                 ) { Text("恢复默认", fontSize = 12.sp, color = TEXT) }
             }
         }
         if (vm.pageBgImagePath.isNotEmpty()) {
+            WallpaperTuningSection(
+                mode = vm.pageBgMode,
+                blurDp = vm.pageBgBlur,
+                scale = vm.pageBgScale,
+                onMode = { vm.updatePageBgMode(it) },
+                onBlur = { vm.updatePageBgBlur(it) },
+                onScale = { vm.updatePageBgScale(it) },
+            )
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     RowCopy("背景显示强度", "深浅模式下自动叠加文字可读保护蒙层", Modifier.weight(1f))
@@ -857,12 +953,6 @@ private fun AppearanceSettingsPanel(vm: AppViewModel) {
 private fun GeneralSettingsPanel(vm: AppViewModel) {
     SectionLabel("行为与交互")
     SettingsCard {
-        ToggleRow(
-            title = "启动时继续播放上次内容",
-            detail = "默认关闭，保留歌曲和进度，打开软件保持暂停",
-            value = vm.resumeOnStartup,
-            onChange = { vm.setResumeOnStartup(it) },
-        )
         ToggleRow(
             title = "双击刷新同步重算推荐",
             detail = "双击首页左上角标题刷新时，同时重洗猜你喜欢与每日推荐内容",

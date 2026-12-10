@@ -1158,7 +1158,7 @@ private fun SongListInputQueue(
                     }
                 },
                 onLike = { vm.like(song) },
-                onMore = { vm.addToPlaylist(song) },
+                onMore = { vm.openSubSheetFromSheet("播放队列") { vm.addToPlaylist(song, preserveReturnParent = true) } },
                 onDownload = { vm.downloadSong(song) },
                 onPlayNext = if (!roamSingle && vm.selected?.key != song.key) ({ vm.playNext(song) }) else null,
                 onSwitchPlatform = if (!roamSingle && song.source != "local") ({ vm.openSwitchPlatformFromQueue(index, song) }) else null,
@@ -1199,6 +1199,10 @@ private fun AddToPlaylistSheetContent(
     val loggedIn = vm.loggedInAccountPlatforms()
     val chosenPlat = vm.addToPlaylistPlatform
     val targetSongKey = vm.addToPlaylistSong?.key.orEmpty()
+
+    androidx.activity.compose.BackHandler(enabled = chosenPlat.isNotEmpty()) {
+        vm.addToPlaylistPlatform = ""
+    }
 
     AnimatedContent(
         targetState = chosenPlat,

@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include <hilog/log.h>
@@ -477,6 +478,10 @@ struct PlaySession {
     std::atomic<bool> decodeEos{false};
     std::atomic<bool> codecError{false};
     std::atomic<bool> interrupted{false};
+    std::atomic<bool> needResumeRenderer{false};
+    std::atomic<bool> needPauseRenderer{false};
+    std::atomic<bool> mutedByInterrupt{false};
+    std::atomic<float> duckGain{1.0f};
     std::atomic<int64_t> pendingSeekMs{-1};
 
     std::atomic<int32_t> sampleRate{44100};
@@ -581,7 +586,11 @@ struct PlaySession {
             return;
         }
         uint8_t* addr = OH_AVBuffer_GetAddr(buffer);
-        if (addr && attr.size > 0) {
+        if (s->stopRequested.load() || !addr || attr.size <= 0) {
+            OH_AudioCodec_FreeOutputBuffer(codec, index);
+            return;
+        }
+        {
             if (!s->ptsAnchored.exchange(true) && attr.pts >= 0) {
                 int64_t ptsMs = attr.pts / 1000LL;
                 if (s->startMs <= 200 || std::abs(ptsMs - s->startMs) < 15000) {
@@ -695,7 +704,9 @@ struct PlaySession {
             fxSnapshot = gFxParams;
         }
         s->dsp.syncIfNeeded(fxSnapshot);
-        float vol = std::clamp(gMasterVolume.load(), 0.0f, 1.0f);
+        float vol = s->mutedByInterrupt.load()
+            ? 0.0f
+            : std::clamp(gMasterVolume.load() * s->duckGain.load(), 0.0f, 1.0f);
         s->dsp.processStereoToS16(s->renderScratch.data(), out, reqFrames, vol);
 
         if (got > 0) {
@@ -713,40 +724,89 @@ struct PlaySession {
     ) {
         auto* s = static_cast<PlaySession*>(userData);
         if (!s || s->stopRequested.load()) return;
+        OH_LOG_INFO(LOG_APP, "NativeFx OnInterrupt type=%{public}d hint=%{public}d",
+                    static_cast<int>(type), static_cast<int>(hint));
         if (hint == AUDIOSTREAM_INTERRUPT_HINT_PAUSE || hint == AUDIOSTREAM_INTERRUPT_HINT_STOP) {
             s->paused.store(true);
             s->interrupted.store(true);
+            s->needResumeRenderer.store(false);
+            if (type == AUDIOSTREAM_INTERRUPT_SHARE) {
+                s->needPauseRenderer.store(true);
+            }
             s->setState("paused");
-        } else if (hint == AUDIOSTREAM_INTERRUPT_HINT_RESUME && s->interrupted.exchange(false)) {
-            s->paused.store(false);
-            s->setState("playing");
+            s->inCv.notify_all();
+        } else if (hint == AUDIOSTREAM_INTERRUPT_HINT_RESUME) {
+            s->duckGain.store(1.0f);
+            s->mutedByInterrupt.store(false);
+            if (s->interrupted.exchange(false) || s->paused.load()) {
+                s->paused.store(false);
+                s->needPauseRenderer.store(false);
+                // 必须在非回调线程重新启动 OH_AudioRenderer（必要时重建），否则 HiCar/系统打断恢复后有进度无声音
+                s->needResumeRenderer.store(true);
+                s->inCv.notify_all();
+            }
+        } else if (hint == AUDIOSTREAM_INTERRUPT_HINT_DUCK) {
+            s->duckGain.store(0.28f);
+        } else if (hint == AUDIOSTREAM_INTERRUPT_HINT_UNDUCK) {
+            s->duckGain.store(1.0f);
+        } else if (hint == AUDIOSTREAM_INTERRUPT_HINT_MUTE) {
+            s->mutedByInterrupt.store(true);
+        } else if (hint == AUDIOSTREAM_INTERRUPT_HINT_UNMUTE) {
+            s->mutedByInterrupt.store(false);
+            if (!s->paused.load() && !s->interrupted.load()) {
+                s->needResumeRenderer.store(true);
+                s->inCv.notify_all();
+            }
+        }
+    }
+
+    static void OnOutputDeviceChange(
+        OH_AudioRenderer* renderer, void* userData,
+        OH_AudioStream_DeviceChangeReason reason
+    ) {
+        auto* s = static_cast<PlaySession*>(userData);
+        if (!s || s->stopRequested.load()) return;
+        OH_LOG_INFO(LOG_APP, "NativeFx OutputDeviceChange reason=%{public}d", static_cast<int>(reason));
+        if (reason == REASON_OLD_DEVICE_UNAVAILABLE) {
+            s->paused.store(true);
+            s->interrupted.store(false);
+            s->needPauseRenderer.store(true);
+            s->setState("paused");
+            s->inCv.notify_all();
+        } else if (!s->paused.load() && !s->interrupted.load()) {
+            // HiCar / 蓝牙 / 扬声器路由切换后核验渲染器仍在 RUNNING，防止静默卡住
+            s->needResumeRenderer.store(true);
+            s->inCv.notify_all();
         }
     }
 
     void pauseRenderer() {
         paused.store(true);
-        std::lock_guard<std::mutex> lk(rendererMu);
-        if (renderer && rendererStarted) {
-            OH_AudioRenderer_Pause(renderer);
-        }
+        interrupted.store(false);
+        needResumeRenderer.store(false);
+        needPauseRenderer.store(true);
         std::string cur;
         {
             std::lock_guard<std::mutex> slk(stateMu);
             cur = state;
         }
         if (cur == "playing" || cur == "loading") setState("paused");
+        inCv.notify_all();
     }
 
     void resumeRenderer() {
         paused.store(false);
         interrupted.store(false);
-        std::lock_guard<std::mutex> lk(rendererMu);
-        if (renderer) {
-            if (OH_AudioRenderer_Start(renderer) == AUDIOSTREAM_SUCCESS) {
-                rendererStarted = true;
-                setState("playing");
-            }
+        duckGain.store(1.0f);
+        mutedByInterrupt.store(false);
+        needPauseRenderer.store(false);
+        needResumeRenderer.store(true);
+        std::string cur;
+        {
+            std::lock_guard<std::mutex> slk(stateMu);
+            cur = state;
         }
+        if (cur == "paused") setState("playing");
         inCv.notify_all();
     }
 
@@ -790,6 +850,10 @@ struct PlaySession {
                 OH_AVFormat_Destroy(sourceFmt);
                 sourceFmt = nullptr;
             }
+            if (useFd && fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
         };
 
         if (useFd) {
@@ -827,6 +891,12 @@ struct PlaySession {
                 trackFmt = tf;
                 OH_AVFormat_GetStringValue(tf, OH_MD_KEY_CODEC_MIME, &mime);
                 updateSampleMetaFromFormat(tf);
+                if (durationMs.load() <= 0) {
+                    int64_t trackDurUs = 0;
+                    if (OH_AVFormat_GetLongValue(tf, OH_MD_KEY_DURATION, &trackDurUs) && trackDurUs > 0) {
+                        durationMs.store(trackDurUs / 1000LL);
+                    }
+                }
                 break;
             }
             OH_AVFormat_Destroy(tf);
@@ -871,12 +941,16 @@ struct PlaySession {
             return;
         }
 
-        auto ensureRendererReady = [&]() -> bool {
-            std::lock_guard<std::mutex> lk(rendererMu);
-            if (renderer) return true;
-            if (OH_AVFormat* outDesc = OH_AudioCodec_GetOutputDescription(codec)) {
-                updateSampleMetaFromFormat(outDesc);
-                OH_AVFormat_Destroy(outDesc);
+        auto createRendererLocked = [&](bool startNow) -> bool {
+            if (renderer) {
+                OH_AudioRenderer_Stop(renderer);
+                OH_AudioRenderer_Release(renderer);
+                renderer = nullptr;
+                rendererStarted = false;
+            }
+            if (builder) {
+                OH_AudioStreamBuilder_Destroy(builder);
+                builder = nullptr;
             }
             int32_t sr = std::clamp(sampleRate.load(), 8000, 192000);
             sampleRate.store(sr);
@@ -891,11 +965,11 @@ struct PlaySession {
             OH_AudioStreamBuilder_SetRendererInfo(builder, AUDIOSTREAM_USAGE_MUSIC);
             OH_AudioStreamBuilder_SetRendererWriteDataCallback(builder, OnWriteData, this);
             OH_AudioStreamBuilder_SetRendererInterruptCallback(builder, OnInterrupt, this);
+            OH_AudioStreamBuilder_SetRendererOutputDeviceChangeCallback(builder, OnOutputDeviceChange, this);
             if (OH_AudioStreamBuilder_GenerateRenderer(builder, &renderer) != AUDIOSTREAM_SUCCESS || !renderer) {
                 return false;
             }
-            paused.store(!autoPlay);
-            if (autoPlay) {
+            if (startNow) {
                 if (OH_AudioRenderer_Start(renderer) == AUDIOSTREAM_SUCCESS) {
                     rendererStarted = true;
                     setState("playing");
@@ -905,12 +979,79 @@ struct PlaySession {
             } else {
                 setState("paused");
             }
-            OH_LOG_INFO(LOG_APP, "NativeFxPlayer started sr=%{public}d ch=%{public}d dur=%{public}lld",
-                        sr, channels.load(), static_cast<long long>(durationMs.load()));
             return true;
         };
 
+        auto ensureRendererReady = [&]() -> bool {
+            std::lock_guard<std::mutex> lk(rendererMu);
+            if (renderer) return true;
+            if (OH_AVFormat* outDesc = OH_AudioCodec_GetOutputDescription(codec)) {
+                updateSampleMetaFromFormat(outDesc);
+                OH_AVFormat_Destroy(outDesc);
+            }
+            paused.store(!autoPlay);
+            if (!createRendererLocked(autoPlay)) return false;
+            OH_LOG_INFO(LOG_APP, "NativeFxPlayer started sr=%{public}d ch=%{public}d dur=%{public}lld",
+                        sampleRate.load(), channels.load(), static_cast<long long>(durationMs.load()));
+            return true;
+        };
+
+        auto ensureRendererRunningIfNeeded = [&]() {
+            if (needPauseRenderer.exchange(false)) {
+                std::lock_guard<std::mutex> lk(rendererMu);
+                if (renderer) {
+                    OH_AudioRenderer_Pause(renderer);
+                }
+            }
+            if (needResumeRenderer.exchange(false)) {
+                if (!paused.load() && !stopRequested.load()) {
+                    std::lock_guard<std::mutex> lk(rendererMu);
+                    if (renderer) {
+                        OH_AudioStream_State st = AUDIOSTREAM_STATE_INVALID;
+                        OH_AudioRenderer_GetCurrentState(renderer, &st);
+                        if (st == AUDIOSTREAM_STATE_RUNNING) {
+                            rendererStarted = true;
+                            setState("playing");
+                        } else if (OH_AudioRenderer_Start(renderer) == AUDIOSTREAM_SUCCESS) {
+                            rendererStarted = true;
+                            setState("playing");
+                            OH_LOG_INFO(LOG_APP, "NativeFx resumed OH_AudioRenderer after interrupt (prev=%{public}d)",
+                                        static_cast<int>(st));
+                        } else {
+                            OH_LOG_WARN(LOG_APP, "NativeFx Start failed (prev=%{public}d), recreating OH_AudioRenderer",
+                                        static_cast<int>(st));
+                            createRendererLocked(true);
+                        }
+                    }
+                }
+            }
+        };
+
+        auto lastWatchdogAt = std::chrono::steady_clock::now();
+
         while (!stopRequested.load() && !codecError.load()) {
+            ensureRendererRunningIfNeeded();
+            auto nowTp = std::chrono::steady_clock::now();
+            if (nowTp - lastWatchdogAt >= std::chrono::milliseconds(450)) {
+                lastWatchdogAt = nowTp;
+                if (!paused.load() && !interrupted.load() && !stopRequested.load()) {
+                    std::lock_guard<std::mutex> lk(rendererMu);
+                    if (renderer) {
+                        OH_AudioStream_State st = AUDIOSTREAM_STATE_INVALID;
+                        if (OH_AudioRenderer_GetCurrentState(renderer, &st) == AUDIOSTREAM_SUCCESS &&
+                            st != AUDIOSTREAM_STATE_RUNNING) {
+                            OH_LOG_WARN(LOG_APP, "NativeFx watchdog restarting stalled renderer (state=%{public}d)",
+                                        static_cast<int>(st));
+                            if (OH_AudioRenderer_Start(renderer) != AUDIOSTREAM_SUCCESS) {
+                                createRendererLocked(true);
+                            } else {
+                                rendererStarted = true;
+                                setState("playing");
+                            }
+                        }
+                    }
+                }
+            }
             // Handle pending seek
             int64_t seekTarget = pendingSeekMs.exchange(-1);
             if (seekTarget >= 0) {
@@ -1002,9 +1143,14 @@ void StopCurrentSessionLocked() {
     gSession.reset();
     if (s) {
         s->stopRequested.store(true);
+        s->paused.store(true);
         s->inCv.notify_all();
+        // 绝不在 ArkTS UI 主线程调用 worker.join()！
+        // worker 可能正在 OH_AVSource_CreateWithURI / OH_AVDemuxer_ReadSampleBuffer 等待主线程上的 StageAudioProxy
+        // 环回 socket 或慢网络响应，主线程 join 会直接触发循环死锁与 AppFreeze。
+        // worker lambda 已按值持有 std::shared_ptr<PlaySession>，detach 后自行安全退出并执行 cleanup()。
         if (s->worker.joinable()) {
-            s->worker.join();
+            s->worker.detach();
         }
     }
 }
@@ -1061,7 +1207,7 @@ napi_value OpenFd(napi_env env, napi_callback_info info) {
         StopCurrentSessionLocked();
         auto s = std::make_shared<PlaySession>();
         s->useFd = true;
-        s->fd = fd;
+        s->fd = (fd >= 0) ? ::dup(fd) : -1;
         s->fdOffset = std::max<int64_t>(0, offset);
         s->fdSize = std::max<int64_t>(0, size);
         s->startMs = std::max<int64_t>(0, startMs);

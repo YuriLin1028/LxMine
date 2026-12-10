@@ -10,7 +10,7 @@ import { displaySync } from '@kit.ArkGraphics2D';
 
 interface StageLyricColors { primary: string; secondary: string; highlight: string; glow: string; }
 interface StageLyricItem { timeMs: number; text: string; words: Object[]; translation?: string; }
-interface MineRadioMetadata { translationLines: LyricLine[]; lyricColorMode: string; lyricColors: StageLyricColors; id: string; audioUrl: string; mode: string; appearance: string; lines: StageLyricItem[]; name: string; singer: string; cover: string; bgImage: string; bgOpacity: number; wallpaperBgOpacity: number; wallpaperOverallOpacity: number; duration: number; lyricOffset: number; lyricScale: number; lyricLineSpacing: number; lyricMaxLines: number; resetCameraOnSong: boolean; topInset: number; bottomInset: number; positionMs: number; playing: boolean; }
+interface MineRadioMetadata { translationLines: LyricLine[]; lyricColorMode: string; lyricColors: StageLyricColors; id: string; audioUrl: string; mode: string; appearance: string; lines: StageLyricItem[]; name: string; singer: string; cover: string; bgImage: string; bgOpacity: number; bgMode: string; bgBlur: number; bgScale: number; wallpaperBgOpacity: number; wallpaperOverallOpacity: number; duration: number; lyricOffset: number; lyricScale: number; lyricLineSpacing: number; lyricMaxLines: number; resetCameraOnSong: boolean; topInset: number; bottomInset: number; positionMs: number; playing: boolean; }
 class StageInputHost {
   onSeek: (time: number) => void = () => {};
   onReady: () => void = () => {};
@@ -42,6 +42,9 @@ export struct MineRadioStage {
   @Prop @Watch('metadataChanged') light: boolean = false;
   @Prop @Watch('metadataChanged') bgImage: string = '';
   @Prop @Watch('metadataChanged') bgOpacity: number = 0.78;
+  @Prop @Watch('metadataChanged') bgMode: string = 'cover';
+  @Prop @Watch('metadataChanged') bgBlur: number = 0;
+  @Prop @Watch('metadataChanged') bgScale: number = 1.0;
   @Prop wallpaperHost: boolean = false;
   @Prop @Watch('metadataChanged') wallpaperBgOpacity: number = 0.42;
   @Prop @Watch('metadataChanged') wallpaperOverallOpacity: number = 0.95;
@@ -278,6 +281,9 @@ export struct MineRadioStage {
       cover: this.song.coverUrl,
       bgImage: this.bgImage,
       bgOpacity: this.bgOpacity,
+      bgMode: this.bgMode,
+      bgBlur: this.bgBlur,
+      bgScale: this.bgScale,
       wallpaperBgOpacity: this.wallpaperBgOpacity,
       wallpaperOverallOpacity: this.wallpaperOverallOpacity,
       appearance: this.light ? 'light' : 'dark',
@@ -297,6 +303,7 @@ export struct MineRadioStage {
       translationLines: data.translationLines, lyricColorMode: data.lyricColorMode, lyricColors: data.lyricColors,
       id: data.id, audioUrl: data.audioUrl, mode: data.mode, appearance: data.appearance, lines: data.lines,
       name: data.name, singer: data.singer, cover: data.cover, bgImage: data.bgImage, bgOpacity: data.bgOpacity,
+      bgMode: data.bgMode, bgBlur: data.bgBlur, bgScale: data.bgScale,
       wallpaperBgOpacity: data.wallpaperBgOpacity, wallpaperOverallOpacity: data.wallpaperOverallOpacity,
       duration: data.duration, lyricOffset: data.lyricOffset, lyricScale: data.lyricScale,
       lyricLineSpacing: data.lyricLineSpacing, lyricMaxLines: data.lyricMaxLines,

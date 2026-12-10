@@ -73,6 +73,7 @@ export class PlayerService {
   private switchingKeepPlaying: boolean = false;
   private sessionActivated: boolean = false;
   private lastCommittedAssetId: string = '';
+  private lastCommittedArtworkKey: string = '';
   private committedFullMetaSig: string = '';
   private localArtwork: Map<string, Promise<image.PixelMap>> = new Map();
   private chain: Promise<void> = Promise.resolve();
@@ -180,15 +181,57 @@ export class PlayerService {
     this.interruptedByCallScene = false;
     this.duckedBySystem = false;
     this.lastInterruptResumeAt = Date.now();
-    const target = this.player;
-    if (target && target.state === 'playing' && this.ppFadeDirection !== 'out') {
-      try { target.setVolume(this.effectiveGain()); } catch (_) {}
+    if (this.nativeFxMode) {
+      try {
+        const ok = await this.resume();
+        if (ok) return;
+      } catch (_) {}
+      if (this.lastPlayFilePath) {
+        await this.playFile(this.lastPlayFilePath, song, resumePos, true);
+      } else if (this.lastPlayUrl) {
+        await this.playUrl(this.lastPlayUrl, song, resumePos, true);
+      }
       return;
     }
-    try {
-      const ok = await this.resume();
-      if (ok) return;
-    } catch (_) {}
+    const target = this.player;
+    if (target) {
+      this.cancelPlayPauseFade(false);
+      try { target.setVolume(this.effectiveGain()); } catch (_) {}
+      // HiCar 等场景系统强制打断后，AVPlayer 的 JS state 偶发仍停留在 playing 但底层音频流已哑音；
+      // 显式 pause -> 短等待 -> play 重新接管音频输出槽位，确保立刻恢复出声。
+      if (target.state === 'playing') {
+        try {
+          await target.pause();
+          await new Promise<void>((resolve) => setTimeout(resolve, 90));
+          if (this.player === target && !this.switching) {
+            try { target.setVolume(this.effectiveGain()); } catch (_) {}
+            await target.play();
+            this.state = 'playing';
+            this.stateCallback?.('playing');
+            this.updateSession(true);
+            return;
+          }
+        } catch (_) {}
+      }
+      if (['paused', 'prepared', 'completed'].includes(target.state)) {
+        try {
+          await this.beforePlayCallback?.();
+          try { target.setVolume(this.effectiveGain()); } catch (_) {}
+          await target.play();
+          // HiCar 焦点交接偶发存在 ~180ms 竞态，二次核验确保真正恢复播放
+          setTimeout(() => {
+            if (this.player === target && !this.switching && this.autoPlay && target.state === 'paused') {
+              try { target.setVolume(this.effectiveGain()); } catch (_) {}
+              target.play().catch(() => {});
+            }
+          }, 260);
+          this.state = 'playing';
+          this.stateCallback?.('playing');
+          this.updateSession(true);
+          return;
+        } catch (_) {}
+      }
+    }
     if (this.lastPlayFilePath) {
       await this.playFile(this.lastPlayFilePath, song, resumePos, true);
     } else if (this.lastPlayUrl) {
@@ -240,6 +283,7 @@ export class PlayerService {
     if (nextSong) {
       this.current = nextSong;
       this.position = 0;
+      this.nativeFxDurationMs = 0;
       this.lastFullMetaSig = '';
       this.committedFullMetaSig = '';
       this.updateMetadata(false);
@@ -376,7 +420,7 @@ export class PlayerService {
       this.stopNativeFx();
       this.pushNativeFxParams();
       await this.ensureSession();
-      this.session?.activate().catch(() => {});
+      this.session?.activate().then(() => { this.sessionActivated = true; }).catch(() => {});
       if (autoPlay) {
         await this.beforePlayCallback?.();
         await this.startBackground();
@@ -412,6 +456,7 @@ export class PlayerService {
         }
         const st: NativeFxStatus = nativeFx.getStatus();
         if (st.durationMs > 0) {
+          const prevDur = this.nativeFxDurationMs;
           this.nativeFxDurationMs = st.durationMs;
           if (!this.nativeFxCheckedDur) {
             this.nativeFxCheckedDur = true;
@@ -419,6 +464,10 @@ export class PlayerService {
               this.stopNativeFx();
               return;
             }
+          }
+          if (Math.abs(st.durationMs - prevDur) > 500) {
+            this.updateMetadata(false);
+            this.updateSession(true);
           }
         }
         const loadTimedOut = st.state === 'loading' && !this.nativeFxStartedPlaying && (Date.now() - this.nativeFxLoadStartAt > 7500);
@@ -429,12 +478,14 @@ export class PlayerService {
         }
         if (st.state === 'playing') {
           this.nativeFxStartedPlaying = true;
+          this.interruptedBySystem = false;
+          this.interruptedByCallScene = false;
           if (this.nativeFxLastState !== 'playing') {
             this.nativeFxLastState = 'playing';
             this.state = 'playing';
             this.switchingKeepPlaying = false;
             this.stateCallback?.('playing');
-            this.updateMetadata(true);
+            this.updateMetadata(false);
             this.updateSession(true);
             this.startBackground().catch(() => {});
           }
@@ -449,8 +500,12 @@ export class PlayerService {
           this.position = nextPos;
           this.timeCallback?.(nextPos);
           this.updateSingleLyric(false);
-          if (Date.now() - this.lastSessionTick >= 2500) this.updateSession();
+          if (Date.now() - this.lastSessionTick >= 900) this.updateSession();
         } else if (st.state === 'paused') {
+          if (st.interrupted) {
+            this.interruptedBySystem = true;
+            if (this.isCallAudioSceneActive()) this.interruptedByCallScene = true;
+          }
           if (this.nativeFxLastState !== 'paused') {
             this.nativeFxLastState = 'paused';
             this.state = 'paused';
@@ -1463,7 +1518,7 @@ export class PlayerService {
       return;
     }
     const target = this.player;
-    if (this.playPauseFadeEnabled && target && target.state === 'playing') {
+    if (!fromSession && this.playPauseFadeEnabled && target && target.state === 'playing') {
       const startVol = this.ppFadeDirection ? Math.max(0, this.ppFadeVolume) : this.effectiveGain();
       this.cancelPlayPauseFade(false);
       this.ppFadeDirection = 'out';
@@ -1503,7 +1558,11 @@ export class PlayerService {
     }
     this.cancelPlayPauseFade(true);
     if (target?.state === 'playing') await target.pause();
-    if (this.current) { this.state = 'paused'; this.updateSession(); }
+    if (this.current) {
+      this.state = 'paused';
+      this.stateCallback?.('paused');
+      this.updateSession(true);
+    }
   }
   async resume(expectedSongKey?: string): Promise<boolean> {
     this.cancelFade();
@@ -1542,6 +1601,13 @@ export class PlayerService {
         try { target.setVolume(this.effectiveGain()); } catch (_) {}
       }
       await target.play();
+      return true;
+    }
+    if (this.current && (this.lastPlayFilePath || this.lastPlayUrl)) {
+      await this.beforePlayCallback?.();
+      const pos = Math.max(0, this.position || 0);
+      if (this.lastPlayFilePath) await this.playFile(this.lastPlayFilePath, this.current, pos, true);
+      else await this.playUrl(this.lastPlayUrl, this.current, pos, true);
       return true;
     }
     return false;
@@ -1651,24 +1717,24 @@ export class PlayerService {
       const secs = Math.floor((totalCs % 6000) / 100);
       const cs = totalCs % 100;
       const stampStr = `[${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(2, '0')}]`;
-      const row = `${stampStr}${clean}`;
+      // HarmonyOS AVSession 标准 LRC 解析器要求严格单调递增时间戳，严禁重复相同时间标签（否则会导致系统播控歌词滚动解析失效）；
+      // 翻译/罗马音等辅助行以「 / 」行内拼接在同一时间标签上。
+      let combined = clean;
+      if (line.auxLines && line.auxLines.length > 0) {
+        const extras: string[] = [];
+        for (const aux of line.auxLines) {
+          const auxClean = (aux || '').replace(/\r?\n/g, ' ').trim();
+          if (auxClean && auxClean !== clean && !extras.includes(auxClean)) extras.push(auxClean);
+        }
+        if (extras.length > 0) {
+          combined = `${clean} / ${extras.join(' / ')}`;
+        }
+      }
+      const row = `${stampStr}${combined}`;
       const rowBytes = this.utf8ByteLength(row) + (rows.length ? 1 : 0);
       if (totalBytes + rowBytes > MAX_BYTES) break;
       rows.push(row);
       totalBytes += rowBytes;
-      if (line.auxLines && line.auxLines.length > 0) {
-        let exceeded = false;
-        for (const aux of line.auxLines) {
-          const auxClean = (aux || '').replace(/\r?\n/g, ' ').trim();
-          if (!auxClean) continue;
-          const auxRow = `${stampStr}${auxClean}`;
-          const auxBytes = this.utf8ByteLength(auxRow) + 1;
-          if (totalBytes + auxBytes > MAX_BYTES) { exceeded = true; break; }
-          rows.push(auxRow);
-          totalBytes += auxBytes;
-        }
-        if (exceeded) break;
-      }
     }
     return rows.join('\n');
   }
@@ -1741,42 +1807,51 @@ export class PlayerService {
     const artist = fields[1];
     const album = fields[2];
     const overrideNow = fields[3];
-    const fullSig = `${assetId}|${cover}|${this.durationMs()}|${this.lyricVersion}|${this.lyricText.length}`;
-    if (lyricLineOnly) {
-      if (this.committedFullMetaSig === fullSig) {
-        const light: avSession.AVMetadata = (overrideNow || this.carLyricOverrideActive)
-          ? { assetId, title, artist, album, singleLyricText: singleLyric }
-          : { assetId, singleLyricText: singleLyric };
-        this.carLyricOverrideActive = overrideNow;
-        session.setAVMetadata(light).catch(() => {});
-      }
+    const durMs = this.durationMs();
+    const fullSig = `${assetId}|${cover}|${durMs}|${this.lyricVersion}|${this.lyricText.length}`;
+    if (lyricLineOnly && this.committedFullMetaSig === fullSig) {
+      // 同 assetId 轻量刷新仅推送 singleLyricText（及车载 AVRCP 字段），不重传整段 LRC 避免播控歌词重置，
+      // 同时附带 duration 防止局部更新丢失时长。
+      const light: avSession.AVMetadata = (overrideNow || this.carLyricOverrideActive)
+        ? { assetId, title, artist, album, duration: durMs, singleLyricText: singleLyric }
+        : { assetId, duration: durMs, singleLyricText: singleLyric };
+      this.carLyricOverrideActive = overrideNow;
+      session.setAVMetadata(light).catch(() => {});
+      return;
+    }
+    if (lyricLineOnly && this.lastFullMetaSig === fullSig) {
+      // 完整元数据仍在异步提交中，不重复发起图片请求
       return;
     }
     this.carLyricOverrideActive = overrideNow;
     this.lastFullMetaSig = fullSig;
     const metadataId = ++this.metadataId;
+    const artKey = `${assetId}|${cover}`;
     const base: avSession.AVMetadata = {
       assetId,
       title,
       artist,
       album,
-      duration: this.durationMs(),
+      duration: durMs,
       lyric: this.lyricText,
       singleLyricText: singleLyric
     };
     const nextChain = this.metadataChain.catch(() => {}).then(async () => {
       if (metadataId !== this.metadataId || this.session !== session) return;
-      // 切歌首帧立刻推送歌名/歌手/时长，不等待远程封面下载，随后补传封面图；避免实况窗空白或延迟。
-      if (this.lastCommittedAssetId !== assetId) {
-        await session.setAVMetadata(base).catch(() => {});
-        if (metadataId !== this.metadataId || this.session !== session) return;
-        this.lastCommittedAssetId = assetId;
-      }
-      base.mediaImage = await this.artwork(cover);
+      // 只要时长、歌词或曲目有变化，立刻提交文本与完整 LRC/duration，绝不等待远程封面下载，保证播控进度条、时间戳与歌词滚动瞬时生效。
+      await session.setAVMetadata(base).catch(() => {});
       if (metadataId !== this.metadataId || this.session !== session) return;
-      await session.setAVMetadata(base);
       this.lastCommittedAssetId = assetId;
       this.committedFullMetaSig = fullSig;
+      if (this.lastCommittedArtworkKey !== artKey) {
+        const art = await this.artwork(cover);
+        if (metadataId !== this.metadataId || this.session !== session) return;
+        base.mediaImage = art;
+        await session.setAVMetadata(base);
+        this.lastCommittedAssetId = assetId;
+        this.lastCommittedArtworkKey = artKey;
+        this.committedFullMetaSig = fullSig;
+      }
     }).catch((error: BusinessError) => console.error(`[Session] metadata ${error.code} ${error.message}`));
     this.metadataChain = nextChain;
   }
@@ -1851,9 +1926,21 @@ export class PlayerService {
     if (!this.session) return;
     if (!force && this.switchingKeepPlaying && this.state !== 'playing') return;
     this.lastSessionTick = Date.now();
-    this.session.setAVPlaybackState({ state: this.sessionState(), speed: 1,
-      position: { elapsedTime: Math.max(0, this.position), updateTime: Date.now() }
-    }).catch((e: BusinessError) => console.error(`[Session] state ${e.code} ${e.message}`));
+    const st = this.sessionState();
+    const dur = this.durationMs();
+    // HarmonyOS AVPlaybackState::IsValid() 严格要求 speed > 0（传 0 会抛 401 参数校验失败，导致暂停态无法同步到系统播控中心）；
+    // 暂停/停止由 state 枚举区分，speed 恒定传 1.0。
+    const payload: avSession.AVPlaybackState = {
+      state: st,
+      speed: 1,
+      position: { elapsedTime: Math.max(0, Math.round(this.position)), updateTime: Date.now() }
+    };
+    if (dur > 0) payload.duration = dur;
+    this.session.setAVPlaybackState(payload)
+      .catch((e: BusinessError) => {
+        hilog.warn(0x0000, 'LxMine', '[Session] setAVPlaybackState failed code=%{public}d msg=%{public}s', Number(e.code) || 0, String(e.message || ''));
+        console.error(`[Session] state ${e.code} ${e.message}`);
+      });
   }
   private async stopBackground(): Promise<void> {
     if (!this.background || !this.context) { this.background = false; return; }
@@ -1892,6 +1979,7 @@ export class PlayerService {
     this.sessionActivated = false;
     this.switchingKeepPlaying = false;
     this.lastCommittedAssetId = '';
+    this.lastCommittedArtworkKey = '';
     this.committedFullMetaSig = '';
     await this.session?.destroy(); this.session = null;
     for (const artwork of this.localArtwork.values()) await artwork.then((map: image.PixelMap) => map.release()).catch(() => {});

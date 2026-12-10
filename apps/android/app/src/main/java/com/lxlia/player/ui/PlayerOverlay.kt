@@ -76,7 +76,7 @@ fun PlayerOverlay(vm: AppViewModel, controlsReveal: androidx.compose.runtime.Sta
             },
     ) {
         // 无歌词时的占位由舞台自己绘制（与鸿蒙一致），原生层只在解析地址时给一句提示。
-        if (show && vm.resolving) {
+        if (show && vm.resolving && !vm.playing) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
                     "正在准备音乐…",
@@ -94,7 +94,9 @@ fun PlayerOverlay(vm: AppViewModel, controlsReveal: androidx.compose.runtime.Sta
                 .height((vm.statusInset + 86).dp)
                 .background(Brush.verticalGradient(listOf(topWash, Color.Transparent)))
         )
-        Row(
+        val sideStart = maxOf(if (vm.wide) 32f else 14f, vm.leftInset + 10f).dp
+        val sideEnd = maxOf(if (vm.wide) 32f else 14f, vm.rightInset + 10f).dp
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .blockHiddenPlayerChrome(controlsVisible)
@@ -116,59 +118,75 @@ fun PlayerOverlay(vm: AppViewModel, controlsReveal: androidx.compose.runtime.Sta
                         },
                     )
                 }
-                .padding(
-                    start = maxOf(if (vm.wide) 32f else 20f, vm.leftInset + 12f).dp,
-                    end = maxOf(if (vm.wide) 32f else 20f, vm.rightInset + 12f).dp,
-                    top = topOffset,
-                ),
-            horizontalArrangement = Arrangement.spacedBy(if (vm.wide) 8.dp else 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .padding(start = sideStart, end = sideEnd, top = topOffset),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            MaterialIconButton("ic_back.svg", "返回", diameter = 38.dp, onClick = { vm.showPlayer = false })
-            if (vm.roamMode) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(if (vm.wide) 8.dp else 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                MaterialIconButton("ic_back.svg", "返回", diameter = 38.dp, onClick = { vm.showPlayer = false })
+                if (vm.roamMode && vm.wide) {
+                    GlassSurface(
+                        shape = RoundedCornerShape(18.dp),
+                        interactive = false,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Box(Modifier.size(7.dp).clip(CircleShape).background(ACCENT))
+                            Text("随心听模式", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TEXT, maxLines = 1)
+                        }
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                // 统一对齐鸿蒙顶栏顺序：投播 -> 自组声场 -> 分享 -> 耳返 -> 动效 -> 沉浸
+                CastBall(vm)
+                val sfActive = vm.soundfieldActive()
+                MaterialIconButton(
+                    icon = if (sfActive) "ic_soundfield_on.svg" else "ic_soundfield.svg",
+                    label = "自组声场 Beta",
+                    diameter = 38.dp,
+                    selected = sfActive,
+                    systemSymbol = false,
+                    onClick = { vm.openSheet("自组声场") },
+                )
+                val shareContext = androidx.compose.ui.platform.LocalContext.current
+                MaterialIconButton("ic_share_official.svg", "分享歌曲", diameter = 38.dp, onClick = {
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        vm.shareCurrent(shareContext)
+                    }
+                })
+                MaterialIconButton(
+                    icon = if (vm.earMonitorState.active) "mic_on.svg" else "mic.svg",
+                    label = "耳返",
+                    diameter = 38.dp,
+                    selected = vm.earMonitorState.active,
+                    systemSymbol = false,
+                    onClick = { vm.openSheet("耳返监听") },
+                )
+                StyleBall(vm)
+                // 横屏与竖屏统一显示沉浸模式入口；双指上滑或返回键退出沉浸。
+                MaterialIconButton("fullscreen.svg", "沉浸模式", diameter = 38.dp, onClick = { vm.toggleStageControls(false) })
+            }
+            if (vm.roamMode && !vm.wide) {
                 GlassSurface(
-                    shape = RoundedCornerShape(18.dp),
+                    shape = RoundedCornerShape(15.dp),
                     interactive = false,
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Box(Modifier.size(7.dp).clip(CircleShape).background(ACCENT))
-                        Text("随心听模式", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TEXT, maxLines = 1)
+                        Text("随心听模式", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = TEXT, maxLines = 1)
                     }
                 }
             }
-            Spacer(Modifier.weight(1f))
-            // 统一对齐鸿蒙顶栏顺序：投播 -> 自组声场 -> 分享 -> 耳返 -> 动效 -> 沉浸
-            CastBall(vm)
-            val sfActive = vm.soundfieldActive()
-            MaterialIconButton(
-                icon = if (sfActive) "ic_soundfield_on.svg" else "ic_soundfield.svg",
-                label = "自组声场 Beta",
-                diameter = 38.dp,
-                selected = sfActive,
-                systemSymbol = false,
-                onClick = { vm.openSheet("自组声场") },
-            )
-            val shareContext = androidx.compose.ui.platform.LocalContext.current
-            MaterialIconButton("ic_share_official.svg", "分享歌曲", diameter = 38.dp, onClick = {
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    vm.shareCurrent(shareContext)
-                }
-            })
-            MaterialIconButton(
-                icon = if (vm.earMonitorState.active) "mic_on.svg" else "mic.svg",
-                label = "耳返",
-                diameter = 38.dp,
-                selected = vm.earMonitorState.active,
-                systemSymbol = false,
-                onClick = { vm.openSheet("耳返监听") },
-            )
-            StyleBall(vm)
-            // 横屏与竖屏统一显示沉浸模式入口；双指上滑或返回键退出沉浸。
-            MaterialIconButton("fullscreen.svg", "沉浸模式", diameter = 38.dp, onClick = { vm.toggleStageControls(false) })
         }
     }
 }

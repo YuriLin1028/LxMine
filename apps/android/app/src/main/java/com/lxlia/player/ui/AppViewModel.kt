@@ -548,10 +548,16 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     }
     var appearance by mutableStateOf("system")
     var stageBgOpacity by mutableStateOf(0.78f)
+    var stageBgMode by mutableStateOf("cover")
+    var stageBgBlur by mutableStateOf(0)
+    var stageBgScale by mutableStateOf(1.0f)
     var stageBgImagePath by mutableStateOf("")
     var stageBgDataUrl by mutableStateOf("")
     var pageBgImagePath by mutableStateOf("")
     var pageBgOpacity by mutableStateOf(0.35f)
+    var pageBgMode by mutableStateOf("cover")
+    var pageBgBlur by mutableStateOf(0)
+    var pageBgScale by mutableStateOf(1.0f)
     var audioFx by mutableStateOf(com.lxlia.player.audio.AudioFxConfig())
     var spatialHardwareStatus by mutableStateOf(com.lxlia.player.audio.SpatialHardwareStatus())
     var bluetoothCarLyricsEnabled by mutableStateOf(false)
@@ -565,6 +571,10 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     var mobileDesktopLyricShowRomaji by mutableStateOf(true)
     internal var lyricLoadingKey: String = ""
     internal var matchedFromSongKey: String = ""
+    internal var roamFetchJob: kotlinx.coroutines.Job? = null
+    internal var roamAdvanceSeq: Int = 0
+    internal var lastRoamAdvanceAt: Long = 0L
+    private val playbackListenerToken: Long = System.nanoTime()
     var mobileDesktopLyricColorMode by mutableStateOf("cover-gradient")
     var mobileDesktopLyricColor by mutableStateOf("#7DD3FC")
     var mobileDesktopLyricColor2 by mutableStateOf("#A5B4FC")
@@ -812,6 +822,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     private var messageJob: Job? = null
 
     init {
+        PlaybackController.bindListenerOwner(playbackListenerToken)
         PlaybackController.onState = { state -> handlePlaybackState(state) }
         PlaybackController.onFadeOutChanged = { fadingOut -> stageFadingOut = fadingOut }
         PlaybackController.onTime = { time -> handlePlaybackTime(time) }
@@ -867,11 +878,17 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             resolving = false
         }
         PlaybackController.onSourceReady = { song, url ->
-            if (selected?.key == song.key) {
+            val keyMatches = selected?.key == song.key ||
+                matchedFromSongKey == song.key ||
+                PlaybackController.current?.key == song.key
+            if (keyMatches) {
                 playbackUrl = url
                 resolving = false
-                if (lyrics.isEmpty() && lyricLoadingKey != song.key) loadLyricsFor(selected ?: song)
-                loadCoverColors(selected ?: song)
+                val targetSong = selected ?: song
+                if (lyrics.isEmpty() && lyricLoadingKey != targetSong.key && lyricLoadingKey != song.key) {
+                    loadLyricsFor(targetSong)
+                }
+                loadCoverColors(targetSong)
                 preResolveNextTrack()
             }
         }
@@ -1077,6 +1094,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
 
     private fun handlePlaybackState(state: String) {
         playing = state == "playing"
+        if (playing) resolving = false
         duration = PlaybackController.durationMs
         if (state == "playing") {
             listenTrackLastTickAt = System.currentTimeMillis()
@@ -1176,8 +1194,18 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     }
 
     private fun handlePlaybackTime(time: Long) {
-        // 切歌解析期间忽略旧歌残余回调，避免进度条短暂跳回上一首位置（#5）
-        if (resolving) return
+        // 切歌解析期间忽略旧歌残余回调，避免进度条短暂跳回上一首位置（#5）；若控制器已实际在播则自愈清理 resolving。
+        if (resolving) {
+            if (PlaybackController.playing && !PlaybackController.isResolving) {
+                resolving = false
+                playing = true
+                if (playbackUrl.isEmpty() && PlaybackController.currentUrl.isNotEmpty()) {
+                    playbackUrl = PlaybackController.currentUrl
+                }
+            } else {
+                return
+            }
+        }
         livePositionMs = time
         val now = System.currentTimeMillis()
         if (playing) {
@@ -1209,9 +1237,9 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         if (ctrlCur != null && (PlaybackController.playing || PlaybackController.isResolving || selected == null || ctrlCur.key == selected?.key)) {
             selected = ctrlCur
         }
-        playing = PlaybackController.playing && ctrlCur?.key == selected?.key
+        playing = PlaybackController.playing && (ctrlCur?.key == selected?.key || (matchedFromSongKey.isNotEmpty() && ctrlCur?.key == matchedFromSongKey))
         playbackUrl = PlaybackController.currentUrl
-        if (playbackUrl.isNotEmpty() || !PlaybackController.isResolving) resolving = false
+        if (PlaybackController.playing || playbackUrl.isNotEmpty() || !PlaybackController.isResolving) resolving = false
         pushSoundfieldPlaybackMeta(force = true)
         scheduleLanPlaybackAnnounce(force = false)
     }
@@ -1523,7 +1551,13 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             try { styleName = it } finally { restoringSettings = false }
         }
         (settings["lxmine_stage_bg_opacity"] as? Number)?.toFloat()?.let { stageBgOpacity = it.coerceIn(0f, 1f) }
+        (settings["lxmine_stage_bg_mode"] as? String)?.let { stageBgMode = normalizeBgMode(it) }
+        (settings["lxmine_stage_bg_blur"] as? Number)?.toInt()?.let { stageBgBlur = it.coerceIn(0, 24) }
+        (settings["lxmine_stage_bg_scale"] as? Number)?.toFloat()?.takeIf { it.isFinite() }?.let { stageBgScale = it.coerceIn(1.0f, 1.6f) }
         (settings["lxmine_page_bg_opacity"] as? Number)?.toFloat()?.let { pageBgOpacity = it.coerceIn(0.10f, 0.85f) }
+        (settings["lxmine_page_bg_mode"] as? String)?.let { pageBgMode = normalizeBgMode(it) }
+        (settings["lxmine_page_bg_blur"] as? Number)?.toInt()?.let { pageBgBlur = it.coerceIn(0, 24) }
+        (settings["lxmine_page_bg_scale"] as? Number)?.toFloat()?.takeIf { it.isFinite() }?.let { pageBgScale = it.coerceIn(1.0f, 1.6f) }
         loadCustomStageBgImage()
         loadCustomPageBgImage()
         autoMixEnabled = settings["lxmine_automix"] == true
@@ -1699,11 +1733,50 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         scheduleSave()
     }
 
+    fun updateStageBgMode(value: String) {
+        stageBgMode = normalizeBgMode(value)
+        save()
+    }
+
+    fun updateStageBgBlur(value: Int) {
+        stageBgBlur = value.coerceIn(0, 24)
+        scheduleSave()
+    }
+
+    fun updateStageBgScale(value: Float) {
+        stageBgScale = value.coerceIn(1.0f, 1.6f)
+        scheduleSave()
+    }
+
+    private fun applyExifOrientation(raw: ByteArray, bmp: android.graphics.Bitmap): android.graphics.Bitmap {
+        val orientation = runCatching {
+            android.media.ExifInterface(java.io.ByteArrayInputStream(raw))
+                .getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, android.media.ExifInterface.ORIENTATION_NORMAL)
+        }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
+        val matrix = android.graphics.Matrix()
+        when (orientation) {
+            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+            android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+            android.media.ExifInterface.ORIENTATION_TRANSPOSE -> { matrix.postRotate(90f); matrix.preScale(-1f, 1f) }
+            android.media.ExifInterface.ORIENTATION_TRANSVERSE -> { matrix.postRotate(270f); matrix.preScale(-1f, 1f) }
+            else -> return bmp
+        }
+        return runCatching {
+            val rotated = android.graphics.Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+            if (rotated !== bmp) bmp.recycle()
+            rotated
+        }.getOrDefault(bmp)
+    }
+
     fun importStageBgImage(uri: android.net.Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val raw = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@launch
-                val bmp = com.lxlia.player.audio.OkHttpArtworkBitmapLoader.decodeSampledBitmap(raw, 1920) ?: return@launch
+                val decoded = com.lxlia.player.audio.OkHttpArtworkBitmapLoader.decodeSampledBitmap(raw, 1920) ?: return@launch
+                val bmp = applyExifOrientation(raw, decoded)
                 val out = java.io.ByteArrayOutputStream()
                 bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 86, out)
                 bmp.recycle()
@@ -1712,7 +1785,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
                 file.writeBytes(jpegBytes)
                 val b64 = android.util.Base64.encodeToString(jpegBytes, android.util.Base64.NO_WRAP)
                 withContext(Dispatchers.Main) {
-                    stageBgImagePath = file.absolutePath
+                    stageBgImagePath = "${file.absolutePath}?t=${System.currentTimeMillis()}"
                     stageBgDataUrl = "data:image/jpeg;base64,$b64"
                     notify("已更新播放页自定义背景图")
                 }
@@ -1744,11 +1817,27 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         scheduleSave()
     }
 
+    fun updatePageBgMode(value: String) {
+        pageBgMode = normalizeBgMode(value)
+        save()
+    }
+
+    fun updatePageBgBlur(value: Int) {
+        pageBgBlur = value.coerceIn(0, 24)
+        scheduleSave()
+    }
+
+    fun updatePageBgScale(value: Float) {
+        pageBgScale = value.coerceIn(1.0f, 1.6f)
+        scheduleSave()
+    }
+
     fun importPageBgImage(uri: android.net.Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val raw = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@launch
-                val bmp = com.lxlia.player.audio.OkHttpArtworkBitmapLoader.decodeSampledBitmap(raw, 1920) ?: return@launch
+                val decoded = com.lxlia.player.audio.OkHttpArtworkBitmapLoader.decodeSampledBitmap(raw, 1920) ?: return@launch
+                val bmp = applyExifOrientation(raw, decoded)
                 val out = java.io.ByteArrayOutputStream()
                 bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 86, out)
                 bmp.recycle()
@@ -1836,7 +1925,13 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         }
         settings["lxlia_native_style"] = styleName
         settings["lxmine_stage_bg_opacity"] = stageBgOpacity.toDouble()
+        settings["lxmine_stage_bg_mode"] = stageBgMode
+        settings["lxmine_stage_bg_blur"] = stageBgBlur
+        settings["lxmine_stage_bg_scale"] = stageBgScale.toDouble()
         settings["lxmine_page_bg_opacity"] = pageBgOpacity.toDouble()
+        settings["lxmine_page_bg_mode"] = pageBgMode
+        settings["lxmine_page_bg_blur"] = pageBgBlur
+        settings["lxmine_page_bg_scale"] = pageBgScale.toDouble()
         settings["lxmine_automix"] = autoMixEnabled
         settings["lxmine_play_pause_fade"] = playPauseFadeEnabled
         settings["lxmine_stage_reset_camera"] = stageResetCameraOnSong
@@ -2230,19 +2325,21 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         autoMixPreloadJob?.cancel()
         preResolveJob?.cancel()
         sleepTimerJob?.cancel()
-        PlaybackController.onState = null
-        PlaybackController.onFadeOutChanged = null
-        PlaybackController.onTime = null
-        PlaybackController.onPreviewRecovered = null
-        PlaybackController.onError = null
-        PlaybackController.onSourceReady = null
-        PlaybackController.onBluetoothAudioChanged = null
-        PlaybackController.isSleepStopAtEnd = null
-        PlaybackController.isRoamActive = null
-        PlaybackController.onBeforeCompleted = null
-        PlaybackController.onRoamAdvance = null
-        PlaybackController.onAutoMixCommit = null
-        PlaybackController.onSongChanged = null
+        if (PlaybackController.unbindListenerOwner(playbackListenerToken)) {
+            PlaybackController.onState = null
+            PlaybackController.onFadeOutChanged = null
+            PlaybackController.onTime = null
+            PlaybackController.onPreviewRecovered = null
+            PlaybackController.onError = null
+            PlaybackController.onSourceReady = null
+            PlaybackController.onBluetoothAudioChanged = null
+            PlaybackController.isSleepStopAtEnd = null
+            PlaybackController.isRoamActive = null
+            PlaybackController.onBeforeCompleted = null
+            PlaybackController.onRoamAdvance = null
+            PlaybackController.onAutoMixCommit = null
+            PlaybackController.onSongChanged = null
+        }
         lanSyncServer?.onIncomingChanged = null
         earMonitor.stop()
         lanDiscovery?.stop()

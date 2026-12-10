@@ -32,6 +32,9 @@ struct WallpaperStagePage {
   @State private light: boolean = false;
   @State private bgImage: string = '';
   @State private bgOpacity: number = 0.78;
+  @State private bgMode: string = 'cover';
+  @State private bgBlur: number = 0;
+  @State private bgScale: number = 1.0;
   @State private wallpaperBgOpacity: number = 0.42;
   @State private wallpaperOverallOpacity: number = 0.95;
   @State private duration: number = 0;
@@ -61,6 +64,9 @@ struct WallpaperStagePage {
       this.light = parsed.light === true;
       if (typeof parsed.bgImage === 'string') this.bgImage = parsed.bgImage;
       if (typeof parsed.bgOpacity === 'number' && Number.isFinite(parsed.bgOpacity)) this.bgOpacity = parsed.bgOpacity;
+      if (typeof parsed.bgMode === 'string') this.bgMode = parsed.bgMode;
+      if (typeof parsed.bgBlur === 'number' && Number.isFinite(parsed.bgBlur)) this.bgBlur = Math.max(0, Math.min(24, Math.round(parsed.bgBlur)));
+      if (typeof parsed.bgScale === 'number' && Number.isFinite(parsed.bgScale)) this.bgScale = Math.max(1.0, Math.min(1.6, parsed.bgScale));
       if (typeof parsed.wallpaperBgOpacity === 'number' && Number.isFinite(parsed.wallpaperBgOpacity)) {
         this.wallpaperBgOpacity = Math.max(0, Math.min(1, parsed.wallpaperBgOpacity));
       }
@@ -94,6 +100,9 @@ struct WallpaperStagePage {
           light: this.light,
           bgImage: this.bgImage,
           bgOpacity: this.bgOpacity,
+          bgMode: this.bgMode,
+          bgBlur: this.bgBlur,
+          bgScale: this.bgScale,
           wallpaperHost: true,
           wallpaperBgOpacity: this.wallpaperBgOpacity,
           wallpaperOverallOpacity: this.wallpaperOverallOpacity,

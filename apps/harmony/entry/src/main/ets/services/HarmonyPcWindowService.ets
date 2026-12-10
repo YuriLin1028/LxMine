@@ -52,6 +52,9 @@ export interface WallpaperStageState {
   light: boolean;
   bgImage: string;
   bgOpacity: number;
+  bgMode?: string;
+  bgBlur?: number;
+  bgScale?: number;
   wallpaperBgOpacity: number;
   wallpaperOverallOpacity: number;
   duration: number;

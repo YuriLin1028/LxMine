@@ -70,7 +70,9 @@ function loadCoverFromUrl(directUrl, opts) {
         if (!coverApplyStillCurrent(opts)) return;
         var size = coverTextureSizeForResolution(fx.coverResolution);
         var cv = document.createElement('canvas'); cv.width = cv.height = size;
-        cv.getContext('2d').drawImage(img2, 0, 0, size, size);
+        var cx2 = cv.getContext('2d');
+        var iw2 = img2.naturalWidth || img2.width || size, ih2 = img2.naturalHeight || img2.height || size, s2 = Math.min(iw2, ih2);
+        cx2.drawImage(img2, (iw2 - s2) / 2, (ih2 - s2) / 2, s2, s2, 0, 0, size, size);
         setAlbumBackground(directUrl);
         applyCoverCanvas(cv, directUrl, Object.assign({}, opts, { coverKey: directUrl || '', coverSourceKind: 'url', coverSource: directUrl }));
       });

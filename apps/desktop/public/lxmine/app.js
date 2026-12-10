@@ -241,7 +241,9 @@
 
   const defaults = {
     tab: 'home', homePlatform:'wy', quality: '128k', qualityPrefs: null, mode: '列表循环', styleName: 'mine-7', appearance: 'system', lyricOffset: 0,
-    stageBgOpacity: 0.78, pageBgOpacity: 0.35, wallpaperBgOpacity: 0.42, wallpaperOverallOpacity: 0.95,
+    stageBgOpacity: 0.78, stageBgMode: 'cover', stageBgBlur: 0, stageBgScale: 1.0,
+    pageBgOpacity: 0.35, pageBgMode: 'cover', pageBgBlur: 0, pageBgScale: 1.0,
+    wallpaperBgOpacity: 0.42, wallpaperOverallOpacity: 0.95,
     resumeOnStartup: false, startupAnimation: false, refreshAlgoOnDoubleTap: true, algoRefreshSeed: 0,
     desktopLyrics: false, desktopLyricsLocked:false, wallpaperMode: false, closeToTray: false, launchAtStartup: false, lanAutoSync: false, lanHandoffEnabled: true, islandPrefs: { align: 'auto', widthDelta: 0, heightDelta: 0, offsetX: 0, offsetY: 0 }, favorites: [], recentlyPlayed: [], searchHistory: [], volume: 1,
     lyricShowTranslation: true, lyricShowRomaji: true, lyricFontSize: 1, lyricLineSpacing: 1.2, lyricMaxLines: 0,
@@ -314,10 +316,26 @@
   });
   S.recentlyPlayed = Array.isArray(S.recentlyPlayed) ? S.recentlyPlayed.filter(song => song && song.id && song.name) : [];
   S.lyricOffset = Number(S.lyricOffset) || 0;
+  const BG_MODES = ['cover', 'contain', 'stretch', 'tile', 'depth'];
+  const BG_MODE_META = [
+    ['cover', '自动裁切', '默认模式：保持原图比例自动居中裁切铺满画面，绝不拉伸变形'],
+    ['contain', '完整适应', '保持原图比例完整展示不裁切，四周以同图柔焦自然补边'],
+    ['stretch', '拉伸铺满', '忽略原图比例，按容器宽高直接拉伸铺满整个画面'],
+    ['tile', '无缝平铺', '保持原图比例等比缩放，无缝重复平铺为纹理壁纸'],
+    ['depth', '景深虚化', '保持原图比例自动裁切居中，外围光学虚化并叠加景深暗角']
+  ];
+  const normalizeBgMode = v => BG_MODES.includes(String(v || '').toLowerCase()) ? String(v).toLowerCase() : 'cover';
+  const bgModeDesc = m => (BG_MODE_META.find(x => x[0] === m) || BG_MODE_META[0])[2];
   S.stageBgOpacity = Number.isFinite(Number(S.stageBgOpacity)) ? Math.max(0, Math.min(1, Number(S.stageBgOpacity))) : 0.78;
+  S.stageBgMode = normalizeBgMode(S.stageBgMode);
+  S.stageBgBlur = Number.isFinite(Number(S.stageBgBlur)) ? Math.max(0, Math.min(24, Math.round(Number(S.stageBgBlur)))) : 0;
+  S.stageBgScale = Number.isFinite(Number(S.stageBgScale)) ? Math.max(1.0, Math.min(1.6, Number(S.stageBgScale))) : 1.0;
   S.stageBgImage = '';
   try { S.stageBgImage = localStorage.getItem(STORE_KEY + '.stageBgImage') || ''; } catch (_) {}
   S.pageBgOpacity = Number.isFinite(Number(S.pageBgOpacity)) ? Math.max(0.10, Math.min(0.85, Number(S.pageBgOpacity))) : 0.35;
+  S.pageBgMode = normalizeBgMode(S.pageBgMode);
+  S.pageBgBlur = Number.isFinite(Number(S.pageBgBlur)) ? Math.max(0, Math.min(24, Math.round(Number(S.pageBgBlur)))) : 0;
+  S.pageBgScale = Number.isFinite(Number(S.pageBgScale)) ? Math.max(1.0, Math.min(1.6, Number(S.pageBgScale))) : 1.0;
   S.wallpaperBgOpacity = Number.isFinite(Number(S.wallpaperBgOpacity)) ? Math.max(0, Math.min(1, Number(S.wallpaperBgOpacity))) : 0.42;
   S.wallpaperOverallOpacity = Number.isFinite(Number(S.wallpaperOverallOpacity)) ? Math.max(0.25, Math.min(1, Number(S.wallpaperOverallOpacity))) : 0.95;
   S.pageBgImage = '';
@@ -401,7 +419,8 @@
     try {
       localStorage.setItem(STORE_KEY, JSON.stringify({
         tab: S.tab === 'roam' ? 'home' : S.tab, homePlatform:S.homePlatform, quality: S.quality, qualityPrefs: getQualityPrefs(), mode: S.mode, styleName: S.styleName,
-        stageBgOpacity: S.stageBgOpacity, pageBgOpacity: S.pageBgOpacity,
+        stageBgOpacity: S.stageBgOpacity, stageBgMode: S.stageBgMode, stageBgBlur: S.stageBgBlur, stageBgScale: S.stageBgScale,
+        pageBgOpacity: S.pageBgOpacity, pageBgMode: S.pageBgMode, pageBgBlur: S.pageBgBlur, pageBgScale: S.pageBgScale,
         wallpaperBgOpacity: S.wallpaperBgOpacity, wallpaperOverallOpacity: S.wallpaperOverallOpacity,
         lyricOffset: S.lyricOffset, appearance: S.appearance, resumeOnStartup: S.resumeOnStartup === true, startupAnimation: S.startupAnimation,
         refreshAlgoOnDoubleTap: S.refreshAlgoOnDoubleTap !== false, algoRefreshSeed: S.algoRefreshSeed,
@@ -887,6 +906,9 @@
       appearance: document.body.classList.contains('light-theme') ? 'light' : 'dark',
       bgImage: S.stageBgImage || '',
       bgOpacity: S.stageBgOpacity,
+      bgMode: S.stageBgMode,
+      bgBlur: S.stageBgBlur,
+      bgScale: S.stageBgScale,
       wallpaperBgOpacity: S.wallpaperBgOpacity,
       wallpaperOverallOpacity: S.wallpaperOverallOpacity,
       topInset: document.body.classList.contains('detail-immersive') ? 24 : 68,
@@ -924,6 +946,78 @@
     S.wallpaperStage = data;
     if (S.wallpaperMode) window.desktopWindow?.updateWallpaperMode?.({ stage: data, clock: { positionMs: livePosMs, playing: playingNow } }).catch(() => {});
   }
+  function applyCustomBgLayers(backEl, frontEl, vigEl, imgUrl, modeRaw, blurRaw, scaleRaw, opacityVal) {
+    if (!frontEl) return;
+    if (!imgUrl) {
+      frontEl.style.backgroundImage = 'none';
+      if (backEl) { backEl.style.display = 'none'; backEl.style.backgroundImage = 'none'; }
+      if (vigEl) vigEl.style.display = 'none';
+      return;
+    }
+    const urlCss = 'url("' + String(imgUrl).replace(/\\/g, '\\\\').replace(/"/g, '%22') + '")';
+    const mode = normalizeBgMode(modeRaw);
+    const blurPx = Math.max(0, Math.min(24, Number(blurRaw) || 0));
+    const scaleVal = Math.max(1.0, Math.min(1.6, Number(scaleRaw) || 1.0));
+    const bleed = blurPx > 0 ? (1 + blurPx * 0.0045) : 1;
+    const opStr = Math.max(0, Math.min(1, Number(opacityVal))).toFixed(3);
+    frontEl.style.backgroundImage = urlCss;
+    frontEl.style.opacity = opStr;
+    frontEl.style.maskImage = 'none';
+    frontEl.style.webkitMaskImage = 'none';
+    if (backEl) { backEl.style.display = 'none'; backEl.style.opacity = opStr; }
+    if (vigEl) { vigEl.style.display = 'none'; vigEl.style.opacity = opStr; }
+    if (mode === 'contain') {
+      if (backEl) {
+        backEl.style.display = 'block';
+        backEl.style.backgroundImage = urlCss;
+        backEl.style.backgroundSize = 'cover';
+        backEl.style.backgroundRepeat = 'no-repeat';
+        backEl.style.filter = `blur(${Math.max(24, blurPx + 20)}px) saturate(1.18) brightness(0.68)`;
+        backEl.style.transform = 'scale(1.14)';
+        backEl.style.opacity = (Math.max(0, Math.min(1, Number(opacityVal))) * 0.92).toFixed(3);
+      }
+      frontEl.style.backgroundSize = 'contain';
+      frontEl.style.backgroundRepeat = 'no-repeat';
+      frontEl.style.filter = blurPx > 0.1 ? `blur(${blurPx}px)` : 'none';
+      frontEl.style.transform = `scale(${scaleVal.toFixed(3)})`;
+    } else if (mode === 'stretch') {
+      frontEl.style.backgroundSize = '100% 100%';
+      frontEl.style.backgroundRepeat = 'no-repeat';
+      frontEl.style.filter = blurPx > 0.1 ? `blur(${blurPx}px)` : 'none';
+      frontEl.style.transform = `scale(${(scaleVal * bleed).toFixed(3)})`;
+    } else if (mode === 'tile') {
+      frontEl.style.backgroundSize = `${Math.round(240 * scaleVal)}px auto`;
+      frontEl.style.backgroundRepeat = 'repeat';
+      frontEl.style.filter = blurPx > 0.1 ? `blur(${blurPx}px)` : 'none';
+      frontEl.style.transform = bleed > 1.001 ? `scale(${bleed.toFixed(3)})` : 'none';
+    } else if (mode === 'depth') {
+      const frontBlur = Math.round(blurPx * 0.25 * 10) / 10;
+      if (backEl) {
+        backEl.style.display = 'block';
+        backEl.style.backgroundImage = urlCss;
+        backEl.style.backgroundSize = 'cover';
+        backEl.style.backgroundRepeat = 'no-repeat';
+        backEl.style.filter = `blur(${Math.max(18, blurPx + 18)}px) saturate(1.24) brightness(0.82)`;
+        backEl.style.transform = `scale(${(scaleVal * 1.12).toFixed(3)})`;
+      }
+      frontEl.style.backgroundSize = 'cover';
+      frontEl.style.backgroundRepeat = 'no-repeat';
+      frontEl.style.filter = frontBlur > 0.1 ? `blur(${frontBlur}px)` : 'none';
+      frontEl.style.transform = `scale(${(scaleVal * 1.02).toFixed(3)})`;
+      const mask = 'radial-gradient(ellipse 68% 62% at 50% 46%, #000 24%, rgba(0,0,0,0.82) 48%, transparent 86%)';
+      frontEl.style.maskImage = mask;
+      frontEl.style.webkitMaskImage = mask;
+      if (vigEl) {
+        vigEl.style.display = 'block';
+        vigEl.style.background = 'radial-gradient(ellipse 76% 72% at 50% 46%, transparent 38%, rgba(0,0,0,0.34) 100%)';
+      }
+    } else {
+      frontEl.style.backgroundSize = 'cover';
+      frontEl.style.backgroundRepeat = 'no-repeat';
+      frontEl.style.filter = blurPx > 0.1 ? `blur(${blurPx}px)` : 'none';
+      frontEl.style.transform = `scale(${(scaleVal * bleed).toFixed(3)})`;
+    }
+  }
   function applyStageFallbackBg(song) {
     const fallback = document.getElementById('stage-fallback');
     if (!fallback) return;
@@ -931,19 +1025,29 @@
     const hasCustom = !!(S.stageBgImage && S.stageBgImage.length > 0);
     fallback.classList.toggle('has-custom-bg', hasCustom);
     if (hasCustom) {
-      fallback.style.backgroundImage = 'url("' + S.stageBgImage.replace(/"/g, '%22') + '")';
+      fallback.style.backgroundImage = 'none';
+      fallback.style.opacity = '1';
+      applyCustomBgLayers(
+        document.getElementById('stage-fallback-back'),
+        document.getElementById('stage-fallback-front'),
+        document.getElementById('stage-fallback-vig'),
+        S.stageBgImage, S.stageBgMode, S.stageBgBlur, S.stageBgScale, op
+      );
     } else {
       const cur = song !== undefined ? song : S.current;
       const cover = cur && cur.cover ? coverUrl(cur.cover) : '';
       fallback.style.backgroundImage = cover ? 'url("' + cover.replace(/"/g, '%22') + '")' : 'none';
+      fallback.style.opacity = op.toFixed(3);
     }
-    fallback.style.opacity = op.toFixed(3);
   }
   function pushStageBackground() {
     applyStageFallbackBg();
     const payload = {
       bgImage: S.stageBgImage || '',
       bgOpacity: S.stageBgOpacity,
+      bgMode: S.stageBgMode,
+      bgBlur: S.stageBgBlur,
+      bgScale: S.stageBgScale,
       wallpaperBgOpacity: S.wallpaperBgOpacity,
       wallpaperOverallOpacity: S.wallpaperOverallOpacity
     };
@@ -1003,16 +1107,14 @@
     input.click();
   }
   function applyPageCustomBg() {
+    const backEl = document.getElementById('page-custom-bg-back');
     const imgEl = document.getElementById('page-custom-bg-img');
+    const vigEl = document.getElementById('page-custom-bg-vig');
     const hasBg = !!(S.pageBgImage && S.pageBgImage.length > 0);
     document.body.classList.toggle('has-page-custom-bg', hasBg);
     if (!imgEl) return;
-    if (hasBg) {
-      imgEl.style.backgroundImage = 'url("' + S.pageBgImage.replace(/"/g, '%22') + '")';
-      imgEl.style.opacity = Math.max(0.10, Math.min(0.85, Number(S.pageBgOpacity) || 0.35)).toFixed(3);
-    } else {
-      imgEl.style.backgroundImage = 'none';
-    }
+    const op = Math.max(0.10, Math.min(0.85, Number(S.pageBgOpacity) || 0.35));
+    applyCustomBgLayers(backEl, imgEl, vigEl, hasBg ? S.pageBgImage : '', S.pageBgMode, S.pageBgBlur, S.pageBgScale, op);
   }
   function savePageBgImage(dataUrl) {
     S.pageBgImage = dataUrl || '';
@@ -1976,6 +2078,117 @@
   let pendingStartSeekMs = 0;
   let pendingStartSeekToken = 0;
   let nextShuffleKey = '';
+  let shuffleBagKeys = [];
+  let shufflePlayedKeys = new Set();
+  let shuffleHistoryKeys = [];
+  let shuffleQueueSig = '';
+  function computeShuffleQueueSig(list) {
+    if (!Array.isArray(list) || !list.length) return '';
+    const mid = list[Math.floor(list.length / 2)];
+    let hash = list.length;
+    for (let i = 0; i < list.length; i += 1) {
+      const k = identity(list[i]);
+      for (let j = 0; j < k.length; j += 1) hash = ((hash << 5) - hash + k.charCodeAt(j)) | 0;
+    }
+    return `${list.length}:${identity(list[0])}:${identity(mid)}:${identity(list[list.length - 1])}:${hash}`;
+  }
+  function resetShuffleState(curKey) {
+    shuffleBagKeys = [];
+    shufflePlayedKeys = new Set();
+    shuffleHistoryKeys = [];
+    shuffleQueueSig = computeShuffleQueueSig(S.queue);
+    if (curKey) shufflePlayedKeys.add(curKey);
+  }
+  function markShufflePlayed(key) {
+    if (!key) return;
+    shufflePlayedKeys.add(key);
+    if (shuffleBagKeys.length) shuffleBagKeys = shuffleBagKeys.filter(k => k !== key);
+  }
+  function syncShuffleForQueue(list, curKey) {
+    const sig = computeShuffleQueueSig(list);
+    if (sig !== shuffleQueueSig) {
+      shuffleBagKeys = [];
+      shufflePlayedKeys = new Set();
+      shuffleHistoryKeys = [];
+      shuffleQueueSig = sig;
+    }
+    if (curKey) markShufflePlayed(curKey);
+  }
+  function ensureShuffleBag(curKey) {
+    const sig = computeShuffleQueueSig(S.queue);
+    if (sig !== shuffleQueueSig) {
+      shuffleBagKeys = [];
+      shufflePlayedKeys = new Set();
+      shuffleHistoryKeys = [];
+      shuffleQueueSig = sig;
+    }
+    if (curKey) shufflePlayedKeys.add(curKey);
+    const valid = new Set(S.queue.map(item => identity(item)));
+    shuffleBagKeys = shuffleBagKeys.filter(k => valid.has(k) && k !== curKey && !shufflePlayedKeys.has(k));
+    if (shuffleBagKeys.length > 0) return;
+    const unplayed = [];
+    const seen = new Set();
+    for (let i = 0; i < S.queue.length; i += 1) {
+      const k = identity(S.queue[i]);
+      if (k === curKey || seen.has(k) || shufflePlayedKeys.has(k)) continue;
+      seen.add(k);
+      unplayed.push(k);
+    }
+    let pool = unplayed;
+    if (!pool.length) {
+      shufflePlayedKeys = new Set();
+      if (curKey) shufflePlayedKeys.add(curKey);
+      const nextRound = [];
+      const seen2 = new Set();
+      for (let i = 0; i < S.queue.length; i += 1) {
+        const k = identity(S.queue[i]);
+        if (k === curKey || seen2.has(k)) continue;
+        seen2.add(k);
+        nextRound.push(k);
+      }
+      pool = nextRound;
+    }
+    for (let i = pool.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = pool[i]; pool[i] = pool[j]; pool[j] = tmp;
+    }
+    shuffleBagKeys = pool;
+  }
+  function peekShuffleNextIndex(curKey) {
+    if (!Array.isArray(S.queue) || S.queue.length <= 1) return -1;
+    ensureShuffleBag(curKey);
+    const k = shuffleBagKeys[0];
+    return k ? S.queue.findIndex(item => identity(item) === k) : -1;
+  }
+  function popShuffleIndex(curKey, step) {
+    if (!Array.isArray(S.queue) || S.queue.length <= 1) return 0;
+    if (step < 0) {
+      while (shuffleHistoryKeys.length > 0) {
+        const prevKey = shuffleHistoryKeys.pop();
+        if (prevKey === curKey) continue;
+        const prevIdx = S.queue.findIndex(item => identity(item) === prevKey);
+        if (prevIdx >= 0) {
+          if (curKey) {
+            shufflePlayedKeys.delete(curKey);
+            shuffleBagKeys = [curKey, ...shuffleBagKeys.filter(k => k !== curKey)];
+          }
+          return prevIdx;
+        }
+      }
+    }
+    ensureShuffleBag(curKey);
+    if (curKey) {
+      shuffleHistoryKeys.push(curKey);
+      if (shuffleHistoryKeys.length > 200) shuffleHistoryKeys = shuffleHistoryKeys.slice(-200);
+    }
+    const nextKey = shuffleBagKeys.shift();
+    if (nextKey) {
+      shufflePlayedKeys.add(nextKey);
+      const nextIdx = S.queue.findIndex(item => identity(item) === nextKey);
+      if (nextIdx >= 0) return nextIdx;
+    }
+    return (Math.max(0, S.queueIndex) + 1) % S.queue.length;
+  }
   function applyPendingStartSeek() {
     if (pendingStartSeekMs <= 0 || pendingStartSeekToken !== S.resolveToken) return false;
     if (!audio || audio.readyState < 1) return false;
@@ -2556,6 +2769,7 @@
     const requestedStartMs = Math.max(0, Number(opts.startMs) || 0);
     const index = Math.max(0, list.findIndex(item => identity(item) === songKey));
     S.queue = list; S.queueIndex = index; S.current = song; S.matchedFromKey = ''; S.duration = durationOf(song); S.position = requestedStartMs;
+    syncShuffleForQueue(list, identity(song));
     pushLanHandoffPlayback(true);
     if (S.commentsOpen) void openComments();
     pendingStartSeekMs = requestedStartMs > 200 ? requestedStartMs : 0;
@@ -2853,12 +3067,8 @@
       const chosenKey = identity(S.queue[index]);
       upNextKeys = upNextKeys.filter(k => k !== chosenKey);
     } else if (S.mode === '随机播放' && S.queue.length > 1) {
-      const cachedIdx = step > 0 && nextShuffleKey
-        ? S.queue.findIndex(item => identity(item) === nextShuffleKey && (!S.current || identity(item) !== identity(S.current)))
-        : -1;
-      index = cachedIdx >= 0
-        ? cachedIdx
-        : (index + 1 + Math.floor(Math.random() * (S.queue.length - 1))) % S.queue.length;
+      const curKey = S.current ? identity(S.current) : '';
+      index = popShuffleIndex(curKey, step);
     } else {
       index = (index + step + S.queue.length) % S.queue.length;
     }
@@ -2870,6 +3080,7 @@
     const modes = ['列表循环', '单曲循环', '随机播放', '顺序播放'];
     S.mode = modes[(modes.indexOf(S.mode) + 1) % modes.length];
     nextShuffleKey = '';
+    if (S.mode === '随机播放') resetShuffleState(S.current ? identity(S.current) : '');
     saveStore();
     notify('播放顺序：' + S.mode);
     updateDock();
@@ -3973,10 +4184,8 @@
     }
     if (S.mode === '顺序播放' && S.queueIndex >= S.queue.length - 1) return null;
     if (S.mode === '随机播放') {
-      const cached = nextShuffleKey ? S.queue.find(item => identity(item) === nextShuffleKey && identity(item) !== curKey) : null;
-      if (cached) return cached;
-      const nextIdx = (S.queueIndex + 1 + Math.floor(Math.random() * (S.queue.length - 1))) % S.queue.length;
-      const picked = S.queue[nextIdx];
+      const nextIdx = peekShuffleNextIndex(curKey);
+      const picked = nextIdx >= 0 ? S.queue[nextIdx] : null;
       if (picked && identity(picked) !== curKey) {
         nextShuffleKey = identity(picked);
         return picked;
@@ -4365,9 +4574,15 @@
           const resumeSec = Math.max(0, audioB.currentTime || 0);
           const committedKey = identity(targetSong);
           upNextKeys = upNextKeys.filter(k => k !== committedKey);
+          const prevShuffleKey = S.current ? identity(S.current) : '';
+          if (S.mode === '随机播放' && prevShuffleKey && prevShuffleKey !== committedKey && shuffleHistoryKeys[shuffleHistoryKeys.length - 1] !== prevShuffleKey) {
+            shuffleHistoryKeys.push(prevShuffleKey);
+            if (shuffleHistoryKeys.length > 500) shuffleHistoryKeys.splice(0, shuffleHistoryKeys.length - 500);
+          }
           const nextIdx = S.queue.findIndex(item => identity(item) === committedKey);
           if (nextIdx >= 0) S.queueIndex = nextIdx;
           nextShuffleKey = '';
+          markShufflePlayed(committedKey);
           S.current = targetSong;
           S.playbackUrl = targetUrl;
           S.previewRetryKey = '';
@@ -5770,6 +5985,9 @@
       appearance: document.body.classList.contains('light-theme') ? 'light' : 'dark',
       bgImage: S.stageBgImage || '',
       bgOpacity: S.stageBgOpacity,
+      bgMode: S.stageBgMode,
+      bgBlur: S.stageBgBlur,
+      bgScale: S.stageBgScale,
       wallpaperBgOpacity: S.wallpaperBgOpacity,
       wallpaperOverallOpacity: S.wallpaperOverallOpacity,
       topInset: 96,
@@ -11036,7 +11254,8 @@
 
     root.appendChild(h('div', 'setting-title', '播放选项'));
     const card = h('div', 'settings-card');
-    card.appendChild(settingSelect('播放顺序', '列表循环 / 单曲 / 随机 / 顺序', [['列表循环', '列表循环'], ['单曲循环', '单曲循环'], ['随机播放', '随机播放'], ['顺序播放', '顺序播放']], S.mode, value => { S.mode = value; saveStore(); updateDock(); }));
+    card.appendChild(settingSelect('播放顺序', '列表循环 / 单曲 / 随机 / 顺序', [['列表循环', '列表循环'], ['单曲循环', '单曲循环'], ['随机播放', '随机播放'], ['顺序播放', '顺序播放']], S.mode, value => { S.mode = value; if (S.mode === '随机播放') resetShuffleState(S.current ? identity(S.current) : ''); saveStore(); updateDock(); }));
+    card.appendChild(settingSwitch('启动时继续播放上次内容', '默认关闭，保留上次歌曲和进度，打开软件保持暂停', S.resumeOnStartup === true, value => { S.resumeOnStartup = value; saveStore(); }));
     const volRow = h('div', 'setting-row');
     const volCopy = h('div', 'copy');
     volCopy.append(h('strong', '', '播放音量'), h('small', '', '全局音频输出音量（0%–100%）'));
@@ -11177,6 +11396,84 @@
     themeCard.appendChild(styleRow);
     root.appendChild(themeCard);
 
+    const appendWallpaperTuningRows = (card, cfg) => {
+      const modeRow = settingSelect(
+        '壁纸显示模式',
+        bgModeDesc(cfg.getMode()),
+        BG_MODE_META.map(([id, label]) => [id, label]),
+        cfg.getMode(),
+        value => {
+          cfg.setMode(value);
+          const small = modeRow.querySelector('.copy small');
+          if (small) small.textContent = bgModeDesc(value);
+          blurTitleEl.textContent = value === 'depth' ? '景深虚化强度' : '背景模糊';
+          scaleDescEl.textContent = value === 'tile' ? '调节平铺纹理的单块尺寸与重复密度' : '微调背景图画面放大比例（100%–160%）';
+          saveStore();
+          cfg.apply();
+        }
+      );
+      card.appendChild(modeRow);
+
+      const blurRow = h('div', 'setting-row');
+      const blurCopy = h('div', 'copy');
+      const blurTitleEl = h('strong', '', cfg.getMode() === 'depth' ? '景深虚化强度' : '背景模糊');
+      blurCopy.append(blurTitleEl, h('small', '', '柔化背景细节、提升前景歌词与文字可读性（景深模式下控制外围虚化与柔焦）'));
+      const blurCtrl = h('div', 'bg-opacity-ctrl');
+      const fmtBlur = v => v <= 0 ? '关闭' : `${Math.round(v)} px`;
+      const blurVal = h('span', 'bg-opacity-val', fmtBlur(cfg.getBlur()));
+      const blurSlider = h('input', 'bg-opacity-slider');
+      blurSlider.type = 'range'; blurSlider.min = '0'; blurSlider.max = '24'; blurSlider.step = '1';
+      blurSlider.value = String(Math.round(cfg.getBlur()));
+      const blurResetBtn = makeSliderResetBtn('背景模糊', () => {
+        cfg.setBlur(0);
+        blurSlider.value = '0';
+        blurVal.textContent = fmtBlur(0);
+        blurResetBtn.classList.remove('modified');
+        saveStore();
+        cfg.apply();
+      }, cfg.getBlur() > 0);
+      blurSlider.oninput = () => {
+        const v = Math.max(0, Math.min(24, Math.round(Number(blurSlider.value) || 0)));
+        cfg.setBlur(v);
+        blurVal.textContent = fmtBlur(v);
+        blurResetBtn.classList.toggle('modified', v > 0);
+        cfg.apply();
+      };
+      blurSlider.onchange = () => saveStore();
+      blurCtrl.append(blurSlider, blurVal, blurResetBtn);
+      blurRow.append(blurCopy, blurCtrl);
+      card.appendChild(blurRow);
+
+      const scaleRow = h('div', 'setting-row');
+      const scaleCopy = h('div', 'copy');
+      const scaleDescEl = h('small', '', cfg.getMode() === 'tile' ? '调节平铺纹理的单块尺寸与重复密度' : '微调背景图画面放大比例（100%–160%）');
+      scaleCopy.append(h('strong', '', '画面缩放'), scaleDescEl);
+      const scaleCtrl = h('div', 'bg-opacity-ctrl');
+      const scaleVal = h('span', 'bg-opacity-val', Math.round(cfg.getScale() * 100) + '%');
+      const scaleSlider = h('input', 'bg-opacity-slider');
+      scaleSlider.type = 'range'; scaleSlider.min = '100'; scaleSlider.max = '160'; scaleSlider.step = '2';
+      scaleSlider.value = String(Math.round(cfg.getScale() * 100));
+      const scaleResetBtn = makeSliderResetBtn('画面缩放', () => {
+        cfg.setScale(1.0);
+        scaleSlider.value = '100';
+        scaleVal.textContent = '100%';
+        scaleResetBtn.classList.remove('modified');
+        saveStore();
+        cfg.apply();
+      }, Math.abs(cfg.getScale() - 1.0) > 0.005);
+      scaleSlider.oninput = () => {
+        const v = Math.max(1.0, Math.min(1.6, Number(scaleSlider.value) / 100));
+        cfg.setScale(v);
+        scaleVal.textContent = Math.round(v * 100) + '%';
+        scaleResetBtn.classList.toggle('modified', Math.abs(v - 1.0) > 0.005);
+        cfg.apply();
+      };
+      scaleSlider.onchange = () => saveStore();
+      scaleCtrl.append(scaleSlider, scaleVal, scaleResetBtn);
+      scaleRow.append(scaleCopy, scaleCtrl);
+      card.appendChild(scaleRow);
+    };
+
     root.appendChild(h('div', 'setting-title', '播放页背景'));
     const stageBgCard = h('div', 'settings-card');
     const bgImgRow = h('div', 'setting-row');
@@ -11190,19 +11487,27 @@
     const bgResetBtn = h('button', 'pill-btn', '恢复默认');
     bgResetBtn.type = 'button';
     bgResetBtn.style.display = S.stageBgImage ? '' : 'none';
-    bgPickBtn.onclick = () => pickStageBgImage(() => {
-      bgImgSub.textContent = '已启用自定义背景图（所有播放页模式生效）';
-      bgResetBtn.style.display = '';
-    });
+    bgPickBtn.onclick = () => pickStageBgImage(() => renderAppearanceSettings());
     bgResetBtn.onclick = () => {
       saveStageBgImage('');
-      bgImgSub.textContent = '默认跟随当前歌曲专辑封面';
-      bgResetBtn.style.display = 'none';
       notify('已恢复默认专辑封面背景');
+      renderAppearanceSettings();
     };
     bgImgActs.append(bgPickBtn, bgResetBtn);
     bgImgRow.append(bgImgCopy, bgImgActs);
     stageBgCard.appendChild(bgImgRow);
+
+    if (S.stageBgImage) {
+      appendWallpaperTuningRows(stageBgCard, {
+        getMode: () => S.stageBgMode,
+        setMode: v => { S.stageBgMode = normalizeBgMode(v); },
+        getBlur: () => S.stageBgBlur,
+        setBlur: v => { S.stageBgBlur = v; },
+        getScale: () => S.stageBgScale,
+        setScale: v => { S.stageBgScale = v; },
+        apply: () => pushStageBackground()
+      });
+    }
 
     const bgOpRow = h('div', 'setting-row');
     const bgOpCopy = h('div', 'copy');
@@ -11258,6 +11563,15 @@
     pageBgCard.appendChild(pImgRow);
 
     if (S.pageBgImage) {
+      appendWallpaperTuningRows(pageBgCard, {
+        getMode: () => S.pageBgMode,
+        setMode: v => { S.pageBgMode = normalizeBgMode(v); },
+        getBlur: () => S.pageBgBlur,
+        setBlur: v => { S.pageBgBlur = v; },
+        getScale: () => S.pageBgScale,
+        setScale: v => { S.pageBgScale = v; },
+        apply: () => applyPageCustomBg()
+      });
       const pOpRow = h('div', 'setting-row');
       const pOpCopy = h('div', 'copy');
       pOpCopy.append(h('strong', '', '背景显示强度'), h('small', '', '深浅模式下自动叠加文字可读保护蒙层（10%–85%）'));
@@ -11416,7 +11730,6 @@
     const root = mainRoot();
     root.appendChild(h('div', 'setting-title', '行为与交互'));
     const card = h('div', 'settings-card');
-    card.appendChild(settingSwitch('启动时继续播放上次内容', '默认关闭，保留上次歌曲和进度，打开软件保持暂停', S.resumeOnStartup === true, value => { S.resumeOnStartup = value; saveStore(); }));
     card.appendChild(settingSwitch('双击刷新同步重算推荐', '双击首页左上角标题刷新时，同时重洗猜你喜欢与每日推荐算法内容', S.refreshAlgoOnDoubleTap !== false, value => {
       S.refreshAlgoOnDoubleTap = value; saveStore();
       notify(value ? '已开启双击刷新同步重算推荐' : '双击刷新将仅更新常规首页板块');

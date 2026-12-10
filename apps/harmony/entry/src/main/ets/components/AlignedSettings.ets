@@ -78,8 +78,14 @@ export struct AlignedSettings {
   @Prop playPauseFadeEnabled: boolean = true;
   @Prop stageResetCameraOnSong: boolean = true;
   @Prop stageBgOpacity: number = 0.78;
+  @Prop stageBgMode: string = 'cover';
+  @Prop stageBgBlur: number = 0;
+  @Prop stageBgScale: number = 1.0;
   @Prop stageBgCustom: boolean = false;
   @Prop pageBgOpacity: number = 0.35;
+  @Prop pageBgMode: string = 'cover';
+  @Prop pageBgBlur: number = 0;
+  @Prop pageBgScale: number = 1.0;
   @Prop pageBgCustom: boolean = false;
   @Prop appearance: string = 'system';
   @Prop showBoostImmersive: boolean = false;
@@ -212,9 +218,15 @@ export struct AlignedSettings {
   onPlayPauseFade: (value: boolean) => void = () => {};
   onStageResetCameraOnSong: (value: boolean) => void = () => {};
   onStageBgOpacity: (value: number) => void = () => {};
+  onStageBgMode: (value: string) => void = () => {};
+  onStageBgBlur: (value: number) => void = () => {};
+  onStageBgScale: (value: number) => void = () => {};
   onPickStageBgImage: () => void = () => {};
   onClearStageBgImage: () => void = () => {};
   onPageBgOpacity: (value: number) => void = () => {};
+  onPageBgMode: (value: string) => void = () => {};
+  onPageBgBlur: (value: number) => void = () => {};
+  onPageBgScale: (value: number) => void = () => {};
   onPickPageBgImage: () => void = () => {};
   onClearPageBgImage: () => void = () => {};
   onAppearance: (value: string) => void = () => {};
@@ -590,6 +602,7 @@ export struct AlignedSettings {
     this.title('播放选项')
     Column({ space: 1 }) {
       this.select({ title: '播放顺序', detail: '列表循环 / 单曲 / 随机 / 顺序', labels: ['列表循环', '单曲循环', '随机播放', '顺序播放'], values: ['列表循环', '单曲循环', '随机播放', '顺序播放'], current: this.mode, action: this.onMode })
+      this.toggle({ title: '启动时继续播放上次内容', detail: '默认关闭，保留上次歌曲和进度，打开软件保持暂停', value: this.resumeOnStartup, action: this.onResume })
       if (this.isHarmonyPc) {
         Column({ space: 8 }) {
           Row({ space: 10 }) {
@@ -753,6 +766,76 @@ export struct AlignedSettings {
     }.width('100%').padding(18).backgroundColor($r('app.color.card_surface')).borderRadius(20)
   }
 
+  private bgModeDesc(mode: string): string {
+    if (mode === 'contain') return '保持原图比例完整展示不裁切，四周以同图柔焦自然补边';
+    if (mode === 'stretch') return '忽略原图比例，按容器宽高直接拉伸铺满整个画面';
+    if (mode === 'tile') return '保持原图比例等比缩放，无缝重复平铺为纹理壁纸';
+    if (mode === 'depth') return '保持原图比例自动裁切居中，外围光学虚化并叠加景深暗角';
+    return '默认模式：保持原图比例自动居中裁切铺满画面，绝不拉伸变形';
+  }
+
+  @Builder private wallpaperTuningSection(
+    mode: string,
+    blurVal: number,
+    scaleVal: number,
+    onMode: (v: string) => void,
+    onBlur: (v: number) => void,
+    onScale: (v: number) => void
+  ) {
+    this.select({
+      title: '壁纸显示模式',
+      detail: this.bgModeDesc(mode),
+      labels: ['自动裁切', '完整适应', '拉伸铺满', '无缝平铺', '景深虚化'],
+      values: ['cover', 'contain', 'stretch', 'tile', 'depth'],
+      current: mode,
+      action: onMode
+    })
+
+    Column({ space: 8 }) {
+      Row({ space: 10 }) {
+        this.copy({
+          title: mode === 'depth' ? '景深虚化强度' : '背景模糊',
+          detail: '柔化背景细节、提升前景歌词与文字可读性（景深模式下控制外围虚化与柔焦）'
+        })
+        Text(blurVal <= 0 ? '关闭' : `${Math.round(blurVal)} vp`).fontSize(13).fontWeight(FontWeight.Medium).fontColor(ACCENT)
+        this.sliderResetButton(blurVal > 0, '重置背景模糊', () => onBlur(0))
+      }.width('100%').alignItems(VerticalAlign.Center)
+      SmoothSlider({
+        value: Math.round(Math.max(0, Math.min(24, blurVal))),
+        min: 0,
+        max: 24,
+        step: 1,
+        selectedColor: ACCENT,
+        thumbColor: '#FFFFFF',
+        label: '背景模糊',
+        onLiveChange: (v: number) => onBlur(Math.max(0, Math.min(24, Math.round(v)))),
+        onCommit: (v: number) => onBlur(Math.max(0, Math.min(24, Math.round(v))))
+      }).width('100%')
+    }.width('100%').padding({ left: 18, right: 18, top: 8, bottom: 12 })
+
+    Column({ space: 8 }) {
+      Row({ space: 10 }) {
+        this.copy({
+          title: '画面缩放',
+          detail: mode === 'tile' ? '调节平铺纹理的单块尺寸与重复密度' : '微调背景图画面放大比例（100%–160%）'
+        })
+        Text(`${Math.round(scaleVal * 100)}%`).fontSize(13).fontWeight(FontWeight.Medium).fontColor(ACCENT)
+        this.sliderResetButton(Math.abs(scaleVal - 1.0) > 0.005, '重置画面缩放', () => onScale(1.0))
+      }.width('100%').alignItems(VerticalAlign.Center)
+      SmoothSlider({
+        value: Math.round(Math.max(100, Math.min(160, scaleVal * 100))),
+        min: 100,
+        max: 160,
+        step: 2,
+        selectedColor: ACCENT,
+        thumbColor: '#FFFFFF',
+        label: '画面缩放',
+        onLiveChange: (v: number) => onScale(Math.max(1.0, Math.min(1.6, v / 100))),
+        onCommit: (v: number) => onScale(Math.max(1.0, Math.min(1.6, v / 100)))
+      }).width('100%')
+    }.width('100%').padding({ left: 18, right: 18, top: 8, bottom: 12 })
+  }
+
   /** 二级页：外观与背景 */
   @Builder private appearancePanel() {
     this.title('主题与动效')
@@ -804,14 +887,24 @@ export struct AlignedSettings {
       Row({ space: 10 }) {
         this.copy({ title: '播放页自定义背景图', detail: this.stageBgCustom ? '已启用自定义背景图（所有播放页模式生效）' : '默认跟随当前歌曲专辑封面' })
         Row({ space: 8 }) {
-          Button('选择图片').height(32).fontSize(12).fontColor('#081018').backgroundColor(ACCENT).borderRadius(16)
-            .padding({ left: 12, right: 12 }).onClick(() => this.onPickStageBgImage())
+          Button('选择图片').attributeModifier(musicButtonPress).height(32).fontSize(12).fontColor(ON_ACCENT).backgroundColor(ACCENT).borderRadius(16)
+            .padding({ left: 12, right: 12 }).stateEffect(false).onClick(() => this.onPickStageBgImage())
           if (this.stageBgCustom) {
-            Button('恢复默认').height(32).fontSize(12).fontColor(TEXT).backgroundColor('#1E808898').borderRadius(16)
-              .padding({ left: 12, right: 12 }).onClick(() => this.onClearStageBgImage())
+            Button('恢复默认').attributeModifier(musicButtonPress).height(32).fontSize(12).fontColor(TEXT).backgroundColor('#1E808898').borderRadius(16)
+              .padding({ left: 12, right: 12 }).stateEffect(false).onClick(() => this.onClearStageBgImage())
           }
         }
       }.width('100%').padding({ left: 18, right: 14, top: 14, bottom: 14 })
+      if (this.stageBgCustom) {
+        this.wallpaperTuningSection(
+          this.stageBgMode,
+          this.stageBgBlur,
+          this.stageBgScale,
+          (v: string) => this.onStageBgMode(v),
+          (v: number) => this.onStageBgBlur(v),
+          (v: number) => this.onStageBgScale(v)
+        )
+      }
       Column({ space: 8 }) {
         Row({ space: 10 }) {
           this.copy({ title: '播放页背景透明度', detail: '实时调节封面或自定义背景图的透明程度' })
@@ -837,15 +930,23 @@ export struct AlignedSettings {
       Row({ space: 10 }) {
         this.copy({ title: '页面自定义背景图', detail: this.pageBgCustom ? '已启用自定义背景，自动适配深浅色可读蒙层' : '默认使用纯净深浅主题底色' })
         Row({ space: 8 }) {
-          Button('选择图片').height(32).fontSize(12).fontColor('#081018').backgroundColor(ACCENT).borderRadius(16)
-            .padding({ left: 12, right: 12 }).onClick(() => this.onPickPageBgImage())
+          Button('选择图片').attributeModifier(musicButtonPress).height(32).fontSize(12).fontColor(ON_ACCENT).backgroundColor(ACCENT).borderRadius(16)
+            .padding({ left: 12, right: 12 }).stateEffect(false).onClick(() => this.onPickPageBgImage())
           if (this.pageBgCustom) {
-            Button('恢复默认').height(32).fontSize(12).fontColor(TEXT).backgroundColor('#1E808898').borderRadius(16)
-              .padding({ left: 12, right: 12 }).onClick(() => this.onClearPageBgImage())
+            Button('恢复默认').attributeModifier(musicButtonPress).height(32).fontSize(12).fontColor(TEXT).backgroundColor('#1E808898').borderRadius(16)
+              .padding({ left: 12, right: 12 }).stateEffect(false).onClick(() => this.onClearPageBgImage())
           }
         }
       }.width('100%').padding({ left: 18, right: 14, top: 14, bottom: 14 })
       if (this.pageBgCustom) {
+        this.wallpaperTuningSection(
+          this.pageBgMode,
+          this.pageBgBlur,
+          this.pageBgScale,
+          (v: string) => this.onPageBgMode(v),
+          (v: number) => this.onPageBgBlur(v),
+          (v: number) => this.onPageBgScale(v)
+        )
         Column({ space: 8 }) {
           Row({ space: 10 }) {
             this.copy({ title: '背景显示强度', detail: '调节非播放页背景图清晰度，深浅模式下自动叠加文字保护蒙层' })
@@ -1338,7 +1439,6 @@ export struct AlignedSettings {
   @Builder private generalPanel() {
     this.title('行为与交互')
     Column({ space: 1 }) {
-      this.toggle({ title: '启动时继续播放上次内容', detail: '默认关闭，保留歌曲和进度，打开软件保持暂停', value: this.resumeOnStartup, action: this.onResume })
       this.toggle({ title: '双击刷新同步重算推荐', detail: '双击首页左上角标题刷新时，同时重洗猜你喜欢与每日三十首推荐算法', value: this.refreshAlgoDoubleTap, action: this.onRefreshAlgoDoubleTap })
       if (this.gripSupported) {
         this.toggle({ title: '智感握姿', detail: '合并播控时，导航圆钮随握持换边', value: this.gripEnabled, action: this.onGrip })
@@ -1779,7 +1879,7 @@ export struct AlignedSettings {
       .borderRadius(12)
       .onClick(() => {
         this.accountMenuOpen = false;
-        setTimeout(() => action(), 80);
+        setTimeout(() => action(), 220);
       })
   }
 

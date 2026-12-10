@@ -158,7 +158,7 @@ import { SongListTools } from '../components/SongListTools';
 import { orderSongList } from '../services/SongOrder';
 import { LocalMusic, DownloadTrack } from '../services/LocalMusic';
 import { SongListView } from '../components/SongListView';
-import { AmbientBackdrop } from '../components/AmbientBackdrop';
+import { AmbientBackdrop, CustomWallpaperLayer, normalizeBgMode } from '../components/AmbientBackdrop';
 import { HandoffIsland } from '../components/HandoffIsland';
 import { INK, TEXT, MUTED, ACCENT, ON_ACCENT, platformName, devicePlatformName } from '../components/Theme';
 
@@ -441,6 +441,15 @@ struct Index {
   private roamReasons: Map<string, string> = new Map();
   private roamBatchSeed: number = 0;
   private roamToken: number = 0;
+  private roamFetchPromise: Promise<void> | null = null;
+  private roamAdvanceSeq: number = 0;
+  private lastAdvanceAt: number = 0;
+  private accountWebLoginOpenSeq: number = 0;
+  private accountWebLoginOpenTimer: number = -1;
+  private hwLoginStarting: boolean = false;
+  private persistRunning: boolean = false;
+  private persistDirty: boolean = false;
+  private persistWaiters: Array<() => void> = [];
   private roamLastSong: Song | null = null;
   private roamLastPositionMs: number = 0;
   private roamLastReasonText: string = '';
@@ -453,8 +462,14 @@ struct Index {
   private smartStageCache: SmartStageCache = { catalogSignature: '', choices: {} };
   private smartStageTimer: number = -1;
   @State private stageBgOpacity: number = 0.78;
+  @State private stageBgMode: string = 'cover';
+  @State private stageBgBlur: number = 0;
+  @State private stageBgScale: number = 1.0;
   @State private stageBgImage: string = '';
   @State private pageBgOpacity: number = 0.35;
+  @State private pageBgMode: string = 'cover';
+  @State private pageBgBlur: number = 0;
+  @State private pageBgScale: number = 1.0;
   @State private pageBgImage: string = '';
   @State @Watch('applyAppearance') private appearance: string = 'system';
   private readonly nativeExquisiteMaterial: boolean = isNativeExquisiteDevice();
@@ -632,6 +647,10 @@ struct Index {
   @State private batchCollectTitle: string = '批量收藏歌曲';
   @State private batchCollectOpen: boolean = false;
   private upNextKeys: string[] = [];
+  private shuffleBagKeys: string[] = [];
+  private shufflePlayedKeys: Set<string> = new Set<string>();
+  private shuffleHistoryKeys: string[] = [];
+  private shuffleQueueSig: string = '';
   @State private coverPickerPlaylist: MusicPlaylist | null = null;
   @State private coverPickerOpen: boolean = false;
   @State private shortcutsEnabled: boolean = true;
@@ -1341,6 +1360,9 @@ struct Index {
       light: this.stageLight(),
       bgImage: this.stageBgImage,
       bgOpacity: this.stageBgOpacity,
+      bgMode: this.stageBgMode,
+      bgBlur: this.stageBgBlur,
+      bgScale: this.stageBgScale,
       wallpaperBgOpacity: this.wallpaperBgOpacity,
       wallpaperOverallOpacity: this.wallpaperOverallOpacity,
       duration: this.duration,
@@ -1595,6 +1617,7 @@ struct Index {
       const token = this.playToken;
       const committedKey = songKey(nextSong);
       this.upNextKeys = this.upNextKeys.filter((k: string) => k !== committedKey);
+      this.markShufflePlayed(committedKey);
       this.selected = nextSong;
       this.matchedFromKey = '';
       this.playbackUrl = nextUrl;
@@ -1722,6 +1745,17 @@ struct Index {
     this.initialize().catch((error: Error) => { this.error = `初始化失败：${error.message}`; });
   }
   aboutToDisappear(): void {
+    if (this.saveDebounceTimer >= 0) {
+      clearTimeout(this.saveDebounceTimer);
+      this.saveDebounceTimer = -1;
+      if (this.storeReady && !this.restoringSettings) {
+        this.persist().catch(() => {});
+      }
+    }
+    if (this.accountWebLoginOpenTimer >= 0) {
+      clearTimeout(this.accountWebLoginOpenTimer);
+      this.accountWebLoginOpenTimer = -1;
+    }
     this.stopAccountLoginTimers();
     this.finishHuaweiSilentRelogin(false);
     if (this.hwKeepAliveTimer >= 0) { clearInterval(this.hwKeepAliveTimer); this.hwKeepAliveTimer = -1; }
@@ -2701,8 +2735,20 @@ struct Index {
       }
       const bgOp = this.settings['lxmine_stage_bg_opacity'];
       if (typeof bgOp === 'number' && Number.isFinite(bgOp)) this.stageBgOpacity = Math.max(0, Math.min(1, bgOp));
+      const bgMd = this.settings['lxmine_stage_bg_mode'];
+      if (typeof bgMd === 'string') this.stageBgMode = normalizeBgMode(bgMd);
+      const bgBl = this.settings['lxmine_stage_bg_blur'];
+      if (typeof bgBl === 'number' && Number.isFinite(bgBl)) this.stageBgBlur = Math.max(0, Math.min(24, Math.round(bgBl)));
+      const bgSc = this.settings['lxmine_stage_bg_scale'];
+      if (typeof bgSc === 'number' && Number.isFinite(bgSc)) this.stageBgScale = Math.max(1.0, Math.min(1.6, bgSc));
       const pageBgOp = this.settings['lxmine_page_bg_opacity'];
       if (typeof pageBgOp === 'number' && Number.isFinite(pageBgOp)) this.pageBgOpacity = Math.max(0.1, Math.min(0.85, pageBgOp));
+      const pageBgMd = this.settings['lxmine_page_bg_mode'];
+      if (typeof pageBgMd === 'string') this.pageBgMode = normalizeBgMode(pageBgMd);
+      const pageBgBl = this.settings['lxmine_page_bg_blur'];
+      if (typeof pageBgBl === 'number' && Number.isFinite(pageBgBl)) this.pageBgBlur = Math.max(0, Math.min(24, Math.round(pageBgBl)));
+      const pageBgSc = this.settings['lxmine_page_bg_scale'];
+      if (typeof pageBgSc === 'number' && Number.isFinite(pageBgSc)) this.pageBgScale = Math.max(1.0, Math.min(1.6, pageBgSc));
       this.loadCustomStageBgImage();
       this.loadCustomPageBgImage();
       const mode = this.settings['lxlia_play_mode'];
@@ -2807,69 +2853,91 @@ struct Index {
     if (shouldSaveMosaic && this.storeReady) this.save();
   }
   private async persist(): Promise<void> {
-    this.settings['lxmine_lyrics'] = this.lyricPrefs;
-    this.settings['lxmine_resume_on_startup'] = this.resumeOnStartup;
-    this.settings['lxmine_allow_landscape_locked'] = this.allowLandscapeLocked;
-    this.settings['lxmine_mix_with_others'] = this.mixWithOthers;
-    this.settings['lxmine_refresh_algo_double_tap'] = this.refreshAlgoDoubleTap;
-    this.settings['lxmine_lan_auto_sync'] = this.lanAutoSync;
-    this.settings['lxmine_lan_handoff_island'] = this.lanHandoffEnabled;
-    const islandPrefsObj: Record<string, Object> = {
-      'align': this.islandAlign,
-      'widthDelta': this.islandWidthDelta,
-      'heightDelta': this.islandHeightDelta,
-      'offsetX': this.islandOffsetX,
-      'offsetY': this.islandOffsetY,
-    };
-    this.settings['lxmine_island_prefs'] = islandPrefsObj;
-    this.settings['lxmine_home_platform']=this.homePlatform;
-    this.settings['lxmine_appearance'] = this.appearance;
-    this.settings['lxmine_boost_immersive'] = this.boostImmersive;
-    this.settings['lxmine_bt_car_lyrics'] = this.bluetoothCarLyricsEnabled;
-    this.settings['lxmine_bt_car_lyrics_mode'] = this.bluetoothCarLyricsMode;
-    this.settings['lxlia_grip_enabled'] = this.gripEnabled;
-    this.settings['lxlia_startup_animation'] = this.startupAnimation;
-    this.settings['lxlia_audio_quality'] = this.quality;
-    this.settings['lxmine_quality_prefs'] = this.qualityPrefs;
-    this.settings['lxlia_native_style'] = this.styleName;
-    this.settings['lxmine_audio_fx'] = this.audioFx;
-    this.settings['lxmine_automix'] = this.autoMixEnabled;
-    this.settings['lxmine_play_pause_fade'] = this.playPauseFadeEnabled;
-    this.settings['lxmine_stage_reset_camera'] = this.stageResetCameraOnSong;
-    this.settings['lxmine_disliked_keys'] = this.dislikedKeys;
-    this.settings['lxmine_blocked_artists'] = this.blockedArtists;
-    this.settings['lxmine_artist_habits'] = exportHabitState();
-    this.settings['lxmine_sleep_finish_song'] = this.sleepFinishSong;
-    this.settings['lxmine_shortcuts_enabled'] = this.shortcutsEnabled;
-    this.settings['lxmine_shortcuts'] = this.shortcuts;
-    this.settings['lxmine_smart_stage_cache'] = this.smartStageCache;
-    this.settings['lxmine_stage_bg_opacity'] = this.stageBgOpacity;
-    this.settings['lxmine_page_bg_opacity'] = this.pageBgOpacity;
-    this.settings['lxmine_download_dir_path'] = this.downloadDirPath;
-    this.settings['lxmine_desktop_lyrics'] = this.desktopLyrics;
-    this.settings['lxmine_desktop_lyrics_locked'] = this.desktopLyricsLocked;
-    this.settings['lxmine_desktop_lyric_show_translation'] = this.desktopLyricShowTranslation;
-    this.settings['lxmine_desktop_lyric_show_romaji'] = this.desktopLyricShowRomaji;
-    this.settings['lxmine_mobile_desktop_lyrics'] = this.mobileDesktopLyrics;
-    this.settings['lxmine_mobile_desktop_lyrics_locked'] = this.mobileDesktopLyricsLocked;
-    this.settings['lxmine_desktop_lyric_size'] = this.desktopLyricSize;
-    this.settings['lxmine_desktop_lyric_lines'] = this.desktopLyricLines;
-    this.settings['lxmine_desktop_lyric_color_mode'] = this.desktopLyricColorMode;
-    this.settings['lxmine_desktop_lyric_color'] = this.desktopLyricColor;
-    this.settings['lxmine_desktop_lyric_color2'] = this.desktopLyricColor2;
-    this.settings['lxmine_volume'] = this.volume;
-    if (this.desktopLyricBounds) this.settings['lxmine_desktop_lyric_bounds'] = this.desktopLyricBounds;
-    this.settings['lxmine_wallpaper_bg_opacity'] = this.wallpaperBgOpacity;
-    this.settings['lxmine_wallpaper_overall_opacity'] = this.wallpaperOverallOpacity;
-    this.settings['lxmine_library_view_mode'] = this.libraryViewMode;
-    this.settings['lxmine_library_view_mode_v2'] = this.libraryViewMode;
-    this.settings['lxmine_library_order'] = this.libraryOrder;
-    this.settings['lxmine_hidden_home_sections'] = this.hiddenHomeSections;
-    this.settings['lxmine_library_shapes'] = this.libraryShapes;
-    this.settings['lxlia_play_mode'] = this.mode; this.settings['lxlia_lyric_offset'] = this.lyricOffset;
-    const data: AppData = { sourceScript: this.sources.find((source: SyncSourcePayload) => source.id === this.activeId)?.script ?? '',
-      sourcesJson: JSON.stringify(this.sources), activeSourceId: this.activeId, settingsJson: JSON.stringify(this.settings), playlistsJson: JSON.stringify(this.playlists) };
-    await saveAppData(data);
+    if (!this.storeReady || this.restoringSettings) return;
+    if (this.persistRunning) {
+      this.persistDirty = true;
+      await new Promise<void>((resolve) => { this.persistWaiters.push(resolve); });
+      return;
+    }
+    this.persistRunning = true;
+    try {
+      do {
+        this.persistDirty = false;
+        this.settings['lxmine_lyrics'] = this.lyricPrefs;
+        this.settings['lxmine_resume_on_startup'] = this.resumeOnStartup;
+        this.settings['lxmine_allow_landscape_locked'] = this.allowLandscapeLocked;
+        this.settings['lxmine_mix_with_others'] = this.mixWithOthers;
+        this.settings['lxmine_refresh_algo_double_tap'] = this.refreshAlgoDoubleTap;
+        this.settings['lxmine_lan_auto_sync'] = this.lanAutoSync;
+        this.settings['lxmine_lan_handoff_island'] = this.lanHandoffEnabled;
+        const islandPrefsObj: Record<string, Object> = {
+          'align': this.islandAlign,
+          'widthDelta': this.islandWidthDelta,
+          'heightDelta': this.islandHeightDelta,
+          'offsetX': this.islandOffsetX,
+          'offsetY': this.islandOffsetY,
+        };
+        this.settings['lxmine_island_prefs'] = islandPrefsObj;
+        this.settings['lxmine_home_platform']=this.homePlatform;
+        this.settings['lxmine_appearance'] = this.appearance;
+        this.settings['lxmine_boost_immersive'] = this.boostImmersive;
+        this.settings['lxmine_bt_car_lyrics'] = this.bluetoothCarLyricsEnabled;
+        this.settings['lxmine_bt_car_lyrics_mode'] = this.bluetoothCarLyricsMode;
+        this.settings['lxlia_grip_enabled'] = this.gripEnabled;
+        this.settings['lxlia_startup_animation'] = this.startupAnimation;
+        this.settings['lxlia_audio_quality'] = this.quality;
+        this.settings['lxmine_quality_prefs'] = this.qualityPrefs;
+        this.settings['lxlia_native_style'] = this.styleName;
+        this.settings['lxmine_audio_fx'] = this.audioFx;
+        this.settings['lxmine_automix'] = this.autoMixEnabled;
+        this.settings['lxmine_play_pause_fade'] = this.playPauseFadeEnabled;
+        this.settings['lxmine_stage_reset_camera'] = this.stageResetCameraOnSong;
+        this.settings['lxmine_disliked_keys'] = this.dislikedKeys;
+        this.settings['lxmine_blocked_artists'] = this.blockedArtists;
+        this.settings['lxmine_artist_habits'] = exportHabitState();
+        this.settings['lxmine_sleep_finish_song'] = this.sleepFinishSong;
+        this.settings['lxmine_shortcuts_enabled'] = this.shortcutsEnabled;
+        this.settings['lxmine_shortcuts'] = this.shortcuts;
+        this.settings['lxmine_smart_stage_cache'] = this.smartStageCache;
+        this.settings['lxmine_stage_bg_opacity'] = this.stageBgOpacity;
+        this.settings['lxmine_stage_bg_mode'] = this.stageBgMode;
+        this.settings['lxmine_stage_bg_blur'] = this.stageBgBlur;
+        this.settings['lxmine_stage_bg_scale'] = this.stageBgScale;
+        this.settings['lxmine_page_bg_opacity'] = this.pageBgOpacity;
+        this.settings['lxmine_page_bg_mode'] = this.pageBgMode;
+        this.settings['lxmine_page_bg_blur'] = this.pageBgBlur;
+        this.settings['lxmine_page_bg_scale'] = this.pageBgScale;
+        this.settings['lxmine_download_dir_path'] = this.downloadDirPath;
+        this.settings['lxmine_desktop_lyrics'] = this.desktopLyrics;
+        this.settings['lxmine_desktop_lyrics_locked'] = this.desktopLyricsLocked;
+        this.settings['lxmine_desktop_lyric_show_translation'] = this.desktopLyricShowTranslation;
+        this.settings['lxmine_desktop_lyric_show_romaji'] = this.desktopLyricShowRomaji;
+        this.settings['lxmine_mobile_desktop_lyrics'] = this.mobileDesktopLyrics;
+        this.settings['lxmine_mobile_desktop_lyrics_locked'] = this.mobileDesktopLyricsLocked;
+        this.settings['lxmine_desktop_lyric_size'] = this.desktopLyricSize;
+        this.settings['lxmine_desktop_lyric_lines'] = this.desktopLyricLines;
+        this.settings['lxmine_desktop_lyric_color_mode'] = this.desktopLyricColorMode;
+        this.settings['lxmine_desktop_lyric_color'] = this.desktopLyricColor;
+        this.settings['lxmine_desktop_lyric_color2'] = this.desktopLyricColor2;
+        this.settings['lxmine_volume'] = this.volume;
+        if (this.desktopLyricBounds) this.settings['lxmine_desktop_lyric_bounds'] = this.desktopLyricBounds;
+        this.settings['lxmine_wallpaper_bg_opacity'] = this.wallpaperBgOpacity;
+        this.settings['lxmine_wallpaper_overall_opacity'] = this.wallpaperOverallOpacity;
+        this.settings['lxmine_library_view_mode'] = this.libraryViewMode;
+        this.settings['lxmine_library_view_mode_v2'] = this.libraryViewMode;
+        this.settings['lxmine_library_order'] = this.libraryOrder;
+        this.settings['lxmine_hidden_home_sections'] = this.hiddenHomeSections;
+        this.settings['lxmine_library_shapes'] = this.libraryShapes;
+        this.settings['lxlia_play_mode'] = this.mode; this.settings['lxlia_lyric_offset'] = this.lyricOffset;
+        const data: AppData = { sourceScript: this.sources.find((source: SyncSourcePayload) => source.id === this.activeId)?.script ?? '',
+          sourcesJson: JSON.stringify(this.sources), activeSourceId: this.activeId, settingsJson: JSON.stringify(this.settings), playlistsJson: JSON.stringify(this.playlists) };
+        await saveAppData(data);
+      } while (this.persistDirty && !this.disposed);
+    } finally {
+      this.persistRunning = false;
+      const waiters = this.persistWaiters.splice(0, this.persistWaiters.length);
+      for (let i = 0; i < waiters.length; i += 1) waiters[i]();
+    }
   }
   private stageBgFilePath(): string {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
@@ -2986,12 +3054,15 @@ struct Index {
   private saveDebounceTimer: number = -1;
   private save(): void {
     if (!this.storeReady || this.restoringSettings) return;
-    this.persist().catch((error: Error) => { this.error = `保存失败：${error.message}`; });
+    // 合并高频连点产生的批量持久化，杜绝短时间内并发多次 MB 级 JSON.stringify + preferences.flush 卡死主线程。
+    this.scheduleSave(180);
   }
   private scheduleSave(delayMs: number = 260): void {
     clearTimeout(this.saveDebounceTimer);
     this.saveDebounceTimer = setTimeout(() => {
-      if (!this.disposed) this.save();
+      if (!this.disposed && this.storeReady && !this.restoringSettings) {
+        this.persist().catch((error: Error) => { this.error = `保存失败：${error.message}`; });
+      }
     }, delayMs);
   }
   private sourceFromScript(script: string): SyncSourcePayload {
@@ -3204,6 +3275,7 @@ struct Index {
     } else {
       this.upNextKeys = this.upNextKeys.filter((k: string) => k !== nextSongKey);
     }
+    this.syncShuffleForQueue(resolvedQueue, nextSongKey);
     const token = ++this.playToken;
     const intentId = this.player.beginSwitch(autoPlay, song);
     this.selected = song; this.matchedFromKey = ''; this.shareService.setSong(song); this.coverColors = EMPTY_COVER_COLORS;
@@ -4019,10 +4091,132 @@ struct Index {
     this.savePlayback(true);
     this.notify(`已将「${song.name}」设为下一首播放`, 1600);
   }
+  private computeShuffleQueueSig(list: Song[]): string {
+    if (!list.length) return '';
+    const mid = list[Math.floor(list.length / 2)];
+    let hash = list.length;
+    for (let i = 0; i < list.length; i += 1) {
+      const k = songKey(list[i]);
+      for (let j = 0; j < k.length; j += 1) {
+        hash = ((hash << 5) - hash + k.charCodeAt(j)) | 0;
+      }
+    }
+    return `${list.length}:${songKey(list[0])}:${songKey(mid)}:${songKey(list[list.length - 1])}:${hash}`;
+  }
+  private resetShuffleState(curKey?: string): void {
+    this.shuffleBagKeys = [];
+    this.shufflePlayedKeys.clear();
+    this.shuffleHistoryKeys = [];
+    this.shuffleQueueSig = this.computeShuffleQueueSig(this.queue);
+    if (curKey) this.shufflePlayedKeys.add(curKey);
+  }
+  private syncShuffleForQueue(list: Song[], curKey: string): void {
+    const sig = this.computeShuffleQueueSig(list);
+    if (sig !== this.shuffleQueueSig) {
+      this.shuffleBagKeys = [];
+      this.shufflePlayedKeys.clear();
+      this.shuffleHistoryKeys = [];
+      this.shuffleQueueSig = sig;
+    }
+    if (curKey) this.markShufflePlayed(curKey);
+  }
+  private markShufflePlayed(key: string): void {
+    if (!key) return;
+    this.shufflePlayedKeys.add(key);
+    if (this.shuffleBagKeys.length) {
+      this.shuffleBagKeys = this.shuffleBagKeys.filter((k: string) => k !== key);
+    }
+  }
+  private ensureShuffleBag(curKey: string): void {
+    const sig = this.computeShuffleQueueSig(this.queue);
+    if (sig !== this.shuffleQueueSig) {
+      this.shuffleBagKeys = [];
+      this.shufflePlayedKeys.clear();
+      this.shuffleHistoryKeys = [];
+      this.shuffleQueueSig = sig;
+    }
+    if (curKey) this.shufflePlayedKeys.add(curKey);
+    const valid = new Set<string>(this.queue.map((s: Song) => songKey(s)));
+    this.shuffleBagKeys = this.shuffleBagKeys.filter((k: string) => valid.has(k) && k !== curKey && !this.shufflePlayedKeys.has(k));
+    if (this.shuffleBagKeys.length > 0) return;
+    // 当前轮次剩余未播列表为空：先检查歌单内是否还有未播曲目（例如新增进队列的歌），全部播完再开启新一轮洗牌。
+    const unplayed: string[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < this.queue.length; i += 1) {
+      const k = songKey(this.queue[i]);
+      if (k === curKey || seen.has(k) || this.shufflePlayedKeys.has(k)) continue;
+      seen.add(k);
+      unplayed.push(k);
+    }
+    let pool = unplayed;
+    if (pool.length === 0) {
+      this.shufflePlayedKeys.clear();
+      if (curKey) this.shufflePlayedKeys.add(curKey);
+      const nextRound: string[] = [];
+      const seen2 = new Set<string>();
+      for (let i = 0; i < this.queue.length; i += 1) {
+        const k = songKey(this.queue[i]);
+        if (k === curKey || seen2.has(k)) continue;
+        seen2.add(k);
+        nextRound.push(k);
+      }
+      pool = nextRound;
+    }
+    for (let i = pool.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = pool[i];
+      pool[i] = pool[j];
+      pool[j] = tmp;
+    }
+    this.shuffleBagKeys = pool;
+  }
+  private peekShuffleNextIndex(curKey: string): number {
+    if (this.queue.length <= 1) return -1;
+    this.ensureShuffleBag(curKey);
+    const key = this.shuffleBagKeys[0];
+    if (!key) return -1;
+    return this.queue.findIndex((s: Song) => songKey(s) === key);
+  }
+  private popShuffleIndex(curKey: string, step: number): number {
+    if (this.queue.length <= 1) return 0;
+    if (step < 0) {
+      while (this.shuffleHistoryKeys.length > 0) {
+        const prevKey = this.shuffleHistoryKeys.pop()!;
+        if (prevKey === curKey) continue;
+        const prevIdx = this.queue.findIndex((s: Song) => songKey(s) === prevKey);
+        if (prevIdx >= 0) {
+          if (curKey) {
+            this.shufflePlayedKeys.delete(curKey);
+            this.shuffleBagKeys = [curKey, ...this.shuffleBagKeys.filter((k: string) => k !== curKey)];
+          }
+          return prevIdx;
+        }
+      }
+    }
+    this.ensureShuffleBag(curKey);
+    if (curKey) {
+      this.shuffleHistoryKeys.push(curKey);
+      if (this.shuffleHistoryKeys.length > 200) {
+        this.shuffleHistoryKeys = this.shuffleHistoryKeys.slice(this.shuffleHistoryKeys.length - 200);
+      }
+    }
+    const nextKey = this.shuffleBagKeys.shift();
+    if (nextKey) {
+      this.shufflePlayedKeys.add(nextKey);
+      const nextIdx = this.queue.findIndex((s: Song) => songKey(s) === nextKey);
+      if (nextIdx >= 0) return nextIdx;
+    }
+    return (Math.max(0, this.queue.findIndex((s: Song) => songKey(s) === curKey)) + 1) % this.queue.length;
+  }
   private advance(step: number, completed: boolean = false, fromAutoAdvance: boolean = false): void {
     if (this.soundfieldState.mode === 'slave') {
       this.soundfield.sendRemotePlayback(step < 0 ? 'prev' : 'next', 0);
       return;
+    }
+    if (!completed && !fromAutoAdvance) {
+      const now = Date.now();
+      if (now - this.lastAdvanceAt < 180) return;
+      this.lastAdvanceAt = now;
     }
     if (completed && this.selected) {
       recordListenHabit(this.selected, this.duration || this.selected.durationMs, this.duration || this.selected.durationMs, true);
@@ -4045,12 +4239,7 @@ struct Index {
       next = (index + step + this.queue.length) % this.queue.length;
       if (completed && this.mode === '单曲循环') next = Math.max(0, index);
       else if (this.mode === '随机播放' && this.queue.length > 1) {
-        if (step > 0 && this.autoMixShuffleCandidate && this.autoMixShuffleForKey === curKey) {
-          const picked = this.queue.findIndex((song: Song) => songKey(song) === songKey(this.autoMixShuffleCandidate!));
-          next = picked >= 0 ? picked : (Math.max(0, index) + 1 + Math.floor(Math.random() * (this.queue.length - 1))) % this.queue.length;
-        } else {
-          next = (Math.max(0, index) + 1 + Math.floor(Math.random() * (this.queue.length - 1))) % this.queue.length;
-        }
+        next = this.popShuffleIndex(curKey, step);
       }
     }
     this.autoMixShuffleForKey = '';
@@ -4584,56 +4773,35 @@ struct Index {
     return true;
   }
 
-  private tryCaptureWebLoginCookies(): boolean {
-    if (this.accountWebCaptured) return true;
-    const p = this.accountTargetPlatform;
-    if (p === 'hw') return false;
-    const urls = p === 'tx'
-      ? ['https://y.qq.com', 'https://u.y.qq.com', 'https://c.y.qq.com']
-      : (p === 'kg'
-        ? ['https://www.kugou.com', 'https://m.kugou.com', 'https://vip.kugou.com']
-        : (p === 'kw'
-          ? ['https://www.kuwo.cn', 'https://m.kuwo.cn']
-          : ['https://music.163.com', 'https://interface3.music.163.com']));
-    const merged: Record<string, string> = {};
-    for (let i = 0; i < urls.length; i++) {
-      try {
-        const raw = webview.WebCookieManager.fetchCookieSync(urls[i]);
-        const parsed = parseCookieHeader(raw);
-        const ks = Object.keys(parsed);
-        for (let j = 0; j < ks.length; j++) merged[ks[j]] = parsed[ks[j]];
-      } catch (_) {}
-    }
-    const ready = p === 'wy'
-      ? Boolean(merged['MUSIC_U'])
-      : (p === 'tx'
-        ? Boolean(qqUinFromMap(merged) && qqPlaybackKeyFromMap(merged))
-        : (p === 'kg'
-          ? Boolean(kugouUserIdFromMap(merged) && kugouTokenFromMap(merged))
-          : Boolean(kuwoUserIdFromMap(merged) && kuwoTokenFromMap(merged))));
-    if (!ready) return false;
-    this.accountWebCaptured = true;
-    this.stopAccountLoginTimers();
-    const pairs: string[] = [];
-    const ks = Object.keys(merged);
-    for (let i = 0; i < ks.length; i++) pairs.push(`${ks[i]}=${merged[ks[i]]}`);
-    const header = pairs.join('; ');
-    this.showSheet = false;
-    this.loginPlatformAccountCookieAction(p, header).catch(() => {});
-    return true;
-  }
-
   private closeAccountWebLoginSheet(): void {
+    this.accountWebLoginOpenSeq += 1;
+    if (this.accountWebLoginOpenTimer >= 0) {
+      clearTimeout(this.accountWebLoginOpenTimer);
+      this.accountWebLoginOpenTimer = -1;
+    }
+    this.hwLoginStarting = false;
     this.stopAccountLoginTimers();
+    const wasHw = this.accountTargetPlatform === 'hw';
     this.accountWebLoginOpen = false;
     this.accountWebLoginAutofillAccount = '';
     this.accountWebLoginAutofillPassword = '';
     this.hwWebAutofillAccount = '';
     this.hwWebAutofillPassword = '';
+    if (wasHw && this.huaweiStatus.authPending && !this.huaweiStatus.loggedIn) {
+      huaweiMusic.cancelBrowserLogin();
+      this.refreshHuaweiState();
+    }
   }
 
   private openAccountWebLoginSheet(platform: string, autofillAccount: string = '', autofillPassword: string = ''): void {
+    if (this.accountWebLoginOpen && this.accountTargetPlatform === platform) return;
     this.stopAccountLoginTimers();
+    const seq = ++this.accountWebLoginOpenSeq;
+    if (this.accountWebLoginOpenTimer >= 0) {
+      clearTimeout(this.accountWebLoginOpenTimer);
+      this.accountWebLoginOpenTimer = -1;
+    }
+    const hadOtherSheet = this.showSheet || this.scanOpen || this.orderOpen || this.editPlaylistOpen || this.addToPlaylistOpen || this.platformSwitchOpen;
     if (this.showSheet) {
       this.showSheet = false;
     }
@@ -4649,7 +4817,17 @@ struct Index {
     this.accountWebLoginRelogin = alreadyLoggedIn;
     this.accountWebLoginUrl = this.accountWebLoginEntryUrl();
     this.accountWebLoginSessionId += 1;
-    this.accountWebLoginOpen = true;
+    // 若同时存在其它 bindSheet 正在收起，等待 260ms 让系统 SheetManager 完成退场后再拉起新 Sheet，防止双 Sheet 并发切换死锁卡死。
+    if (hadOtherSheet) {
+      this.accountWebLoginOpenTimer = setTimeout(() => {
+        this.accountWebLoginOpenTimer = -1;
+        if (!this.disposed && seq === this.accountWebLoginOpenSeq) {
+          this.accountWebLoginOpen = true;
+        }
+      }, 260);
+    } else {
+      this.accountWebLoginOpen = true;
+    }
   }
 
   @Builder private accountWebLoginSheetBuilder() {
@@ -4854,13 +5032,16 @@ struct Index {
   }
 
   private async startHuaweiBrowserLoginAction(): Promise<void> {
+    if (this.hwLoginStarting || this.accountWebLoginOpen) return;
+    this.hwLoginStarting = true;
     try {
       const authUrl = await huaweiMusic.prepareBrowserAuthUrl();
       this.huaweiWebAuthUrl = authUrl;
-      this.refreshHuaweiState();
       this.openAccountWebLoginSheet('hw');
     } catch (error) {
       this.notify(`无法启动华为网页登录：${(error as Error).message}`, 2600);
+    } finally {
+      this.hwLoginStarting = false;
     }
   }
 
@@ -4873,39 +5054,43 @@ struct Index {
   }
 
   private async submitHuaweiPasswordLoginAction(): Promise<void> {
-    const saved = await huaweiMusic.readSavedCredential();
-    const typedAcc = this.hwPwdAccount.trim();
-    const typedPwd = this.hwPwdPassword;
-    if ((typedAcc && !typedPwd) || (!typedAcc && typedPwd)) {
-      this.notify('更新凭据时请同时填写账号和密码，或全部留空沿用已存凭据', 2400);
-      return;
-    }
-    const useAccount = typedAcc || (saved ? saved.account : '');
-    const usePassword = typedPwd || (saved ? saved.password : '');
-    if (!useAccount || !usePassword) {
-      this.notify('请输入完整的华为账号与密码', 2200);
-      return;
-    }
+    if (this.hwLoginStarting || this.accountWebLoginOpen) return;
+    this.hwLoginStarting = true;
     try {
+      const saved = await huaweiMusic.readSavedCredential();
+      const typedAcc = this.hwPwdAccount.trim();
+      const typedPwd = this.hwPwdPassword;
+      if ((typedAcc && !typedPwd) || (!typedAcc && typedPwd)) {
+        this.notify('更新凭据时请同时填写账号和密码，或全部留空沿用已存凭据', 2400);
+        return;
+      }
+      const useAccount = typedAcc || (saved ? saved.account : '');
+      const usePassword = typedPwd || (saved ? saved.password : '');
+      if (!useAccount || !usePassword) {
+        this.notify('请输入完整的华为账号与密码', 2200);
+        return;
+      }
       if (this.hwPwdRemember) {
         await huaweiMusic.savePasswordCredential(useAccount, usePassword, true);
         this.refreshHuaweiState();
       }
       const authUrl = await huaweiMusic.prepareBrowserAuthUrl();
       this.huaweiWebAuthUrl = authUrl;
-      this.refreshHuaweiState();
       this.openAccountWebLoginSheet('hw', useAccount, usePassword);
     } catch (error) {
       this.notify(`密码登录器启动失败：${(error as Error).message}`, 2600);
+    } finally {
+      this.hwLoginStarting = false;
     }
   }
 
   private async reloginHuaweiNowAction(): Promise<void> {
+    if (this.hwLoginStarting || this.accountWebLoginOpen) return;
+    this.hwLoginStarting = true;
     try {
       const saved = await huaweiMusic.readSavedCredential();
       const authUrl = await huaweiMusic.prepareBrowserAuthUrl();
       this.huaweiWebAuthUrl = authUrl;
-      this.refreshHuaweiState();
       if (saved) {
         this.openAccountWebLoginSheet('hw', saved.account, saved.password);
       } else {
@@ -4913,6 +5098,8 @@ struct Index {
       }
     } catch (error) {
       this.notify(`一键续登启动失败：${(error as Error).message}`, 2600);
+    } finally {
+      this.hwLoginStarting = false;
     }
   }
 
@@ -5700,105 +5887,146 @@ struct Index {
     return out.slice(0, 12);
   }
   private roamFallbackSongs(excludeSet: Set<string>, dislikedSet: Set<string>, blockedSet: Set<string>): Song[] {
-    const out: Song[] = [];
-    const seen = new Set<string>(excludeSet);
-    const pushList = (list: Song[] | undefined, reason: string): void => {
-      if (!list) return;
-      for (const s of list) {
-        if (!s || !s.name || isSongHidden(s, dislikedSet, blockedSet)) continue;
-        const k = songKey(s);
-        const ck = canonicalSongKey(s);
-        if (seen.has(k) || (ck.length > 0 && seen.has(ck))) continue;
-        seen.add(k);
-        if (ck.length > 0) seen.add(ck);
-        if (!this.roamReasons.has(k)) this.roamReasons.set(k, reason);
-        out.push(s);
+    const collect = (useExclude: boolean): Song[] => {
+      const out: Song[] = [];
+      const seen = new Set<string>(useExclude ? excludeSet : []);
+      if (!useExclude && this.selected) {
+        seen.add(songKey(this.selected));
+        const ck = canonicalSongKey(this.selected);
+        if (ck) seen.add(ck);
       }
+      const pushList = (list: Song[] | undefined, reason: string): void => {
+        if (!list) return;
+        for (const s of list) {
+          if (!s || !s.name || isSongHidden(s, dislikedSet, blockedSet)) continue;
+          const k = songKey(s);
+          const ck = canonicalSongKey(s);
+          if (seen.has(k) || (ck.length > 0 && seen.has(ck))) continue;
+          seen.add(k);
+          if (ck.length > 0) seen.add(ck);
+          if (!this.roamReasons.has(k)) this.roamReasons.set(k, reason);
+          out.push(s);
+        }
+      };
+      pushList(this.homeFeed?.forYou, '猜你喜欢');
+      pushList(this.homeFeed?.dailySongs, '每日推荐');
+      pushList(this.homeFeed?.newSongs, '新歌探索');
+      const fav = this.playlists.find((p: MusicPlaylist) => Boolean(p.isFavorite));
+      pushList(fav?.songs, '常听收藏');
+      pushList(this.recentSongs, '最近常听');
+      pushList(this.queue, '当前队列');
+      return out;
     };
-    pushList(this.homeFeed?.forYou, '猜你喜欢');
-    pushList(this.homeFeed?.dailySongs, '每日推荐');
-    pushList(this.homeFeed?.newSongs, '新歌探索');
-    const fav = this.playlists.find((p: MusicPlaylist) => Boolean(p.isFavorite));
-    pushList(fav?.songs, '常听收藏');
-    return out;
+    const strict = collect(true);
+    return strict.length > 0 ? strict : collect(false);
+  }
+  private async waitHostReadyForRoam(maxWaitMs: number = 3500): Promise<boolean> {
+    if (this.hostReady) return true;
+    const deadline = Date.now() + maxWaitMs;
+    while (!this.hostReady && !this.disposed && Date.now() < deadline) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    }
+    return this.hostReady && !this.disposed;
   }
   private async fetchRoamPool(resetSeen: boolean): Promise<void> {
-    if (this.roamLoading) return;
+    // 若已有随心听推荐请求在途，直接复用并等待该 Promise 完成，绝不直接 return 空池误报「请检查网络后重试」
+    if (this.roamFetchPromise) {
+      await this.roamFetchPromise;
+      return;
+    }
     this.roamLoading = true;
     const token = ++this.roamToken;
-    try {
-      if (resetSeen) {
-        this.roamSeenKeys = [];
+    const task = (async (): Promise<void> => {
+      try {
+        if (resetSeen) {
+          this.roamSeenKeys = [];
+          if (this.selected) {
+            const ck = canonicalSongKey(this.selected);
+            if (ck) this.roamSeenKeys.push(ck);
+            this.roamSeenKeys.push(songKey(this.selected));
+          }
+        }
+        const dislikedSet = new Set<string>(this.dislikedKeys);
+        const blockedSet = new Set<string>(this.blockedArtists.map((a: string) => normArtistToken(a)).filter((n: string) => n.length > 0));
+        const excludeSet = new Set<string>(this.loadPersistedRoamSeen().concat(this.roamSeenKeys));
+        for (const s of this.roamPool) {
+          excludeSet.add(songKey(s));
+          const ck = canonicalSongKey(s);
+          if (ck) excludeSet.add(ck);
+        }
         if (this.selected) {
+          excludeSet.add(songKey(this.selected));
           const ck = canonicalSongKey(this.selected);
-          if (ck) this.roamSeenKeys.push(ck);
-          this.roamSeenKeys.push(songKey(this.selected));
+          if (ck) excludeSet.add(ck);
         }
-      }
-      const dislikedSet = new Set<string>(this.dislikedKeys);
-      const blockedSet = new Set<string>(this.blockedArtists.map((a: string) => normArtistToken(a)).filter((n: string) => n.length > 0));
-      const excludeSet = new Set<string>(this.loadPersistedRoamSeen().concat(this.roamSeenKeys));
-      for (const s of this.roamPool) {
-        excludeSet.add(songKey(s));
-        const ck = canonicalSongKey(s);
-        if (ck) excludeSet.add(ck);
-      }
-      if (this.selected) {
-        excludeSet.add(songKey(this.selected));
-        const ck = canonicalSongKey(this.selected);
-        if (ck) excludeSet.add(ck);
-      }
-      const seeds = this.buildRoamSeedSongs();
-      const liveBatchSeed = (++this.roamBatchSeed) + (Math.floor(Date.now() / 3600000) & 0xFFFF);
-      let items: Song[] = [];
-      if (this.hostReady) {
-        const res = await fetchRoamBatch(
-          this.host,
-          seeds,
-          Array.from(excludeSet).slice(0, 400),
-          this.dislikedKeys,
-          this.blockedArtists,
-          getHabitArtistScores(),
-          liveBatchSeed,
-          20
-        );
+        const seeds = this.buildRoamSeedSongs();
+        const liveBatchSeed = (++this.roamBatchSeed) + (Math.floor(Date.now() / 3600000) & 0xFFFF);
+        let items: Song[] = [];
+        const ready = await this.waitHostReadyForRoam(3500);
         if (token !== this.roamToken || this.disposed) return;
-        res.reasons.forEach((v: string, k: string) => { this.roamReasons.set(k, v); });
-        items = res.items;
-      }
-      if (!items.length) {
-        items = this.roamFallbackSongs(excludeSet, dislikedSet, blockedSet);
-      }
-      const localSeen = new Set<string>(excludeSet);
-      const additions: Song[] = [];
-      for (const s of items) {
-        if (isSongHidden(s, dislikedSet, blockedSet)) continue;
-        const k = songKey(s);
-        const ck = canonicalSongKey(s);
-        if (localSeen.has(k) || (ck.length > 0 && localSeen.has(ck))) continue;
-        localSeen.add(k);
-        if (ck.length > 0) localSeen.add(ck);
-        additions.push(s);
-      }
-      if (additions.length) {
-        this.persistRoamSeenSongs(additions);
-        this.roamPool = this.roamPool.concat(additions).slice(0, 60);
-        if (this.hostReady) {
-          hydrateSongCovers(this.host, additions.slice(0, 12)).then((covers: Map<string, string>) => {
-            if (this.disposed || !covers.size) return;
-            this.roamPool = applyCoversToSongs(this.roamPool, covers);
-          }).catch(() => {});
+        if (ready) {
+          const res = await fetchRoamBatch(
+            this.host,
+            seeds,
+            Array.from(excludeSet).slice(0, 400),
+            this.dislikedKeys,
+            this.blockedArtists,
+            getHabitArtistScores(),
+            liveBatchSeed,
+            20
+          );
+          if (token !== this.roamToken || this.disposed) return;
+          res.reasons.forEach((v: string, k: string) => { this.roamReasons.set(k, v); });
+          items = res.items;
+        }
+        if (!items.length) {
+          items = this.roamFallbackSongs(excludeSet, dislikedSet, blockedSet);
+        }
+        const localSeen = new Set<string>(excludeSet);
+        const additions: Song[] = [];
+        for (const s of items) {
+          if (isSongHidden(s, dislikedSet, blockedSet)) continue;
+          const k = songKey(s);
+          const ck = canonicalSongKey(s);
+          if (localSeen.has(k) || (ck.length > 0 && localSeen.has(ck))) continue;
+          localSeen.add(k);
+          if (ck.length > 0) localSeen.add(ck);
+          additions.push(s);
+        }
+        if (!additions.length && items.length) {
+          const curK = this.selected ? songKey(this.selected) : '';
+          for (const s of items) {
+            if (isSongHidden(s, dislikedSet, blockedSet)) continue;
+            if (curK && songKey(s) === curK) continue;
+            additions.push(s);
+          }
+        }
+        if (additions.length) {
+          this.persistRoamSeenSongs(additions);
+          this.roamPool = this.roamPool.concat(additions).slice(0, 60);
+          if (this.hostReady) {
+            hydrateSongCovers(this.host, additions.slice(0, 12)).then((covers: Map<string, string>) => {
+              if (this.disposed || !covers.size) return;
+              this.roamPool = applyCoversToSongs(this.roamPool, covers);
+            }).catch(() => {});
+          }
+        }
+      } finally {
+        if (token === this.roamToken) {
+          this.roamLoading = false;
+          this.roamFetchPromise = null;
         }
       }
-    } finally {
-      if (token === this.roamToken) this.roamLoading = false;
-    }
+    })();
+    this.roamFetchPromise = task;
+    await task;
   }
   private ensureRoamPool(): void {
     if (!this.roamMode || this.roamLoading || this.roamPool.length >= 8) return;
     this.fetchRoamPool(false).catch(() => {});
   }
   private async advanceRoam(step: number, fromAutoAdvance: boolean = false, skipHistory: boolean = false): Promise<void> {
+    const seq = ++this.roamAdvanceSeq;
     if (step < 0) {
       if (!this.roamHistory.length) {
         this.notify('已经是随心听第一首了', 1600);
@@ -5822,10 +6050,12 @@ struct Index {
     let next = popValid();
     if (!next) {
       await this.fetchRoamPool(false);
+      if (seq !== this.roamAdvanceSeq || this.disposed) return;
       next = popValid();
     }
     if (!next) {
       await this.fetchRoamPool(true);
+      if (seq !== this.roamAdvanceSeq || this.disposed) return;
       next = popValid();
     }
     if (!next) {
@@ -6189,14 +6419,13 @@ struct Index {
     if (idx < 0) return null;
     if (this.mode === '顺序播放' && idx >= this.queue.length - 1) return null;
     if (this.mode === '随机播放') {
-      if (this.autoMixShuffleForKey === curKey && this.autoMixShuffleCandidate) {
-        const stillExists = this.queue.some((s: Song) => songKey(s) === songKey(this.autoMixShuffleCandidate!));
-        if (stillExists && songKey(this.autoMixShuffleCandidate) !== curKey) return this.autoMixShuffleCandidate;
+      const pickedIdx = this.peekShuffleNextIndex(curKey);
+      if (pickedIdx >= 0 && pickedIdx < this.queue.length) {
+        this.autoMixShuffleForKey = curKey;
+        this.autoMixShuffleCandidate = this.queue[pickedIdx];
+        return this.autoMixShuffleCandidate;
       }
-      const pickedIdx = (idx + 1 + Math.floor(Math.random() * (this.queue.length - 1))) % this.queue.length;
-      this.autoMixShuffleForKey = curKey;
-      this.autoMixShuffleCandidate = this.queue[pickedIdx];
-      return this.autoMixShuffleCandidate;
+      return null;
     }
     for (let offset = 1; offset < this.queue.length; offset += 1) {
       const cand = this.queue[(idx + offset) % this.queue.length];
@@ -6637,7 +6866,11 @@ struct Index {
   }
   private cycle(field: string): void {
     if (field === 'style') { const index = MINE_RADIO_MODES.findIndex((mode: MineRadioMode) => mode.id === this.styleName); this.styleName = MINE_RADIO_MODES[(index + 1) % MINE_RADIO_MODES.length].id; }
-    if (field === 'mode') { const values = ['列表循环', '单曲循环', '随机播放', '顺序播放']; this.mode = values[(values.indexOf(this.mode) + 1) % values.length]; }
+    if (field === 'mode') {
+      const values = ['列表循环', '单曲循环', '随机播放', '顺序播放'];
+      this.mode = values[(values.indexOf(this.mode) + 1) % values.length];
+      if (this.mode === '随机播放') this.resetShuffleState(this.selected ? songKey(this.selected) : undefined);
+    }
     if (field === 'quality') {
       const values = ['128k', '320k', 'flac'];
       this.applyQuality(values[(values.indexOf(this.quality) + 1) % values.length], true);
@@ -8821,9 +9054,11 @@ struct Index {
       this.loadLyrics(this.songInfo(saved.song), saved.song, this.playToken);
       return;
     }
-    if (!this.sourceReady && !this.downloads.offline(saved.song)) return;
+    const hasOffline = Boolean(this.localMusic.pathFor(saved.song) || this.downloads.offline(saved.song));
+    const canOnline = this.sourceReady || platformAccounts.hasAnyPlaybackAccount();
+    if (!hasOffline && !canOnline) return;
     this.pendingPlayback = null;
-    this.playSong(saved.song, saved.queue.length ? saved.queue : [saved.song], Math.max(0, saved.positionMs), saved.explicit === true || (this.resumeOnStartup && saved.playing));
+    this.playSong(saved.song, saved.queue.length ? saved.queue : [saved.song], Math.max(0, saved.positionMs), saved.explicit === true || this.resumeOnStartup);
   }
   private async openCast(): Promise<void> {
     try {
@@ -10106,7 +10341,7 @@ struct Index {
           onImportFile: () => { this.importFile(true); }, onImportText: () => this.openSheet('添加音源'),
           onActivate: (source: SyncSourcePayload) => { this.activate(source); }, onRemove: (source: SyncSourcePayload) => this.removeSource(source),
           onSend: (device: LanDevice) => { this.send(device); }, onQuality: (value: string) => { this.applyQuality(value, true); },
-          onStyle: (value: string) => { this.styleName = value; this.save(); }, onMode: (value: string) => { this.mode = value; this.save(); },
+          onStyle: (value: string) => { this.styleName = value; this.save(); }, onMode: (value: string) => { this.mode = value; if (value === '随机播放') this.resetShuffleState(this.selected ? songKey(this.selected) : undefined); this.save(); },
           onGrip: (value: boolean) => { this.gripEnabled = value; this.foregroundChanged(); this.save(); },
           onResumeOnStartup: (value: boolean) => { this.resumeOnStartup = value; this.save(); },
           onStartupAnimation: (value: boolean) => { this.startupAnimation = value; if (!value) this.intro = false; this.save(); },
@@ -10115,7 +10350,7 @@ struct Index {
           .padding({ left: this.wide ? 32 : 20, right: this.wide ? 32 : 20 })
           .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ x: 36 })).animation({ curve: curves.springMotion(0.36, 0.94) }))
       } else {
-        AlignedSettings({ panel: this.settingsPanel, sideInset: this.wide ? 32 : 20, sources: this.sources, activeId: this.activeId, quality: this.quality, qualityPrefsJson: this.qualityPrefsJson, activeQualityBucket: this.activeQualityBucket(), mode: this.mode, styleName: this.styleName, resolvedStyleLabel: this.resolvedStyleLabel(), audioFx: this.audioFx, autoMixEnabled: this.autoMixEnabled, playPauseFadeEnabled: this.playPauseFadeEnabled, stageResetCameraOnSong: this.stageResetCameraOnSong, stageBgOpacity: this.stageBgOpacity, stageBgCustom: this.stageBgImage.length > 0, pageBgOpacity: this.pageBgOpacity, pageBgCustom: this.pageBgImage.length > 0, appearance: this.appearance,
+        AlignedSettings({ panel: this.settingsPanel, sideInset: this.wide ? 32 : 20, sources: this.sources, activeId: this.activeId, quality: this.quality, qualityPrefsJson: this.qualityPrefsJson, activeQualityBucket: this.activeQualityBucket(), mode: this.mode, styleName: this.styleName, resolvedStyleLabel: this.resolvedStyleLabel(), audioFx: this.audioFx, autoMixEnabled: this.autoMixEnabled, playPauseFadeEnabled: this.playPauseFadeEnabled, stageResetCameraOnSong: this.stageResetCameraOnSong, stageBgOpacity: this.stageBgOpacity, stageBgMode: this.stageBgMode, stageBgBlur: this.stageBgBlur, stageBgScale: this.stageBgScale, stageBgCustom: this.stageBgImage.length > 0, pageBgOpacity: this.pageBgOpacity, pageBgMode: this.pageBgMode, pageBgBlur: this.pageBgBlur, pageBgScale: this.pageBgScale, pageBgCustom: this.pageBgImage.length > 0, appearance: this.appearance,
         showBoostImmersive: !this.nativeExquisiteMaterial, boostImmersive: this.boostImmersive, materialLevelLabel: nativeMaterialLevelLabel(),
         bluetoothCarLyricsEnabled: this.bluetoothCarLyricsEnabled, bluetoothCarLyricsMode: this.bluetoothCarLyricsMode, bluetoothAudioConnected: this.bluetoothAudioConnected,
         startupAnimation: this.startupAnimation, resumeOnStartup: this.resumeOnStartup, gripEnabled: this.gripEnabled, gripSupported: this.gripSupported,
@@ -10328,16 +10563,22 @@ struct Index {
           this.setTrustCircleTransitive(value);
         },
         onQuality: (value: string) => { this.applyQuality(value, true); },
-        onMode: (value: string) => { this.mode = value; this.refreshAutoMixPlan(); this.save(); },
+        onMode: (value: string) => { this.mode = value; if (value === '随机播放') this.resetShuffleState(this.selected ? songKey(this.selected) : undefined); this.refreshAutoMixPlan(); this.save(); },
         onStyle: (value: string) => { this.styleName = value; this.save(); this.syncHarmonyPcWallpaperState(); },
         onAudioFx: (value: AudioFxConfig) => { this.audioFx = value; this.player.setAudioEffect(value); this.scheduleSave(); },
         onAutoMix: (value: boolean) => { this.autoMixEnabled = value; if (!value) this.player.cancelAutoMix(); this.refreshAutoMixPlan(); this.save(); },
         onPlayPauseFade: (value: boolean) => { this.playPauseFadeEnabled = value; this.player.setPlayPauseFade(value); this.save(); },
         onStageResetCameraOnSong: (value: boolean) => { this.stageResetCameraOnSong = value; this.save(); this.syncHarmonyPcWallpaperState(); },
         onStageBgOpacity: (value: number) => { this.stageBgOpacity = Math.max(0, Math.min(1, value)); this.scheduleSave(); this.syncHarmonyPcWallpaperState(); },
+        onStageBgMode: (value: string) => { this.stageBgMode = normalizeBgMode(value); this.save(); this.syncHarmonyPcWallpaperState(); },
+        onStageBgBlur: (value: number) => { this.stageBgBlur = Math.max(0, Math.min(24, Math.round(value))); this.scheduleSave(); this.syncHarmonyPcWallpaperState(); },
+        onStageBgScale: (value: number) => { this.stageBgScale = Math.max(1.0, Math.min(1.6, value)); this.scheduleSave(); this.syncHarmonyPcWallpaperState(); },
         onPickStageBgImage: () => { this.pickStageBgImage().then(() => this.syncHarmonyPcWallpaperState()).catch(() => {}); },
         onClearStageBgImage: () => { this.clearStageBgImage(); this.syncHarmonyPcWallpaperState(); },
         onPageBgOpacity: (value: number) => { this.pageBgOpacity = Math.max(0.1, Math.min(0.85, value)); this.scheduleSave(); },
+        onPageBgMode: (value: string) => { this.pageBgMode = normalizeBgMode(value); this.save(); },
+        onPageBgBlur: (value: number) => { this.pageBgBlur = Math.max(0, Math.min(24, Math.round(value))); this.scheduleSave(); },
+        onPageBgScale: (value: number) => { this.pageBgScale = Math.max(1.0, Math.min(1.6, value)); this.scheduleSave(); },
         onPickPageBgImage: () => { this.pickPageBgImage().catch(() => {}); },
         onClearPageBgImage: () => { this.clearPageBgImage(); },
         onAppearance: (value: string) => { this.appearance = value; this.save(); this.syncHarmonyPcWallpaperState(); },
@@ -10408,6 +10649,9 @@ struct Index {
           light: this.stageLight(),
           bgImage: this.stageBgImage,
           bgOpacity: this.stageBgOpacity,
+          bgMode: this.stageBgMode,
+          bgBlur: this.stageBgBlur,
+          bgScale: this.stageBgScale,
           duration: this.duration,
           lyricOffset: this.lyricOffset,
           lyricScale: this.lyricPrefs.scale ?? 1,
@@ -10541,7 +10785,7 @@ struct Index {
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
       if (this.showPlayer && !this.commentsOpen && !((this.effectiveStyleName() === 'sonic-workshop' || this.effectiveStyleName().startsWith('folia-')) && this.dynamicStageReady && this.playerReveal >= 0.99)) {
-        AmbientBackdrop({ playing: this.playing, styleName: this.dynamicStageFailed ? 'off' : this.effectiveStyleName(), coverUrl: this.selected?.coverUrl ?? '', bgImage: this.stageBgImage, bgOpacity: this.stageBgOpacity, colorFirst: this.coverColors.first, colorLast: this.coverColors.last, light: this.stageLight() })
+        AmbientBackdrop({ playing: this.playing, styleName: this.dynamicStageFailed ? 'off' : this.effectiveStyleName(), coverUrl: this.selected?.coverUrl ?? '', bgImage: this.stageBgImage, bgOpacity: this.stageBgOpacity, bgMode: this.stageBgMode, bgBlur: this.stageBgBlur, bgScale: this.stageBgScale, colorFirst: this.coverColors.first, colorLast: this.coverColors.last, light: this.stageLight() })
       }
       this.playbackStage('mine')
       this.playbackStage('folia')
@@ -10550,7 +10794,13 @@ struct Index {
         Stack() {
           Column().width('100%').height('100%').backgroundColor(INK)
           if (this.pageBgImage) {
-            Image(this.pageBgImage).sourceSize({ width: 1080, height: 1920 }).autoResize(true).width('100%').height('100%').objectFit(ImageFit.Cover).opacity(this.pageBgOpacity)
+            CustomWallpaperLayer({
+              bgImage: this.pageBgImage,
+              bgMode: this.pageBgMode,
+              bgBlur: this.pageBgBlur,
+              bgScale: this.pageBgScale,
+              bgOpacity: this.pageBgOpacity
+            })
             // 深浅色自适应蒙层：浅色模式柔和亮雾保护深字，深色模式沉稳暗纱保护浅字
             Column().width('100%').height('100%')
               .backgroundColor(this.stageLight() ? '#B8F4F6FA' : '#96090B10')
@@ -10819,6 +11069,7 @@ struct Index {
           height: SheetSize.LARGE, width: this.wide ? 580 : '100%', preferType: this.wide ? SheetType.CENTER : SheetType.BOTTOM,
           showClose: false, dragBar: false, enableOutsideInteractive: false,
           onWillDismiss: (action: DismissSheetAction) => { this.closeAccountWebLoginSheet(); action.dismiss(); },
+          onDisappear: () => { if (!this.accountWebLoginOpen) this.closeAccountWebLoginSheet(); },
           systemMaterial: musicMenuMaterial()
         })
       if (this.lanHandoffEnabled && !this.wallpaperMode && this.handoffIslandExpanded) {
