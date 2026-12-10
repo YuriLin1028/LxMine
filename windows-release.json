@@ -1,25 +1,25 @@
 {
   "platform": "windows",
-  "tag_name": "v1.3.4",
-  "html_url": "https://github.com/YuriLin1028/LxMine/releases/tag/v1.3.4",
-  "published_at": "2026-11-30T04:11:33Z",
-  "body": "## LxMine v1.3.4 更新日志\n\n### 全端新增与体验升级\n- **多设备协同声场（Beta）**：同一局域网（含手机热点）内支持 Windows、Android 与 HarmonyOS 手机/平板/PC 跨端组建多设备立体声场，自由分配左右声道与位置分组；内置时钟校准、成员进度手动微调、中途加入自动对齐，解散声场后被控端自动恢复本机音源解析与独立播放。\n- **音乐漫游电台**：播放详情页与首页快捷区新增「音乐漫游」，结合收藏、播放历史与当前歌曲自动续播相似曲目。\n- **不喜欢歌曲与屏蔽歌手**：支持将单曲标记为「不喜欢」或直接「屏蔽该歌手」，立即跳过并在后续漫游、每日推荐与自动切歌中过滤（可在设置中随时查看或恢复）。\n- **自定义曲库卡片样式（DIY）**：曲库顶部新增卡片样式自定义面板，支持调整比例、圆角、封面布局与背景氛围。\n- **歌单与队列拖动排序**：三端统一支持长按拖动排序，调整歌单与播放队列顺序更顺手。\n\n### 重点稳定性与平台修复\n- **全端歌词与闪退专项修复**：\n  - 修复长时间播放或切歌过程中，歌词偶发消失（需手动拖动底部进度条才恢复）的渲染与时间轴同步问题；\n  - 集中排查并修复切后台播放、导入大型 `.lxmc` / 在线歌单、快速切页、锁屏播控及弱网环境下的多处闪退与卡死。\n- **Windows**：彻底修复 Windows 11 24H2 / 25H2 下应用内自动更新无法覆盖安装的问题（改用独立桌面上下文启动与 `ready.flag` 握手协议，完整保留自定义安装目录检测、SHA-256 校验与版本回执防死循环）；同步修复导入歌单/切歌白屏与首页快捷胶囊体验。\n  > 提示：当前处于 `v1.3.1` 及更早版本的 Windows 用户，请先手动下载安装本次 `LxMine-1.3.4-Setup.exe` 一次，此后后续版本即可正常使用应用内一键自动更新。\n- **Android**：全量同步协同声场、音乐漫游、不喜欢/屏蔽、曲库 DIY 与拖动排序；强化后台播放服务与媒体通知稳定性，优化桌面悬浮歌词与车机蓝牙歌词。\n- **HarmonyOS（手机 / 平板 / PC 2in1 / HiCar）**：全量同步上述新功能与歌词/闪退修复；Store 邀测版（`com.lxmine.player`，`versionCode 1340000`）纯走华为应用市场邀请测试分发，HiCar 兼容版（`cn.migu.music`）继续通过下方未签名 HAP 分发。\n\n### 华为应用市场邀请测试（HarmonyOS 手机 / 平板 / PC 2in1 推荐）\n- 邀测链接：https://appgallery.huawei.com/link/invite-test-wap?taskId=8ea072f9b34bcb57df196ca1059968a1&invitationCode=1Klp9jEJXOp\n- 本轮测试至：**2027-02-28 00:00（北京时间）**（邀请码有效至 **2026-12-16 12:46**）\n- 所有公开安装包均不含任何内置音源（`BadSources = 0`），音源由用户自行导入。",
+  "tag_name": "v1.4.0",
+  "html_url": "https://github.com/YuriLin1028/LxMine/releases/tag/v1.4.0",
+  "published_at": "2026-12-10T03:18:59Z",
+  "body": "解决了一些提出问题的人\n\n<br>\n<br>\n<br>\n<br>\n\n## LxMine v1.4.0 正式更新说明\n\n> **特别鸣谢**：本次**华为音乐登录方法**来自于 **[沐语音乐](https://wutuapp.com)**（<https://wutuapp.com>），特别感谢作者 **抖音@借忧杂货铺**！\n\n### 全端新增与核心升级\n- **五大官方音乐平台账号中心与云端双向同步**：\n  - 设置新增「音乐平台账号」中心，覆盖 **华为音乐 → QQ 音乐 → 网易云音乐 → 酷狗音乐 → 酷我音乐**，统一采用内置官方网页登录与 Cookie 兜底（彻底移除失效的网易云扫码），登录凭证仅存本机；\n  - 全部五平台支持登录后自动同步真实会员权益、我喜欢/收藏、自建与收藏歌单、最近播放，提供独立 4 项「曲库同步选项」与全局「合并各平台我的收藏 / 最近播放」开关；\n  - 分开收藏时点击爱心弹出「选择收藏位置」（支持一键全部收藏），收藏增删与云端歌单增删改全端双向同步。\n- **会员优先并发竞速与音质严格隔离**：\n  - 播放按「官方会员账号优先 + 无会员/受限时与用户自导入第三方音源并发竞速无缝兜底」执行；\n  - 播放页音质选择严格按当前实际生效平台与音源隔离，彻底解决不同平台同名音质串源错跳的问题。\n- **跨设备局域网接续灵动岛（与鸿蒙系统接续共存）**：\n  - 同局域网内其他 LxMine 设备处于播放或暂停状态时，手机端自动识别物理前摄挖孔（居中 / 左上 / 右上，侧边孔位以摄像头侧为纯黑端点、全部内容收敛至另一侧），平板与 PC 在顶部中央弹出 Q 弹一镜到底灵动岛；\n  - 展开态支持实时进度条、多台在线设备自由切换接续目标、一键跨设备无缝接续播放，岛外轻触即收拢（零二次点击穿透），移动端显示期自动隐藏状态栏；\n  - 设置 →「外观与背景」新增「灵动岛缩小态调节」：支持停靠位置（自动/左/中/右）、横向长度、纵向宽度（**封面与音波条随宽度等比同步缩放**并保持水平中轴对齐）、水平/垂直微调、单机实时校准预览、单项重置与一键「恢复默认」。\n- **曲库与歌单体验升级**：\n  - 曲库顶部新增与首页一致的六平台横向胶囊筛选栏（`LM` / 华为音乐 / QQ 音乐 / 网易云 / 酷狗 / 酷我），全端焕新 256×256 官方圆角平台图标；\n  - 曲库默认切换为常规列表视图，仍可随时一键切回时刻相册 Bento 拼贴与自定义卡片 DIY；\n  - 「添加到歌单」升级为固定式半透毛玻璃两步独立页面（先选平台 → 再选非收藏歌单，自动过滤收藏避免重复），复用各端主页面同款沉浸光感返回球并补齐平滑步骤/页面过渡动画；\n  - 常规歌曲列表行内直接并排展示 **下载 / 喜欢 / 下一首播放 / 添加到歌单** 四个核心按钮，移动端不再折叠。\n\n### 重点音效、舞台与稳定性修复\n- **全新鸿蒙原生音效引擎与 Android 音效修复**：鸿蒙端新增原生 C++ PCM 音频音效处理引擎（`liblxmine_fx_player.so`），同步深度修复 Android `SoftwareAudioFxProcessor`，均衡器、音效预设与空间声场现对官方源与第三方源全量稳定生效。\n- **视觉与播放专项修复**：\n  - 升级 Folia 3D 动效舞台资源；\n  - 修复播控栏封面环形进度条色彩断层（改为纯封面取色平滑渐变）；\n  - 修复歌词加载延迟/切歌偶发仅显歌名与歌手、Android 底部导航栏图标偶发模糊、PC 播放页右上角沉浸按钮鼠标移开未及时回弹；\n  - 修复曲库与音乐平台设置顶栏拖拽遮罩、登录页按钮堆叠与平台切换失效，并移除听歌识曲入口。\n\n---\n\n### 安装包与分发说明\n- **Windows**：下载 `LxMine-1.4.0-Setup.exe`（安装版，支持应用内后续自动更新）或 `LxMine-1.4.0-Portable.exe`（便携版）。\n- **Android**：下载 `LxMine-1.4.0-Android.apk`（最低 Android 8.0；Android 13+ 支持液态玻璃交互）。\n- **HarmonyOS（应用市场邀请测试，推荐手机 / 平板 / PC `2in1`）**：\n  - [**加入 LxMine 1.4.0 邀请测试**](https://appgallery.huawei.com/apptest/join/e3e4c678d4d3a4fb0a895b5f525717f3)（`com.lxmine.player`，`versionCode 1400000`，测试期至 `2027-03-09 00:00`；已有 `好友测试` 群组用户可直接在应用市场「应用尝鲜」更新）\n- **HarmonyOS（HiCar 车机兼容未签名包）**：下载 `LxMine-1.4.0-HiCar-unsigned.hap`（`cn.migu.music`，支持 `phone / tablet / car`，需自行签名安装）。\n- **校验与合规**：全部公开安装包均不含任何内置第三方音源脚本（`BadSources = 0`），音源由用户自行导入；完整文件指纹见 `SHA256SUMS.txt`。\n",
   "draft": false,
   "prerelease": false,
   "assets": [
     {
-      "name": "LxMine-1.3.4-Portable.exe",
-      "size": 110290527,
-      "browser_download_url": "https://github.com/YuriLin1028/LxMine/releases/download/v1.3.4/LxMine-1.3.4-Portable.exe",
-      "digest": "sha256:3b9f85d2944e283396126af32c20b9938e10dfeb92bb710e4bdd8c84d0d3c27e",
-      "updated_at": "2026-11-30T04:11:30Z"
+      "name": "LxMine-1.4.0-Portable.exe",
+      "size": 110689464,
+      "browser_download_url": "https://github.com/YuriLin1028/LxMine/releases/download/v1.4.0/LxMine-1.4.0-Portable.exe",
+      "digest": "sha256:8e25de6e4e163765a966ec2c6b5fb523d466c95c755489b11ed6448c5ae24894",
+      "updated_at": "2026-12-10T03:18:54Z"
     },
     {
-      "name": "LxMine-1.3.4-Setup.exe",
-      "size": 124767923,
-      "browser_download_url": "https://github.com/YuriLin1028/LxMine/releases/download/v1.3.4/LxMine-1.3.4-Setup.exe",
-      "digest": "sha256:abe7b9a6a72e40d72f76b7f6ec0e773752fbd8499726e03fd67085ee7eae74a4",
-      "updated_at": "2026-11-30T04:11:32Z"
+      "name": "LxMine-1.4.0-Setup.exe",
+      "size": 125178381,
+      "browser_download_url": "https://github.com/YuriLin1028/LxMine/releases/download/v1.4.0/LxMine-1.4.0-Setup.exe",
+      "digest": "sha256:eeb37360ec0956c65b9bfad839026b86d8cd2fd53d0bb477fb69276792ccbd1d",
+      "updated_at": "2026-12-10T03:18:57Z"
     }
   ]
 }
