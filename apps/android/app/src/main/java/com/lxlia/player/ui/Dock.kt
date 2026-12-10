@@ -259,7 +259,7 @@ fun DockLayer(
                             modifier = Modifier.fillMaxWidth().tapNoRipple(onPlayer),
                         )
                         Text(
-                            if (busy) "正在准备…" else song?.singer ?: "选择歌曲，开始聆听",
+                            if (busy && !playing) "正在准备…" else song?.singer ?: "选择歌曲，开始聆听",
                             fontSize = 10.sp,
                             color = MUTED,
                             maxLines = 1,
@@ -280,7 +280,7 @@ fun DockLayer(
                     DockControls(
                         song = song,
                         playing = playing,
-                        busy = busy,
+                        busy = busy && !playing,
                         mode = mode,
                         size = ctrlSize,
                         playSize = playCtrlSize,

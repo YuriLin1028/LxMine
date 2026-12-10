@@ -422,21 +422,17 @@ fun AppScreen(
                                     colorLast = colorLast,
                                     bgImage = viewModel.stageBgImagePath,
                                     bgOpacity = viewModel.stageBgOpacity,
+                                    bgMode = viewModel.stageBgMode,
+                                    bgBlur = viewModel.stageBgBlur,
+                                    bgScale = viewModel.stageBgScale,
                                 ) else if (!showPlayer && viewModel.pageBgImagePath.isNotEmpty()) {
-                                    val cleanPath = viewModel.pageBgImagePath.substringBefore('?')
                                     Box(Modifier.fillMaxSize().background(INK)) {
-                                        coil.compose.AsyncImage(
-                                            model = remember(context, viewModel.pageBgImagePath) {
-                                                coil.request.ImageRequest.Builder(context)
-                                                    .data(java.io.File(cleanPath))
-                                                    .size(1080, 1920)
-                                                    .memoryCacheKey(viewModel.pageBgImagePath)
-                                                    .crossfade(false)
-                                                    .build()
-                                            },
-                                            contentDescription = null,
-                                            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-                                            modifier = Modifier.fillMaxSize().graphicsLayer { alpha = viewModel.pageBgOpacity.coerceIn(0.10f, 0.85f) },
+                                        CustomWallpaperLayer(
+                                            bgImage = viewModel.pageBgImagePath,
+                                            bgMode = viewModel.pageBgMode,
+                                            bgBlur = viewModel.pageBgBlur,
+                                            bgScale = viewModel.pageBgScale,
+                                            bgOpacity = viewModel.pageBgOpacity.coerceIn(0.10f, 0.85f),
                                         )
                                         Box(
                                             Modifier.fillMaxSize().background(
@@ -489,6 +485,9 @@ fun AppScreen(
                                                 light = light,
                                                 bgImage = viewModel.stageBgDataUrl,
                                                 bgOpacity = viewModel.stageBgOpacity,
+                                                bgMode = viewModel.stageBgMode,
+                                                bgBlur = viewModel.stageBgBlur,
+                                                bgScale = viewModel.stageBgScale,
                                                 duration = viewModel.duration,
                                                 lyricOffset = viewModel.lyricOffset,
                                                 playing = (viewModel.playing || viewModel.stageFadingOut) && viewModel.foreground,

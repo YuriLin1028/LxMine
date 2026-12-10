@@ -111,88 +111,99 @@ export struct NativePlayer {
     }.constraintSize({ maxHeight: 360 }).scrollBar(BarState.Off)
   }
   private headerSwipeDismissed: boolean = false;
+  @LocalBuilder private roamBadgePill(compact: boolean) {
+    Row({ space: 6 }) {
+      Row().width(7).height(7).borderRadius(4).backgroundColor(ACCENT)
+      Text('随心听模式').fontSize(compact ? 11.5 : 12).fontWeight(FontWeight.Medium).fontColor(TEXT).maxLines(1)
+    }
+    .height(compact ? 30 : 34)
+    .padding({ left: compact ? 10 : 12, right: compact ? 11 : 12 })
+    .borderRadius(compact ? 15 : 17)
+    .backgroundColor(Color.Transparent)
+    .systemMaterial(musicMaterial())
+  }
   @LocalBuilder private header() {
     // 顶排圆球铁律（docs/MOBILE_PC_PARITY.md 开发规范）：
     // ① 可见图标必须放进承载 systemMaterial 的组件内，拖拽形变时 logo 才跟球一起动
     //    （透明控件+静态覆盖层的结构会导致 logo 不跟手，投播球连形变都没有）；
     // ② 标题内容下移 16vp 给材质层留上伸空间（宿主已在 Index 侧补偿），否则球顶被
     //    标题区上边界切成直线。
-    Row({ space: this.wide ? 8 : 6 }) {
-      MaterialIcon({ icon: $r('app.media.ic_back'), label: '返回', diameter: 38, action: () => this.onClose() }).id('player-close')
-      if (this.roamMode) {
-        Row({ space: 6 }) {
-          Row().width(7).height(7).borderRadius(4).backgroundColor(ACCENT)
-          Text('随心听模式').fontSize(12).fontWeight(FontWeight.Medium).fontColor(TEXT).maxLines(1)
+    // ③ 窄屏竖屏下随心听胶囊落在第二行左对齐，避免挤出右侧「动效/沉浸」按钮。
+    Column({ space: 8 }) {
+      Row({ space: this.wide ? 8 : 5 }) {
+        MaterialIcon({ icon: $r('app.media.ic_back'), label: '返回', diameter: 38, action: () => this.onClose() }).id('player-close')
+        if (this.roamMode && this.wide) {
+          this.roamBadgePill(false)
         }
-        .height(34)
-        .padding({ left: 12, right: 12 })
-        .borderRadius(17)
-        .backgroundColor(Color.Transparent)
-        .systemMaterial(musicMaterial())
+        Blank()
+        Stack() {
+          if (this.boostImmersive) {
+            HdsExquisiteCircle({
+              diameter: 38,
+              icon: $r('sys.media.ohos_ic_public_cast_stream'),
+              label: '投播'
+            })
+          } else {
+            Button({ type: ButtonType.Circle }) {
+              Image($r('sys.media.ohos_ic_public_cast_stream')).width(20).height(20).fillColor(TEXT)
+            }.attributeModifier(musicButtonPress).width(38).height(38).padding(0).backgroundColor(Color.Transparent).stateEffect(false)
+              .buttonStyle(ButtonStyleMode.NORMAL).systemMaterial(musicMaterial())
+          }
+          // AVCastPicker 透明覆盖拉起系统投播；Transparent 让触点同时落到下层球体，形变才跟手。
+          AVCastPicker({ normalColor: '#F4F4F4', activeColor: '#64D2FF', pickerStyle: AVCastPickerStyle.STYLE_PANEL, colorMode: AVCastPickerColorMode.AUTO, sessionType: 'audio' })
+            .width(38).height(38).opacity(0.01).hitTestBehavior(HitTestMode.Transparent)
+        }.width(38).height(38).clip(false).id('player-cast')
+        MaterialIcon({ icon: $r('app.media.ic_soundfield'), label: '自组声场 Beta', diameter: 38, selected: this.soundfieldActive, action: () => this.onSoundfield() }).id('player-soundfield')
+        Stack() {
+          if (this.boostImmersive) {
+            HdsExquisiteCircle({
+              diameter: 38,
+              symbolRes: $r('sys.symbol.share'),
+              label: '分享歌曲',
+              action: () => this.onShare()
+            })
+          } else {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph($r('sys.symbol.share')).fontSize(20).fontColor([TEXT])
+            }.attributeModifier(musicButtonPress).width(38).height(38).padding(0).backgroundColor(Color.Transparent).stateEffect(false)
+              .buttonStyle(ButtonStyleMode.NORMAL).systemMaterial(musicMaterial())
+              .accessibilityText('分享歌曲').onClick(() => this.onShare())
+          }
+        }.width(38).height(38).clip(false).id('player-share')
+        MaterialIcon({ icon: $r('app.media.mic'), label: '耳返监听', diameter: 38, selected: this.earMonitorActive, action: () => this.onEarMonitor() }).id('player-ear-monitor')
+        Stack() {
+          if (this.boostImmersive) {
+            HdsExquisiteCircle({
+              diameter: 38,
+              icon: $r('app.media.ic_style_wand'),
+              tint: false,
+              label: '选择动效',
+              action: () => { this.styleMenuOpen = !this.styleMenuOpen; }
+            })
+          } else {
+            Button({ type: ButtonType.Circle }) {
+              Image($r('app.media.ic_style_wand')).width(20).height(20)
+            }.attributeModifier(musicButtonPress).width(38).height(38).padding(0).backgroundColor(Color.Transparent).stateEffect(false)
+              .buttonStyle(ButtonStyleMode.NORMAL).systemMaterial(musicMaterial())
+              .onClick(() => { this.styleMenuOpen = !this.styleMenuOpen; })
+              .accessibilityText('选择动效')
+          }
+        }.width(38).height(38).clip(false).id('player-style')
+          .bindMenu(this.styleMenuOpen, this.styleMenuPanel, {
+            onDisappear: () => { this.styleMenuOpen = false; },
+            systemMaterial: musicMenuMaterial()
+          })
+        // 沉浸模式入口：横屏与竖屏统一显示；进入后连本按钮一起隐藏，双指上滑或返回键退出。
+        MaterialIcon({ icon: $r('app.media.fullscreen'), label: '沉浸模式', diameter: 38, raw: true, action: () => this.onImmersive() }).id('player-immersive')
+      }.width('100%')
+      if (this.roamMode && !this.wide) {
+        Row() {
+          this.roamBadgePill(true)
+        }.width('100%').justifyContent(FlexAlign.Start).hitTestBehavior(HitTestMode.None)
       }
-      Blank()
-      Stack() {
-        if (this.boostImmersive) {
-          HdsExquisiteCircle({
-            diameter: 38,
-            icon: $r('sys.media.ohos_ic_public_cast_stream'),
-            label: '投播'
-          })
-        } else {
-          Button({ type: ButtonType.Circle }) {
-            Image($r('sys.media.ohos_ic_public_cast_stream')).width(20).height(20).fillColor(TEXT)
-          }.attributeModifier(musicButtonPress).width(38).height(38).padding(0).backgroundColor(Color.Transparent).stateEffect(false)
-            .buttonStyle(ButtonStyleMode.NORMAL).systemMaterial(musicMaterial())
-        }
-        // AVCastPicker 透明覆盖拉起系统投播；Transparent 让触点同时落到下层球体，形变才跟手。
-        AVCastPicker({ normalColor: '#F4F4F4', activeColor: '#64D2FF', pickerStyle: AVCastPickerStyle.STYLE_PANEL, colorMode: AVCastPickerColorMode.AUTO, sessionType: 'audio' })
-          .width(38).height(38).opacity(0.01).hitTestBehavior(HitTestMode.Transparent)
-      }.width(38).height(38).clip(false).id('player-cast')
-      MaterialIcon({ icon: $r('app.media.ic_soundfield'), label: '自组声场 Beta', diameter: 38, selected: this.soundfieldActive, action: () => this.onSoundfield() }).id('player-soundfield')
-      Stack() {
-        if (this.boostImmersive) {
-          HdsExquisiteCircle({
-            diameter: 38,
-            symbolRes: $r('sys.symbol.share'),
-            label: '分享歌曲',
-            action: () => this.onShare()
-          })
-        } else {
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.share')).fontSize(20).fontColor([TEXT])
-          }.attributeModifier(musicButtonPress).width(38).height(38).padding(0).backgroundColor(Color.Transparent).stateEffect(false)
-            .buttonStyle(ButtonStyleMode.NORMAL).systemMaterial(musicMaterial())
-            .accessibilityText('分享歌曲').onClick(() => this.onShare())
-        }
-      }.width(38).height(38).clip(false).id('player-share')
-      MaterialIcon({ icon: $r('app.media.mic'), label: '耳返监听', diameter: 38, selected: this.earMonitorActive, action: () => this.onEarMonitor() }).id('player-ear-monitor')
-      Stack() {
-        if (this.boostImmersive) {
-          HdsExquisiteCircle({
-            diameter: 38,
-            icon: $r('app.media.ic_style_wand'),
-            tint: false,
-            label: '选择动效',
-            action: () => { this.styleMenuOpen = !this.styleMenuOpen; }
-          })
-        } else {
-          Button({ type: ButtonType.Circle }) {
-            Image($r('app.media.ic_style_wand')).width(20).height(20)
-          }.attributeModifier(musicButtonPress).width(38).height(38).padding(0).backgroundColor(Color.Transparent).stateEffect(false)
-            .buttonStyle(ButtonStyleMode.NORMAL).systemMaterial(musicMaterial())
-            .onClick(() => { this.styleMenuOpen = !this.styleMenuOpen; })
-            .accessibilityText('选择动效')
-        }
-      }.width(38).height(38).clip(false).id('player-style')
-        .bindMenu(this.styleMenuOpen, this.styleMenuPanel, {
-          onDisappear: () => { this.styleMenuOpen = false; },
-          systemMaterial: musicMenuMaterial()
-        })
-      // 沉浸模式入口：横屏与竖屏统一显示；进入后连本按钮一起隐藏，双指上滑或返回键退出。
-      MaterialIcon({ icon: $r('app.media.fullscreen'), label: '沉浸模式', diameter: 38, raw: true, action: () => this.onImmersive() }).id('player-immersive')
-    }.width('100%').padding({
-      left: Math.max(this.wide ? 32 : 20, this.leftInset + 12),
-      right: Math.max(this.wide ? 32 : 20, this.rightInset + 12)
+    }.width('100%').alignItems(HorizontalAlign.Start).padding({
+      left: Math.max(this.wide ? 32 : 14, this.leftInset + 10),
+      right: Math.max(this.wide ? 32 : 14, this.rightInset + 10)
     }).margin({ top: 16 })
       .hitTestBehavior(HitTestMode.Default).onClick(() => {})
       .gesture(
@@ -222,12 +233,12 @@ export struct NativePlayer {
       if (this.boostImmersive) {
         Column() {
           this.header()
-        }.width('100%').height(96).clip(false).backgroundColor(Color.Transparent)
+        }.width('100%').height((this.roamMode && !this.wide) ? 108 : 96).clip(false).backgroundColor(Color.Transparent)
           .position({ top: this.statusInset - 10, left: 0 })
       } else {
         Navigation() { Column() {} }
-          .title({ builder: this.header, height: 96 }, { barStyle: BarStyle.STACK, backgroundColor: Color.Transparent, backgroundBlurStyle: BlurStyle.NONE }).titleMode(NavigationTitleMode.Mini)
-          .hideBackButton(true).hideToolBar(true).mode(NavigationMode.Stack).width('100%').height(96).clip(false)
+          .title({ builder: this.header, height: (this.roamMode && !this.wide) ? 108 : 96 }, { barStyle: BarStyle.STACK, backgroundColor: Color.Transparent, backgroundBlurStyle: BlurStyle.NONE }).titleMode(NavigationTitleMode.Mini)
+          .hideBackButton(true).hideToolBar(true).mode(NavigationMode.Stack).width('100%').height((this.roamMode && !this.wide) ? 108 : 96).clip(false)
           // 视觉球顶必须与二级页一致（statusInset + 6）；子按钮正常响应点击，空白顶栏由 header Row 吞掉点击防止穿透歌词。
           .backgroundColor(Color.Transparent).position({ top: this.statusInset - 10, left: 0 })
       }

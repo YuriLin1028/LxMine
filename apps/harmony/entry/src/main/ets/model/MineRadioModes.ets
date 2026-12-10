@@ -1,5 +1,5 @@
 // Generated from MineRadio & Folia stage preset registry.
-export const MINE_STAGE_REVISION: string = 'fa4065411153a952';
+export const MINE_STAGE_REVISION: string = '5edc5e7097c647c0';
 export interface MineRadioMode { id: string; label: string; }
 export const MINE_RADIO_MODES: MineRadioMode[] = [
   {

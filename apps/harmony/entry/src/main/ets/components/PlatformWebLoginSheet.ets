@@ -36,6 +36,8 @@ export struct PlatformWebLoginSheet {
   private controller: webview.WebviewController = new webview.WebviewController();
   private captured: boolean = false;
   private disposed: boolean = false;
+  private cookieCheckInFlight: boolean = false;
+  private initCookieTimer: number = -1;
   private pollTimer: number = -1;
   private initialCookieSig: string = '';
   private frozenUrl: string = '';
@@ -48,15 +50,23 @@ export struct PlatformWebLoginSheet {
     this.hintText = '登录完成后将自动同步会员、喜欢与歌单。';
 
     if (this.platform !== 'hw') {
-      const existing = this.readCookieHeaderIfReady();
-      this.initialCookieSig = existing;
+      // 严禁在 aboutToAppear 同步调用 WebCookieManager.fetchCookieSync，防止冷启动 ArkWeb 引擎初始化期主线程锁死卡死！
+      this.initCookieTimer = setTimeout(() => {
+        this.initCookieTimer = -1;
+        if (this.disposed || this.captured) return;
+        this.readCookieHeaderIfReadyAsync().then((existing: string) => {
+          if (!this.disposed && !this.captured && !this.initialCookieSig) {
+            this.initialCookieSig = existing;
+          }
+        }).catch(() => {});
+      }, 650);
       this.pollTimer = setInterval(() => {
         if (this.disposed || this.captured) {
           this.clearTimers();
           return;
         }
-        this.tryCaptureCookies(false);
-      }, 1400);
+        this.tryCaptureCookies(false).catch(() => {});
+      }, 1800);
     }
   }
 
@@ -66,6 +76,10 @@ export struct PlatformWebLoginSheet {
   }
 
   private clearTimers(): void {
+    if (this.initCookieTimer >= 0) {
+      clearTimeout(this.initCookieTimer);
+      this.initCookieTimer = -1;
+    }
     if (this.pollTimer >= 0) {
       clearInterval(this.pollTimer);
       this.pollTimer = -1;
@@ -87,13 +101,26 @@ export struct PlatformWebLoginSheet {
     return ['https://music.163.com', 'https://interface3.music.163.com'];
   }
 
-  private readCookieHeaderIfReady(): string {
-    if (this.platform === 'hw') return '';
+  private async fetchCookieWithTimeout(url: string): Promise<string> {
+    try {
+      return await Promise.race([
+        webview.WebCookieManager.fetchCookie(url),
+        new Promise<string>((resolve) => setTimeout(() => resolve(''), 2500))
+      ]);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  private async readCookieHeaderIfReadyAsync(): Promise<string> {
+    if (this.platform === 'hw' || this.disposed) return '';
     const urls = this.cookieDomainsFor(this.platform);
     const merged: Record<string, string> = {};
     for (let i = 0; i < urls.length; i += 1) {
+      if (this.disposed) return '';
       try {
-        const raw = webview.WebCookieManager.fetchCookieSync(urls[i]);
+        const raw = await this.fetchCookieWithTimeout(urls[i]);
+        if (!raw) continue;
         const parsed = parseCookieHeader(raw);
         const ks = Object.keys(parsed);
         for (let j = 0; j < ks.length; j += 1) merged[ks[j]] = parsed[ks[j]];
@@ -113,19 +140,25 @@ export struct PlatformWebLoginSheet {
     return pairs.join('; ');
   }
 
-  private tryCaptureCookies(manual: boolean): boolean {
+  private async tryCaptureCookies(manual: boolean): Promise<boolean> {
     if (this.captured || this.disposed || this.platform === 'hw') return false;
-    const header = this.readCookieHeaderIfReady();
-    if (!header) return false;
-    // 若用户点击「重新网页登录」且进入前浏览器 Cookie 池里已残留旧登录态，自动轮询等待 Cookie 实际变化后再捕获；
-    // 用户也可随时手动点击右上角「读取凭证」立即采用当前登录态。
-    if (!manual && this.relogin && this.initialCookieSig && header === this.initialCookieSig) {
-      return false;
+    if (this.cookieCheckInFlight) return false;
+    this.cookieCheckInFlight = true;
+    try {
+      const header = await this.readCookieHeaderIfReadyAsync();
+      if (!header || this.captured || this.disposed) return false;
+      // 若用户点击「重新网页登录」且进入前浏览器 Cookie 池里已残留旧登录态，自动轮询等待 Cookie 实际变化后再捕获；
+      // 用户也可随时手动点击右上角「读取凭证」立即采用当前登录态。
+      if (!manual && this.relogin && this.initialCookieSig && header === this.initialCookieSig) {
+        return false;
+      }
+      this.captured = true;
+      this.clearTimers();
+      this.onCookieCaptured(this.platform, header);
+      return true;
+    } finally {
+      this.cookieCheckInFlight = false;
     }
-    this.captured = true;
-    this.clearTimers();
-    this.onCookieCaptured(this.platform, header);
-    return true;
   }
 
   private reloadAfterCrash(): void {
@@ -159,9 +192,11 @@ export struct PlatformWebLoginSheet {
             .systemMaterial(uiMaterial.Material.empty)
             .fontColor(ACCENT)
             .onClick(() => {
-              if (!this.tryCaptureCookies(true)) {
-                this.onNotify('尚未检测到完整登录凭证，请先在网页内完成登录');
-              }
+              this.tryCaptureCookies(true).then((ok: boolean) => {
+                if (!ok && !this.disposed && !this.captured) {
+                  this.onNotify('尚未检测到完整登录凭证，请先在网页内完成登录');
+                }
+              }).catch(() => {});
             })
         }
         Button('关闭')
@@ -213,8 +248,8 @@ export struct PlatformWebLoginSheet {
               .borderRadius(18)
               .onPageEnd(() => {
                 if (this.disposed || this.captured) return;
-                if (this.platform !== 'hw') {
-                  this.tryCaptureCookies(false);
+              if (this.platform !== 'hw') {
+                  this.tryCaptureCookies(false).catch(() => {});
                 }
               })
               .onRenderExited(() => {

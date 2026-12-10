@@ -15,9 +15,44 @@
   var resetCameraOnSong = true;
   var customBgImage = '';
   var customBgOpacity = null;
+  var customBgMode = 'cover';
+  var customBgBlur = 0;
+  var customBgScale = 1.0;
   var wpBgOpacity = 0.42;
   var wpOverallOpacity = 0.95;
   var bgOverrideStyle = null;
+  function normalizeCustomBgMode(mode) {
+    var m = String(mode || 'cover').toLowerCase();
+    return (m === 'contain' || m === 'stretch' || m === 'tile' || m === 'depth') ? m : 'cover';
+  }
+  function ensureCustomBgLayers(customBg) {
+    if (!customBg) return null;
+    var wrap = document.getElementById('lxmine-custom-bg-layer');
+    if (!wrap) {
+      wrap = document.createElement('div');
+      wrap.id = 'lxmine-custom-bg-layer';
+      wrap.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;';
+      var back = document.createElement('div');
+      back.className = 'lxmine-bg-back';
+      back.style.cssText = 'position:absolute;inset:0;background-position:center;background-repeat:no-repeat;display:none;will-change:transform;';
+      var front = document.createElement('div');
+      front.className = 'lxmine-bg-front';
+      front.style.cssText = 'position:absolute;inset:0;background-position:center;background-repeat:no-repeat;will-change:transform;';
+      var vig = document.createElement('div');
+      vig.className = 'lxmine-bg-vig';
+      vig.style.cssText = 'position:absolute;inset:0;pointer-events:none;display:none;';
+      wrap.appendChild(back);
+      wrap.appendChild(front);
+      wrap.appendChild(vig);
+      customBg.appendChild(wrap);
+    }
+    return {
+      wrap: wrap,
+      back: wrap.querySelector('.lxmine-bg-back'),
+      front: wrap.querySelector('.lxmine-bg-front'),
+      vig: wrap.querySelector('.lxmine-bg-vig')
+    };
+  }
   function isPlaceholderLyricLine(text) {
     var s = String(text || '').trim();
     return !s || /^[\/\\\-—–_~·•\s]+$/.test(s);
@@ -48,19 +83,89 @@
       }
     }
     var customBg = document.getElementById('custom-bg');
+    var layers = ensureCustomBgLayers(customBg);
     var rules = [];
     if (customBgImage) {
       var safeUrl = String(customBgImage).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      var urlCss = 'url("' + safeUrl + '")';
       var effOp = op !== null ? op : 0.78;
+      var mode = normalizeCustomBgMode(customBgMode);
+      var blurPx = Math.max(0, Math.min(24, Number(customBgBlur) || 0));
+      var scaleVal = Math.max(1.0, Math.min(1.6, Number(customBgScale) || 1.0));
+      var bleed = blurPx > 0 ? (1 + blurPx * 0.0045) : 1;
       if (customBg) {
-        customBg.style.setProperty('--custom-bg-image', 'url("' + safeUrl + '")');
-        customBg.style.setProperty('--custom-bg-image-opacity', effOp.toFixed(3));
+        customBg.style.setProperty('--custom-bg-image', urlCss);
+        customBg.style.setProperty('--custom-bg-image-opacity', '0');
         customBg.style.setProperty('--custom-bg-base-opacity', '0');
         customBg.style.setProperty('--custom-bg-overlay-opacity', '0');
       }
+      if (layers) {
+        layers.wrap.style.display = 'block';
+        layers.wrap.style.opacity = effOp.toFixed(3);
+        var back = layers.back;
+        var front = layers.front;
+        var vig = layers.vig;
+        front.style.backgroundImage = urlCss;
+        front.style.backgroundPosition = 'center';
+        front.style.maskImage = 'none';
+        front.style.webkitMaskImage = 'none';
+        back.style.display = 'none';
+        vig.style.display = 'none';
+        if (mode === 'contain') {
+          var ambientBlur = Math.max(24, blurPx + 20);
+          back.style.display = 'block';
+          back.style.backgroundImage = urlCss;
+          back.style.backgroundSize = 'cover';
+          back.style.backgroundRepeat = 'no-repeat';
+          back.style.filter = 'blur(' + ambientBlur + 'px) saturate(1.18) brightness(0.68)';
+          back.style.transform = 'scale(1.14)';
+          back.style.opacity = '0.92';
+          front.style.backgroundSize = 'contain';
+          front.style.backgroundRepeat = 'no-repeat';
+          front.style.filter = blurPx > 0.1 ? ('blur(' + blurPx + 'px)') : 'none';
+          front.style.transform = 'scale(' + scaleVal.toFixed(3) + ')';
+        } else if (mode === 'stretch') {
+          front.style.backgroundSize = '100% 100%';
+          front.style.backgroundRepeat = 'no-repeat';
+          front.style.filter = blurPx > 0.1 ? ('blur(' + blurPx + 'px)') : 'none';
+          front.style.transform = 'scale(' + (scaleVal * bleed).toFixed(3) + ')';
+        } else if (mode === 'tile') {
+          var tileW = Math.round(240 * scaleVal);
+          front.style.backgroundSize = tileW + 'px auto';
+          front.style.backgroundRepeat = 'repeat';
+          front.style.filter = blurPx > 0.1 ? ('blur(' + blurPx + 'px)') : 'none';
+          front.style.transform = bleed > 1.001 ? ('scale(' + bleed.toFixed(3) + ')') : 'none';
+        } else if (mode === 'depth') {
+          var bokehBlur = Math.max(18, blurPx + 18);
+          var frontBlur = Math.round(blurPx * 0.25 * 10) / 10;
+          back.style.display = 'block';
+          back.style.backgroundImage = urlCss;
+          back.style.backgroundSize = 'cover';
+          back.style.backgroundRepeat = 'no-repeat';
+          back.style.filter = 'blur(' + bokehBlur + 'px) saturate(1.24) brightness(0.82)';
+          back.style.transform = 'scale(' + (scaleVal * 1.12).toFixed(3) + ')';
+          back.style.opacity = '1';
+          front.style.backgroundSize = 'cover';
+          front.style.backgroundRepeat = 'no-repeat';
+          front.style.filter = frontBlur > 0.1 ? ('blur(' + frontBlur + 'px)') : 'none';
+          front.style.transform = 'scale(' + (scaleVal * 1.02).toFixed(3) + ')';
+          var depthMask = 'radial-gradient(ellipse 68% 62% at 50% 46%, #000 24%, rgba(0,0,0,0.82) 48%, transparent 86%)';
+          front.style.maskImage = depthMask;
+          front.style.webkitMaskImage = depthMask;
+          vig.style.display = 'block';
+          vig.style.background = 'radial-gradient(ellipse 76% 72% at 50% 46%, transparent 38%, rgba(0,0,0,0.34) 100%)';
+        } else {
+          front.style.backgroundSize = 'cover';
+          front.style.backgroundRepeat = 'no-repeat';
+          front.style.filter = blurPx > 0.1 ? ('blur(' + blurPx + 'px)') : 'none';
+          front.style.transform = 'scale(' + (scaleVal * bleed).toFixed(3) + ')';
+        }
+      }
       rules.push('#album-bg, #album-bg-next { opacity: 0 !important; }');
-      rules.push('#custom-bg { opacity: 1 !important; display: block !important; z-index: 0 !important; }');
-      rules.push('#custom-bg::before { opacity: ' + effOp.toFixed(3) + ' !important; background-size: cover !important; filter: none !important; }');
+      if (!window.__LXMINE_NATIVE_STAGE || document.documentElement.classList.contains('wallpaper-host') || (typeof SONIC_WORKSHOP_PRESET_INDEX !== 'undefined' && typeof fx !== 'undefined' && fx && Number(fx.preset) === SONIC_WORKSHOP_PRESET_INDEX)) {
+        rules.push('#custom-bg { opacity: 1 !important; display: block !important; z-index: 0 !important; }');
+      }
+      rules.push('#custom-bg::before { opacity: 0 !important; }');
       if (effOp > 0.005) {
         rules.push('#sonic-workshop-layer { mix-blend-mode: screen !important; }');
       }
@@ -68,6 +173,9 @@
       if (customBg) {
         customBg.style.removeProperty('--custom-bg-image');
         customBg.style.setProperty('--custom-bg-image-opacity', '0');
+      }
+      if (layers) {
+        layers.wrap.style.display = 'none';
       }
       if (op !== null) {
         rules.push('#album-bg.visible, #album-bg-next.visible { opacity: ' + op.toFixed(3) + ' !important; }');
@@ -537,6 +645,13 @@
       if (data.bgOpacity !== undefined && data.bgOpacity !== null && isFinite(Number(data.bgOpacity))) {
         customBgOpacity = Math.max(0, Math.min(1, Number(data.bgOpacity)));
       }
+      if (typeof data.bgMode === 'string') customBgMode = normalizeCustomBgMode(data.bgMode);
+      if (data.bgBlur !== undefined && data.bgBlur !== null && isFinite(Number(data.bgBlur))) {
+        customBgBlur = Math.max(0, Math.min(24, Number(data.bgBlur)));
+      }
+      if (data.bgScale !== undefined && data.bgScale !== null && isFinite(Number(data.bgScale))) {
+        customBgScale = Math.max(1.0, Math.min(1.6, Number(data.bgScale)));
+      }
       if (data.wallpaperBgOpacity !== undefined && data.wallpaperBgOpacity !== null && isFinite(Number(data.wallpaperBgOpacity))) {
         wpBgOpacity = Math.max(0, Math.min(1, Number(data.wallpaperBgOpacity)));
         applyWallpaperOpacity();
@@ -661,6 +776,21 @@
       if (typeof opts.bgImage === 'string') customBgImage = opts.bgImage;
       if (opts.bgOpacity !== undefined && opts.bgOpacity !== null && isFinite(Number(opts.bgOpacity))) {
         customBgOpacity = Math.max(0, Math.min(1, Number(opts.bgOpacity)));
+      }
+      if (typeof opts.bgMode === 'string') customBgMode = normalizeCustomBgMode(opts.bgMode);
+      if (opts.bgBlur !== undefined && opts.bgBlur !== null && isFinite(Number(opts.bgBlur))) {
+        customBgBlur = Math.max(0, Math.min(24, Number(opts.bgBlur)));
+      }
+      if (opts.bgScale !== undefined && opts.bgScale !== null && isFinite(Number(opts.bgScale))) {
+        customBgScale = Math.max(1.0, Math.min(1.6, Number(opts.bgScale)));
+      }
+      if (opts.wallpaperBgOpacity !== undefined && opts.wallpaperBgOpacity !== null && isFinite(Number(opts.wallpaperBgOpacity))) {
+        wpBgOpacity = Math.max(0, Math.min(1, Number(opts.wallpaperBgOpacity)));
+        applyWallpaperOpacity();
+      }
+      if (opts.wallpaperOverallOpacity !== undefined && opts.wallpaperOverallOpacity !== null && isFinite(Number(opts.wallpaperOverallOpacity))) {
+        wpOverallOpacity = Math.max(0.2, Math.min(1, Number(opts.wallpaperOverallOpacity)));
+        applyWallpaperOpacity();
       }
       syncEffectiveVisualCover();
       applyStageBackground();

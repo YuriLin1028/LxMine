@@ -268,6 +268,17 @@ class PlaybackService : MediaLibraryService() {
                     ?: C.TIME_UNSET
             }
 
+            override fun getContentDuration(): Long = getDuration()
+
+            override fun getCurrentPosition(): Long {
+                if (PlaybackController.isSeamlessTransition || exoPlayer.mediaItemCount == 0) {
+                    return PlaybackController.positionMs.coerceAtLeast(0L)
+                }
+                return super.getCurrentPosition()
+            }
+
+            override fun getContentPosition(): Long = getCurrentPosition()
+
             override fun getPlaybackState(): Int = effectivePlaybackState()
 
             override fun getPlayWhenReady(): Boolean = effectivePlayWhenReady()

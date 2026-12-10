@@ -172,6 +172,9 @@ interface StageMetadata {
   cover?: string;
   bgImage?: string;
   bgOpacity?: number;
+  bgMode?: string;
+  bgBlur?: number;
+  bgScale?: number;
   wallpaperBgOpacity?: number;
   wallpaperOverallOpacity?: number;
   duration?: number;
@@ -219,7 +222,7 @@ declare global {
       clock: (data: StageClock) => void;
       spectrum: (data: StageSpectrum) => void;
       presentation: (state: StagePresentation) => void;
-      setBackground: (data: { bgImage?: string; bgOpacity?: number; wallpaperBgOpacity?: number; wallpaperOverallOpacity?: number }) => void;
+      setBackground: (data: { bgImage?: string; bgOpacity?: number; bgMode?: string; bgBlur?: number; bgScale?: number; wallpaperBgOpacity?: number; wallpaperOverallOpacity?: number }) => void;
       setInsets?: (insets: { topInset?: number; bottomInset?: number }) => void;
       vocalCancel: (state: { active?: boolean; vocalGain?: number }) => void;
       diagnostics: () => Record<string, unknown>;
@@ -973,6 +976,9 @@ let latestMeta: StageMetadata = {
   cover: '',
   bgImage: '',
   bgOpacity: 0.78,
+  bgMode: 'cover',
+  bgBlur: 0,
+  bgScale: 1.0,
   wallpaperBgOpacity: 0.42,
   wallpaperOverallOpacity: 0.95,
   duration: 0,
@@ -1160,6 +1166,9 @@ window.lxmineStage = {
       ...latestMeta,
       ...(data.bgImage !== undefined ? { bgImage: data.bgImage } : {}),
       ...(data.bgOpacity !== undefined ? { bgOpacity: data.bgOpacity } : {}),
+      ...(data.bgMode !== undefined ? { bgMode: data.bgMode } : {}),
+      ...(data.bgBlur !== undefined ? { bgBlur: data.bgBlur } : {}),
+      ...(data.bgScale !== undefined ? { bgScale: data.bgScale } : {}),
       ...(data.wallpaperBgOpacity !== undefined ? { wallpaperBgOpacity: data.wallpaperBgOpacity } : {}),
       ...(data.wallpaperOverallOpacity !== undefined ? { wallpaperOverallOpacity: data.wallpaperOverallOpacity } : {}),
     };
@@ -1746,14 +1755,87 @@ function FoliaStageApp() {
         data-appearance={isDaylight ? 'light' : 'dark'}
       >
         {mediaBgUrl && effectiveBgOpacity > 0.005 && (
-          <div
-            id="folia-media-bg"
-            className={hasCustomBg ? 'custom-bg' : 'album-bg'}
-            style={{
-              backgroundImage: `url("${mediaBgUrl.replace(/"/g, '%22')}")`,
-              opacity: modeKey === 'monet' && !hasCustomBg ? effectiveBgOpacity * 0.45 : effectiveBgOpacity,
-            }}
-          />
+          hasCustomBg ? (() => {
+            const safeBg = `url("${mediaBgUrl.replace(/"/g, '%22')}")`;
+            const rawMode = String(meta.bgMode || 'cover').toLowerCase();
+            const bgMode = (rawMode === 'contain' || rawMode === 'stretch' || rawMode === 'tile' || rawMode === 'depth') ? rawMode : 'cover';
+            const bgBlur = Math.max(0, Math.min(24, Number(meta.bgBlur) || 0));
+            const bgScale = Math.max(1.0, Math.min(1.6, Number(meta.bgScale) || 1.0));
+            const bleed = bgBlur > 0 ? (1 + bgBlur * 0.0045) : 1;
+            const depthMask = 'radial-gradient(ellipse 68% 62% at 50% 46%, #000 24%, rgba(0,0,0,0.82) 48%, transparent 86%)';
+            const frontBlur = bgMode === 'depth' ? Math.round(bgBlur * 0.25 * 10) / 10 : bgBlur;
+            return (
+              <div
+                id="folia-media-bg"
+                className="custom-bg"
+                style={{ opacity: effectiveBgOpacity, overflow: 'hidden' }}
+              >
+                {(bgMode === 'contain' || bgMode === 'depth') && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      inset: 0,
+                      backgroundImage: safeBg,
+                      backgroundPosition: 'center',
+                      backgroundSize: 'cover',
+                      backgroundRepeat: 'no-repeat',
+                      filter: bgMode === 'depth'
+                        ? `blur(${Math.max(18, bgBlur + 18)}px) saturate(1.24) brightness(0.82)`
+                        : `blur(${Math.max(24, bgBlur + 20)}px) saturate(1.18) brightness(0.68)`,
+                      transform: bgMode === 'depth'
+                        ? `scale(${(bgScale * 1.12).toFixed(3)})`
+                        : 'scale(1.14)',
+                      opacity: bgMode === 'contain' ? 0.92 : 1,
+                    }}
+                  />
+                )}
+                <div
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    backgroundImage: safeBg,
+                    backgroundPosition: 'center',
+                    backgroundSize: bgMode === 'contain'
+                      ? 'contain'
+                      : bgMode === 'stretch'
+                        ? '100% 100%'
+                        : bgMode === 'tile'
+                          ? `${Math.round(240 * bgScale)}px auto`
+                          : 'cover',
+                    backgroundRepeat: bgMode === 'tile' ? 'repeat' : 'no-repeat',
+                    filter: frontBlur > 0.1 ? `blur(${frontBlur}px)` : 'none',
+                    transform: bgMode === 'tile'
+                      ? (bleed > 1.001 ? `scale(${bleed.toFixed(3)})` : 'none')
+                      : bgMode === 'contain'
+                        ? `scale(${bgScale.toFixed(3)})`
+                        : bgMode === 'depth'
+                          ? `scale(${(bgScale * 1.02).toFixed(3)})`
+                          : `scale(${(bgScale * bleed).toFixed(3)})`,
+                    ...(bgMode === 'depth' ? { maskImage: depthMask, WebkitMaskImage: depthMask } : {}),
+                  }}
+                />
+                {bgMode === 'depth' && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      inset: 0,
+                      pointerEvents: 'none',
+                      background: 'radial-gradient(ellipse 76% 72% at 50% 46%, transparent 38%, rgba(0,0,0,0.34) 100%)',
+                    }}
+                  />
+                )}
+              </div>
+            );
+          })() : (
+            <div
+              id="folia-media-bg"
+              className="album-bg"
+              style={{
+                backgroundImage: `url("${mediaBgUrl.replace(/"/g, '%22')}")`,
+                opacity: modeKey === 'monet' ? effectiveBgOpacity * 0.45 : effectiveBgOpacity,
+              }}
+            />
+          )
         )}
         {shaderBlendOpacity > 0.005 && (
           <div

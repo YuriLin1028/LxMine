@@ -39,14 +39,8 @@ export async function loadAppData(): Promise<AppData> {
 }
 export async function saveAppData(data: AppData): Promise<void> {
   if (!prefs) throw new Error('存储尚未初始化');
-  const previous = await read('appData', '');
-  try {
-    await prefs.put('appData', JSON.stringify(data));
-    await prefs.flush();
-  } catch (error) {
-    if (previous) await prefs.put('appData', previous); else await prefs.delete('appData');
-    throw error as Error;
-  }
+  await prefs.put('appData', JSON.stringify(data));
+  await prefs.flush();
 }
 export async function loadDeviceId(): Promise<string> {
   let id = await read('deviceId', '');

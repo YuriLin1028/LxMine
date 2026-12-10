@@ -249,8 +249,12 @@ export async function checkHarmonyUpdate(): Promise<AppUpdateInfo> {
   if (cmp === 0 && picked) {
     try {
       const selfInfo = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
-      const remoteMs = Date.parse((pickedRaw?.updated_at ?? '') || (best.published_at ?? '')) || 0;
-      if (remoteMs > 0 && selfInfo.updateTime > 0 && remoteMs > selfInfo.updateTime + 120000) {
+      const pubMs = Date.parse(best.published_at ?? '') || 0;
+      const assetMs = Date.parse(pickedRaw?.updated_at ?? '') || 0;
+      // 仅当同一版本在正式发布 >30 分钟后又单独重新上传了热修 .hap 资产，且该热修晚于本机安装时间时才提示同版更新；
+      // 避免本地实测已装 1.4.0 后，数小时后正式发版上架同版 1.4.0 触发误弹窗。
+      const isTrueHotfixAsset = assetMs > 0 && pubMs > 0 && (assetMs - pubMs) > 30 * 60 * 1000;
+      if (isTrueHotfixAsset && selfInfo.updateTime > 0 && assetMs > selfInfo.updateTime + 120000) {
         sameVersionNewer = true;
       }
     } catch (_) {}

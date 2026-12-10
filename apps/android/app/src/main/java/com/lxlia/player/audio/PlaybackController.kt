@@ -34,10 +34,21 @@ object PlaybackController {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + coroutineErrorHandler)
 
     @Volatile private var appContext: android.content.Context? = null
+    @Volatile private var listenerOwnerToken: Long = 0L
     @Volatile private var cachedArtworkKey: String = ""
     @Volatile private var cachedArtworkUrl: String = ""
     @Volatile private var cachedArtworkBytes: ByteArray? = null
     private var artworkJob: Job? = null
+
+    fun bindListenerOwner(token: Long) {
+        listenerOwnerToken = token
+    }
+
+    fun unbindListenerOwner(token: Long): Boolean {
+        if (listenerOwnerToken != token) return false
+        listenerOwnerToken = 0L
+        return true
+    }
 
     fun attachContext(context: android.content.Context) {
         appContext = context.applicationContext
@@ -105,6 +116,7 @@ object PlaybackController {
     /** 启动冷恢复快照时同步给控制器，使锁屏/耳机/灵动岛首次点击播放即可直接起播。 */
     fun restoreSnapshot(song: Song, list: List<Song>, startMs: Long) {
         if (current != null || playing || isResolvingTrack) return
+        autoPlay = false
         current = song
         queue = list.ifEmpty { listOf(song) }
         currentIndex = queue.indexOfFirst { it.key == song.key }.coerceAtLeast(0)
@@ -135,6 +147,13 @@ object PlaybackController {
             .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
             .setIsBrowsable(false)
             .setIsPlayable(true)
+        val metaDur = maxOf(
+            if (current?.key == activeSong.key) durationMs else 0L,
+            activeSong.durationMs,
+        )
+        if (metaDur > 0L) {
+            builder.setDurationMs(metaDur)
+        }
         if (cover.isNotEmpty()) {
             runCatching { Uri.parse(cover) }.getOrNull()?.let { builder.setArtworkUri(it) }
         }
@@ -211,6 +230,9 @@ object PlaybackController {
     @Volatile private var lastInterruptResumeAt: Long = 0L
     @Volatile private var lastRemotePauseAt: Long = 0L
     @Volatile private var lastRemotePlayPauseToggleAt: Long = 0L
+    @Volatile private var lastManualAdvanceAt: Long = 0L
+    @Volatile private var transientFocusSuppressed: Boolean = false
+    private var focusResumeCheckJob: Job? = null
     private var callResumeJob: Job? = null
 
     private fun isTelephonyAudioMode(): Boolean {
@@ -284,6 +306,18 @@ object PlaybackController {
             val exo = player ?: return@launch
             if (exo.isPlaying && exo.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE && ppFadeDirection != "out") {
                 exo.volume = 1f
+                if (bluetoothAudioConnected && exo.playbackState == Player.STATE_READY) {
+                    // 车机/蓝牙通话 SCO 切回 A2DP 后，AudioTrack 可能处于静音假播放态，快速重连输出路由确保发声。
+                    runCatching {
+                        exo.pause()
+                        delay(80L)
+                        if (player === exo && autoPlay && ppFadeDirection != "out") {
+                            exo.volume = 1f
+                            exo.playWhenReady = true
+                            exo.play()
+                        }
+                    }
+                }
                 return@launch
             }
             exo.setAudioAttributes(musicAudioAttributes(), /* handleAudioFocus = */ !mixWithOthers)
@@ -436,7 +470,129 @@ object PlaybackController {
     @Volatile private var seekGuardTarget: Long = -1L
     @Volatile private var seekGuardUntil: Long = 0L
     private var nextShuffleSongKey: String = ""
+    private val shuffleBagKeys = ArrayDeque<String>()
+    private val shufflePlayedKeys = linkedSetOf<String>()
+    private val shuffleHistoryKeys = ArrayDeque<String>()
+    private var shuffleQueueSig: String = ""
     private val upNextKeys = ArrayDeque<String>()
+
+    private fun computeShuffleQueueSig(list: List<Song>): String {
+        if (list.isEmpty()) return ""
+        val mid = list[list.size / 2]
+        var hash = list.size
+        for (s in list) {
+            hash = 31 * hash + s.key.hashCode()
+        }
+        return "${list.size}:${list.first().key}:${mid.key}:${list.last().key}:$hash"
+    }
+
+    private fun resetShuffleState(curKey: String? = null) {
+        shuffleBagKeys.clear()
+        shufflePlayedKeys.clear()
+        shuffleHistoryKeys.clear()
+        shuffleQueueSig = computeShuffleQueueSig(queue)
+        if (!curKey.isNullOrEmpty()) shufflePlayedKeys.add(curKey)
+    }
+
+    private fun syncShuffleForQueue(list: List<Song>, curKey: String) {
+        val sig = computeShuffleQueueSig(list)
+        if (sig != shuffleQueueSig) {
+            shuffleBagKeys.clear()
+            shufflePlayedKeys.clear()
+            shuffleHistoryKeys.clear()
+            shuffleQueueSig = sig
+        }
+        if (curKey.isNotEmpty()) markShufflePlayed(curKey)
+    }
+
+    private fun markShufflePlayed(key: String) {
+        if (key.isEmpty()) return
+        shufflePlayedKeys.add(key)
+        shuffleBagKeys.removeAll { it == key }
+    }
+
+    private fun ensureShuffleBag(curKey: String) {
+        val sig = computeShuffleQueueSig(queue)
+        if (sig != shuffleQueueSig) {
+            shuffleBagKeys.clear()
+            shufflePlayedKeys.clear()
+            shuffleHistoryKeys.clear()
+            shuffleQueueSig = sig
+        }
+        if (curKey.isNotEmpty()) shufflePlayedKeys.add(curKey)
+        val valid = queue.map { it.key }.toHashSet()
+        val kept = shuffleBagKeys.filter { it in valid && it != curKey && it !in shufflePlayedKeys }
+        shuffleBagKeys.clear()
+        shuffleBagKeys.addAll(kept)
+        if (shuffleBagKeys.isNotEmpty()) return
+        val unplayed = mutableListOf<String>()
+        val seen = HashSet<String>(queue.size * 2)
+        for (s in queue) {
+            val k = s.key
+            if (k == curKey || k in shufflePlayedKeys || !seen.add(k)) continue
+            unplayed.add(k)
+        }
+        val pool = if (unplayed.isNotEmpty()) {
+            unplayed
+        } else {
+            shufflePlayedKeys.clear()
+            if (curKey.isNotEmpty()) shufflePlayedKeys.add(curKey)
+            val nextRound = mutableListOf<String>()
+            val seen2 = HashSet<String>(queue.size * 2)
+            for (s in queue) {
+                val k = s.key
+                if (k == curKey || !seen2.add(k)) continue
+                nextRound.add(k)
+            }
+            nextRound
+        }
+        for (i in pool.lastIndex downTo 1) {
+            val j = (0..i).random()
+            val tmp = pool[i]
+            pool[i] = pool[j]
+            pool[j] = tmp
+        }
+        shuffleBagKeys.addAll(pool)
+    }
+
+    private fun peekShuffleNextSong(curKey: String): Song? {
+        if (queue.size <= 1) return null
+        ensureShuffleBag(curKey)
+        val nextKey = shuffleBagKeys.firstOrNull() ?: return null
+        return queue.firstOrNull { it.key == nextKey }
+    }
+
+    private fun popShuffleIndex(curKey: String, step: Int): Int {
+        if (queue.size <= 1) return 0
+        if (step < 0) {
+            while (shuffleHistoryKeys.isNotEmpty()) {
+                val prevKey = shuffleHistoryKeys.removeLast()
+                if (prevKey == curKey) continue
+                val prevIdx = queue.indexOfFirst { it.key == prevKey }
+                if (prevIdx >= 0) {
+                    if (curKey.isNotEmpty()) {
+                        shufflePlayedKeys.remove(curKey)
+                        shuffleBagKeys.removeAll { it == curKey }
+                        shuffleBagKeys.addFirst(curKey)
+                    }
+                    return prevIdx
+                }
+            }
+        }
+        ensureShuffleBag(curKey)
+        if (curKey.isNotEmpty()) {
+            shuffleHistoryKeys.addLast(curKey)
+            while (shuffleHistoryKeys.size > 200) shuffleHistoryKeys.removeFirst()
+        }
+        val nextKey = shuffleBagKeys.removeFirstOrNull()
+        if (nextKey != null) {
+            shufflePlayedKeys.add(nextKey)
+            val nextIdx = queue.indexOfFirst { it.key == nextKey }
+            if (nextIdx >= 0) return nextIdx
+        }
+        val curIdx = queue.indexOfFirst { it.key == curKey }.coerceAtLeast(0)
+        return (curIdx + 1) % queue.size
+    }
 
     private fun resolveUpNextIndex(): Int {
         if (upNextKeys.isEmpty() || queue.isEmpty()) return -1
@@ -664,6 +820,9 @@ object PlaybackController {
 
     /** 原位替换队列中的歌曲（如切换平台或批量补全封面）。 */
     fun replaceQueueSong(index: Int, oldKey: String, newSong: Song) {
+        if (current?.key == oldKey) {
+            current = newSong
+        }
         if (queue.isEmpty()) return
         val mutable = queue.toMutableList()
         if (index in mutable.indices && mutable[index].key == oldKey) {
@@ -842,12 +1001,49 @@ object PlaybackController {
             override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
                 if (isResolvingTrack) return
                 if (playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS) {
+                    transientFocusSuppressed = true
+                    focusResumeCheckJob?.cancel()
+                    focusResumeCheckJob = null
                     if (autoPlay && ppFadeDirection != "out" && queryCallSceneActive()) {
                         callSceneCurrentlyActive = true
                         interruptedByCall = true
                     }
-                } else if (playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE && exoPlayer.playWhenReady) {
-                    interruptedByCall = false
+                } else if (playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+                    val wasTransient = transientFocusSuppressed
+                    transientFocusSuppressed = false
+                    if (exoPlayer.playWhenReady) {
+                        interruptedByCall = false
+                        if (ppFadeDirection.isEmpty() && !autoMixActive) {
+                            runCatching { exoPlayer.volume = 1f }
+                        }
+                        if (wasTransient && autoPlay && ppFadeDirection != "out") {
+                            onSessionStateRefresh?.invoke()
+                            focusResumeCheckJob?.cancel()
+                            focusResumeCheckJob = scope.launch {
+                                delay(320L)
+                                if (player !== exoPlayer || isResolvingTrack || !autoPlay || ppFadeDirection == "out") return@launch
+                                if (exoPlayer.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) return@launch
+                                if (exoPlayer.playWhenReady && exoPlayer.playbackState == Player.STATE_READY) {
+                                    if (!exoPlayer.isPlaying || bluetoothAudioConnected) {
+                                        runCatching {
+                                            exoPlayer.pause()
+                                            delay(80L)
+                                            if (player === exoPlayer && autoPlay && ppFadeDirection != "out" &&
+                                                exoPlayer.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
+                                            ) {
+                                                exoPlayer.volume = 1f
+                                                exoPlayer.playWhenReady = true
+                                                exoPlayer.play()
+                                            }
+                                        }
+                                    } else if (ppFadeDirection.isEmpty() && !autoMixActive) {
+                                        runCatching { exoPlayer.volume = 1f }
+                                    }
+                                    onSessionStateRefresh?.invoke()
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -915,8 +1111,8 @@ object PlaybackController {
             }
         })
         main.post {
-            if (queue.isNotEmpty() && current != null) {
-                // 进程被系统回收后恢复的单曲仍需重新解析地址。
+            if (queue.isNotEmpty() && current != null && !isResolvingTrack && currentUrl.isEmpty() && autoPlay) {
+                // 进程被系统回收后恢复的单曲仍需重新解析地址（不打断已在解析中的播放请求）。
                 if (player?.mediaItemCount == 0) internalPlay(current!!, startPosition, autoPlay)
             }
         }
@@ -924,7 +1120,10 @@ object PlaybackController {
 
     fun onPlayerReleased() {
         interruptedByCall = false
+        transientFocusSuppressed = false
         lastInterruptResumeAt = 0L
+        focusResumeCheckJob?.cancel()
+        focusResumeCheckJob = null
         callResumeJob?.cancel()
         callResumeJob = null
         cancelAutoMix()
@@ -967,10 +1166,7 @@ object PlaybackController {
         if (idx < 0) return null
         if (mode == "顺序播放" && idx >= queue.lastIndex) return null
         if (mode == "随机播放") {
-            val cached = queue.firstOrNull { it.key == nextShuffleSongKey && it.key != cur.key }
-            if (cached != null) return cached
-            val nextIdx = (idx + 1 + (0 until queue.size - 1).random()) % queue.size
-            val picked = queue.getOrNull(nextIdx)?.takeIf { it.key != cur.key }
+            val picked = peekShuffleNextSong(cur.key)
             nextShuffleSongKey = picked?.key.orEmpty()
             return picked
         }
@@ -1104,6 +1300,7 @@ object PlaybackController {
                 val idx = queue.indexOfFirst { it.key == nextSong.key }
                 if (idx >= 0) currentIndex = idx
                 upNextKeys.removeAll { it == nextSong.key }
+                markShufflePlayed(nextSong.key)
                 current = nextSong
                 currentUrl = nextUrl
                 nextShuffleSongKey = ""
@@ -1218,6 +1415,7 @@ object PlaybackController {
         if (value == mode) return
         mode = value
         nextShuffleSongKey = ""
+        if (mode == "随机播放") resetShuffleState(current?.key)
     }
 
     /** 用户从某个列表点歌：整表成为队列，当前项起播。 */
@@ -1228,7 +1426,9 @@ object PlaybackController {
         if (!fromAutoAdvance && !sameQueue) upNextKeys.clear()
         queue = songs.toList()
         currentIndex = safeIndex
-        upNextKeys.removeAll { it == queue[safeIndex].key }
+        val chosenKey = queue[safeIndex].key
+        upNextKeys.removeAll { it == chosenKey }
+        syncShuffleForQueue(queue, chosenKey)
         internalPlay(queue[safeIndex], startMs, autoPlay, fromAutoAdvance, preferredBucket)
     }
 
@@ -1246,7 +1446,10 @@ object PlaybackController {
             consecutiveMismatchSkips = 0
         }
         interruptedByCall = false
+        transientFocusSuppressed = false
         lastInterruptResumeAt = 0L
+        focusResumeCheckJob?.cancel()
+        focusResumeCheckJob = null
         callResumeJob?.cancel()
         callResumeJob = null
         cancelAutoMix()
@@ -1371,19 +1574,21 @@ object PlaybackController {
             }
             return
         }
+        val activeSong = current ?: song
         currentUrl = url
-        onSourceReady?.invoke(song, currentUrl)
-        prefetchArtworkFor(song)
-        val metadata = buildMediaMetadata(song)
+        prefetchArtworkFor(activeSong)
+        val metadata = buildMediaMetadata(activeSong)
         val item = MediaItem.Builder()
             .setUri(url)
-            .setMediaId(song.key)
+            .setMediaId(activeSong.key)
             .setMediaMetadata(metadata)
             .build()
-        // 必须先置 pendingDurationGatePlay 再清 isResolvingTrack，防止 setMediaItem/prepare 间隙漏出 PAUSED 导致灵动岛闪退。
+        // 必须先置 pendingDurationGatePlay 再清 isResolvingTrack，防止 setMediaItem/prepare 间隙漏出 PAUSED 导致灵动岛闪退；
+        // 且必须在回调 onSourceReady 之前清 isResolvingTrack，避免 UI 同步读到旧的解析态而卡在「正在准备…」。
         pendingDurationGatePlay = autoPlay
         exoPlayer.playWhenReady = false
         isResolvingTrack = false
+        onSourceReady?.invoke(activeSong, currentUrl)
         if (startPosition > 200L) exoPlayer.setMediaItem(item, startPosition) else exoPlayer.setMediaItem(item)
         exoPlayer.prepare()
         onSessionStateRefresh?.invoke()
@@ -1403,18 +1608,19 @@ object PlaybackController {
             }
             return
         }
+        val activeSong = current ?: song
         currentUrl = "file://$path"
-        onSourceReady?.invoke(song, currentUrl)
-        prefetchArtworkFor(song)
-        val metadata = buildMediaMetadata(song)
+        prefetchArtworkFor(activeSong)
+        val metadata = buildMediaMetadata(activeSong)
         val item = MediaItem.Builder()
             .setUri(Uri.fromFile(java.io.File(path)))
-            .setMediaId(song.key)
+            .setMediaId(activeSong.key)
             .setMediaMetadata(metadata)
             .build()
         pendingDurationGatePlay = autoPlay
         exoPlayer.playWhenReady = false
         isResolvingTrack = false
+        onSourceReady?.invoke(activeSong, currentUrl)
         if (startPosition > 200L) exoPlayer.setMediaItem(item, startPosition) else exoPlayer.setMediaItem(item)
         exoPlayer.prepare()
         onSessionStateRefresh?.invoke()
@@ -1425,6 +1631,9 @@ object PlaybackController {
         pendingDurationGatePlay = false
         previewRecovering = false
         isResolvingTrack = false
+        transientFocusSuppressed = false
+        focusResumeCheckJob?.cancel()
+        focusResumeCheckJob = null
         cancelActiveCrossfade()
         cancelFade()
         // 仅在系统明确处于来电/通话音频模式时将车机/系统暂停识别为通话中断，避免车机导航/HFP 提示音误触发自动续播。
@@ -1585,10 +1794,16 @@ object PlaybackController {
         spectrum.reset()
         exoPlayer.seekTo(target)
         emitTime(target)
+        onSessionStateRefresh?.invoke()
     }
 
     /** 与鸿蒙 advance 同规则：顺序播放到末尾停止，单曲循环原地重播，随机复用已预选的下一首以与过渡对齐。 */
     fun advance(step: Int, completed: Boolean = false, fromAutoAdvance: Boolean = false) {
+        if (!completed && !fromAutoAdvance) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - lastManualAdvanceAt < 180L) return
+            lastManualAdvanceAt = now
+        }
         val roamHook = onRoamAdvance
         if (roamHook != null) {
             val wasEngaged = playing || autoPlay || completed
@@ -1622,10 +1837,7 @@ object PlaybackController {
             val chosenKey = queue[next].key
             upNextKeys.removeAll { it == chosenKey }
         } else if (mode == "随机播放" && queue.size > 1) {
-            val cachedIdx = if (step > 0 && nextShuffleSongKey.isNotEmpty()) {
-                queue.indexOfFirst { it.key == nextShuffleSongKey && it.key != current?.key }
-            } else -1
-            next = if (cachedIdx >= 0) cachedIdx else ((index + 1 + (0 until queue.size - 1).random()) % queue.size)
+            next = popShuffleIndex(current?.key.orEmpty(), step)
         }
         nextShuffleSongKey = ""
         currentIndex = next
@@ -1752,17 +1964,24 @@ object PlaybackController {
 
     fun cycleMode() {
         mode = modeValues[(modeValues.indexOf(mode) + 1) % modeValues.size]
+        if (mode == "随机播放") resetShuffleState(current?.key)
     }
 
     /** 播放器报告的时长偶尔小于歌曲元数据（分片流 / 试听片段），取较大值保证进度条可读可拖。 */
     private fun resolvedDuration(): Long {
+        val prev = durationMs
         val playerDuration = player?.duration ?: 0L
         val known = current?.durationMs ?: 0L
-        return when {
+        val resolved = when {
             playerDuration > 0 && known > 0 -> maxOf(playerDuration, known)
             playerDuration > 0 -> playerDuration
             else -> known.coerceAtLeast(0)
-        }.also { durationMs = it }
+        }
+        durationMs = resolved
+        if (resolved > 0L && (prev <= 0L || kotlin.math.abs(resolved - prev) > 500L)) {
+            onSessionStateRefresh?.invoke()
+        }
+        return resolved
     }
 
     @Volatile

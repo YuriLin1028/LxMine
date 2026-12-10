@@ -58,6 +58,9 @@ fun MineRadioStage(
     light: Boolean,
     bgImage: String = "",
     bgOpacity: Float = 0.78f,
+    bgMode: String = "cover",
+    bgBlur: Int = 0,
+    bgScale: Float = 1.0f,
     duration: Long,
     lyricOffset: Long,
     playing: Boolean,
@@ -192,7 +195,7 @@ fun MineRadioStage(
                 transHash = 31 * transHash + tr.timeMs.hashCode()
                 transHash = 31 * transHash + tr.text.hashCode()
             }
-            val metaSig = "${song.key}|$mode|$light|$lyricColorMode|$lyricPrimary|$lyricSecondary|$lyricScale|$lyricLineSpacing|$lyricMaxLines|$resetCameraOnSong|$bgImage|$bgOpacity|$duration|$lyricOffset|${lines.size}|$wordTimedCount|${translationLines.size}|$transHash|${lines.firstOrNull()?.text.orEmpty().take(16)}|${song.coverUrl}"
+            val metaSig = "${song.key}|$mode|$light|$lyricColorMode|$lyricPrimary|$lyricSecondary|$lyricScale|$lyricLineSpacing|$lyricMaxLines|$resetCameraOnSong|$bgImage|$bgOpacity|$bgMode|$bgBlur|$bgScale|$duration|$lyricOffset|${lines.size}|$wordTimedCount|${translationLines.size}|$transHash|${lines.firstOrNull()?.text.orEmpty().take(16)}|${song.coverUrl}"
             if (lastPushKey != metaSig) {
                 val data = JSONObject()
                 data.put("translationLines", cachedLinesPair.first)
@@ -215,6 +218,9 @@ fun MineRadioStage(
                 data.put("cover", app.server.coverProxy(song.coverUrl))
                 data.put("bgImage", bgImage)
                 data.put("bgOpacity", bgOpacity.coerceIn(0f, 1f).toDouble())
+                data.put("bgMode", normalizeBgMode(bgMode))
+                data.put("bgBlur", bgBlur.coerceIn(0, 24))
+                data.put("bgScale", bgScale.coerceIn(1.0f, 1.6f).toDouble())
                 val lastLyricMs = lines.lastOrNull()?.timeMs ?: 0L
                 val effectiveDuration = maxOf(duration, if (lastLyricMs > 0L) lastLyricMs + 5000L else 0L)
                 data.put("duration", effectiveDuration)
@@ -256,7 +262,7 @@ fun MineRadioStage(
     val latestPush = rememberUpdatedState<(WebView?, Boolean, Boolean) -> Unit> { target, metadata, clock -> push(target, metadata, clock) }
 
     // 元数据变化（换歌/换封面/换词/换配色/字号）时仅在当前舞台可见时下发；同歌非换曲波次合并 16ms 防止切歌风暴。
-    LaunchedEffect(ready, readyPulse, visible, song.key, song.coverUrl, audioUrl, lines, translationLines, lyricColorMode, lyricPrimary, lyricSecondary, lyricScale, lyricLineSpacing, lyricMaxLines, resetCameraOnSong, mode, light, bgImage, bgOpacity, duration, lyricOffset) {
+    LaunchedEffect(ready, readyPulse, visible, song.key, song.coverUrl, audioUrl, lines, translationLines, lyricColorMode, lyricPrimary, lyricSecondary, lyricScale, lyricLineSpacing, lyricMaxLines, resetCameraOnSong, mode, light, bgImage, bgOpacity, bgMode, bgBlur, bgScale, duration, lyricOffset) {
         if (!ready || !visible) return@LaunchedEffect
         if (lastSongKey == song.key) delay(16)
         push(webView, metadata = true, clock = true)

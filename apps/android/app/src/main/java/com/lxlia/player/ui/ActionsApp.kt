@@ -66,6 +66,9 @@ internal fun AppViewModel.consumeSharedPlaylist() {
 
 fun AppViewModel.onForeground() {
     foreground = true
+    if (com.lxlia.player.audio.PlaybackController.current != null) {
+        syncPlaybackState()
+    }
     com.lxlia.player.audio.DesktopLyricsOverlay.updateAppVisibility(foreground = true, showPlayer = showPlayer)
     lanDiscoveryRestart()
     maybeRefreshHomeOnResumeOrTab()

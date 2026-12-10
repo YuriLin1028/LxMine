@@ -13,13 +13,19 @@
 <body>
   <svg class="glass-filter-defs" width="0" height="0" aria-hidden="true" focusable="false"><defs></defs></svg>
   <div id="stage" aria-hidden="true">
-    <div id="stage-fallback"></div>
+    <div id="stage-fallback">
+      <div id="stage-fallback-back" class="custom-bg-back"></div>
+      <div id="stage-fallback-front" class="custom-bg-front"></div>
+      <div id="stage-fallback-vig" class="custom-bg-vig"></div>
+    </div>
     <iframe id="stage-frame" src="about:blank" title="MineRadio"></iframe>
     <iframe id="folia-stage-frame" src="about:blank" title="Folia"></iframe>
     <iframe id="plain-stage-frame" src="about:blank" title="歌词"></iframe>
   </div>
   <div id="page-custom-bg" aria-hidden="true">
-    <div id="page-custom-bg-img"></div>
+    <div id="page-custom-bg-back" class="custom-bg-back"></div>
+    <div id="page-custom-bg-img" class="custom-bg-front"></div>
+    <div id="page-custom-bg-vig" class="custom-bg-vig"></div>
     <div id="page-custom-bg-scrim"></div>
   </div>
   <div id="page-veil" aria-hidden="true"></div>

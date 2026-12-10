@@ -31,14 +31,12 @@
     for (const quality of Object.keys(qualityTypes)) if (qualityTypes[quality]?.hash) hashes[quality] = qualityTypes[quality].hash;
     const resolvedMediaMid = str(raw.strMediaMid || meta.strMediaMid || raw.file?.media_mid || (source === 'tx' ? txMid : ''));
     const resolvedSongId = str(raw.songId || meta.id || (source === 'tx' && /^\d+$/.test(str(raw.id)) ? raw.id : ''));
-    const resolvedMixSongId = source === 'kg' ? str(raw.mixSongId || raw.MixSongID || raw.albumAudioId || raw.album_audio_id || raw.Audioid || meta.mixSongId || '') : '';
     return { id, source, hash: source === 'kg' ? id : undefined, hashes,
       name: clean(raw.name || raw.title || raw.songname || raw.SONGNAME || raw.SongName), singer: clean(singer).replace(/&/g, '、'),
       albumName: clean(raw.albumName || raw.albumname || raw.AlbumName || raw.ALBUM || meta.albumName || albumInfo.name || (typeof album === 'string' ? album : '')),
       albumId, durationMs: duration, qualitys: raw.qualitys || (raw.types || meta.qualitys)?.map(t => t.type) || ['128k', '320k'],
       ...(resolvedMediaMid ? { strMediaMid: resolvedMediaMid } : {}),
       ...(resolvedSongId ? { songId: resolvedSongId } : {}),
-      ...(resolvedMixSongId ? { mixSongId: resolvedMixSongId } : {}),
       coverUrl: clean(
         raw.coverUrl || raw.img || raw.pic || raw.picUrl || raw.Image ||
         raw.trans_param?.union_cover || raw.album_img || raw.imgUrl || raw.sizable_cover ||

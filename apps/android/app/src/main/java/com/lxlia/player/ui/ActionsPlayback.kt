@@ -2018,75 +2018,132 @@ private fun AppViewModel.roamFallbackSongs(
     push(feed?.dailySongs, "每日推荐")
     push(feed?.newSongs, "新歌探索")
     push(playlists.firstOrNull { it.isFavorite }?.songs, "常听收藏")
+    push(recentSongs, "最近常听")
+    push(queue, "当前队列")
+    if (out.isEmpty() && excludeSet.isNotEmpty()) {
+        // 严格去重集合已耗尽时降级为仅排除当前曲目与拉黑曲目，避免随心听误报网络异常。
+        val relaxedSeen = mutableSetOf<String>()
+        selected?.let { cur ->
+            relaxedSeen.add(cur.key)
+            com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(cur).takeIf { it.isNotEmpty() }?.let(relaxedSeen::add)
+        }
+        fun pushRelaxed(list: List<Song>?, reason: String) {
+            list?.forEach { s ->
+                if (com.lxlia.player.lx.HomeFeedApi.isSongHidden(s, disliked, blockedNorms)) return@forEach
+                val ck = com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(s).ifEmpty { s.key }
+                if (s.key in relaxedSeen || ck in relaxedSeen) return@forEach
+                relaxedSeen.add(s.key)
+                relaxedSeen.add(ck)
+                if (s.key !in roamReasons) roamReasons[s.key] = reason
+                out.add(s)
+            }
+        }
+        pushRelaxed(feed?.forYou, "猜你喜欢")
+        pushRelaxed(feed?.dailySongs, "每日推荐")
+        pushRelaxed(feed?.newSongs, "新歌探索")
+        pushRelaxed(playlists.firstOrNull { it.isFavorite }?.songs, "常听收藏")
+        pushRelaxed(recentSongs, "最近常听")
+        pushRelaxed(queue, "当前队列")
+    }
     return out
 }
 
 private suspend fun AppViewModel.fetchRoamPoolSuspended(resetSeen: Boolean) {
-    if (roamLoading) return
-    roamLoading = true
-    val token = ++roamToken
-    try {
-        if (resetSeen) {
-            roamSeenKeys.clear()
-            selected?.let { cur ->
-                val ck = com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(cur)
-                if (ck.isNotEmpty()) roamSeenKeys.add(ck)
-                roamSeenKeys.add(cur.key)
-            }
-        }
-        val disliked = dislikedKeys.toSet()
-        val blockedNorms = blockedArtists.map { com.lxlia.player.lx.HomeFeedApi.normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
-        val excludeSet = mutableSetOf<String>()
-        excludeSet.addAll(loadLiveRecExclusions(includeHomeShown = false))
-        excludeSet.addAll(roamSeenKeys)
-        roamPool.forEach { s ->
-            excludeSet.add(s.key)
-            com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(s).takeIf { it.isNotEmpty() }?.let(excludeSet::add)
-        }
-        selected?.let { cur ->
-            excludeSet.add(cur.key)
-            com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(cur).takeIf { it.isNotEmpty() }?.let(excludeSet::add)
-        }
-        val seeds = buildRoamSeedSongs()
-        val liveBatchSeed = (++roamBatchSeed) + ((System.currentTimeMillis() / 3_600_000L).toInt() and 0xFFFF)
-        val batch = runCatching {
-            com.lxlia.player.lx.HomeFeedApi.fetchRoamBatch(
-                host = host,
-                seedSongs = seeds,
-                excludeKeys = excludeSet.take(400),
-                dislikedKeys = disliked,
-                blockedArtists = blockedArtists,
-                artistHabitScores = currentArtistHabitScores(),
-                batchSeed = liveBatchSeed,
-                limit = 20,
-            )
-        }.getOrNull()
-        if (token != roamToken) return
-        val rawSongs = if (batch != null && batch.songs.isNotEmpty()) {
-            batch.reasons.forEach { (k, v) -> roamReasons[k] = v }
-            batch.songs
-        } else {
-            roamFallbackSongs(excludeSet, disliked, blockedNorms)
-        }
-        val localSeen = excludeSet.toMutableSet()
-        val additions = mutableListOf<Song>()
-        for (s in rawSongs) {
-            if (com.lxlia.player.lx.HomeFeedApi.isSongHidden(s, disliked, blockedNorms)) continue
-            val ck = com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(s)
-            if (s.key in localSeen || (ck.isNotEmpty() && ck in localSeen)) continue
-            localSeen.add(s.key)
-            if (ck.isNotEmpty()) localSeen.add(ck)
-            additions.add(s)
-        }
-        if (additions.isNotEmpty()) {
-            roamPool.addAll(additions)
-            recordRoamSeenSongs(additions)
-            while (roamPool.size > 60) roamPool.removeAt(roamPool.lastIndex)
-            hydrateCoversFor(additions.take(12))
-        }
-    } finally {
-        if (token == roamToken) roamLoading = false
+    val existing = roamFetchJob
+    if (existing != null && existing.isActive) {
+        existing.join()
+        if (!resetSeen || roamPool.isNotEmpty()) return
     }
+    val job = viewModelScope.launch {
+        roamLoading = true
+        val token = ++roamToken
+        try {
+            if (!hostReady) {
+                var waited = 0
+                while (!hostReady && waited < 3500) {
+                    delay(120L)
+                    waited += 120
+                }
+            }
+            if (resetSeen) {
+                roamSeenKeys.clear()
+                selected?.let { cur ->
+                    val ck = com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(cur)
+                    if (ck.isNotEmpty()) roamSeenKeys.add(ck)
+                    roamSeenKeys.add(cur.key)
+                }
+            }
+            val disliked = dislikedKeys.toSet()
+            val blockedNorms = blockedArtists.map { com.lxlia.player.lx.HomeFeedApi.normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
+            val excludeSet = mutableSetOf<String>()
+            excludeSet.addAll(loadLiveRecExclusions(includeHomeShown = false))
+            excludeSet.addAll(roamSeenKeys)
+            roamPool.forEach { s ->
+                excludeSet.add(s.key)
+                com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(s).takeIf { it.isNotEmpty() }?.let(excludeSet::add)
+            }
+            selected?.let { cur ->
+                excludeSet.add(cur.key)
+                com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(cur).takeIf { it.isNotEmpty() }?.let(excludeSet::add)
+            }
+            val seeds = buildRoamSeedSongs()
+            val liveBatchSeed = (++roamBatchSeed) + ((System.currentTimeMillis() / 3_600_000L).toInt() and 0xFFFF)
+            val batch = runCatching {
+                com.lxlia.player.lx.HomeFeedApi.fetchRoamBatch(
+                    host = host,
+                    seedSongs = seeds,
+                    excludeKeys = excludeSet.take(400),
+                    dislikedKeys = disliked,
+                    blockedArtists = blockedArtists,
+                    artistHabitScores = currentArtistHabitScores(),
+                    batchSeed = liveBatchSeed,
+                    limit = 20,
+                )
+            }.getOrNull()
+            if (token != roamToken) return@launch
+            val rawSongs = if (batch != null && batch.songs.isNotEmpty()) {
+                batch.reasons.forEach { (k, v) -> roamReasons[k] = v }
+                batch.songs
+            } else {
+                roamFallbackSongs(excludeSet, disliked, blockedNorms)
+            }
+            val localSeen = excludeSet.toMutableSet()
+            val additions = mutableListOf<Song>()
+            for (s in rawSongs) {
+                if (com.lxlia.player.lx.HomeFeedApi.isSongHidden(s, disliked, blockedNorms)) continue
+                val ck = com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(s)
+                if (s.key in localSeen || (ck.isNotEmpty() && ck in localSeen)) continue
+                localSeen.add(s.key)
+                if (ck.isNotEmpty()) localSeen.add(ck)
+                additions.add(s)
+            }
+            if (additions.isEmpty() && rawSongs.isNotEmpty()) {
+                // 放宽严格排除集，避免冷启动或高频切歌时把回退曲目全部过滤空。
+                val curKey = selected?.key.orEmpty()
+                val curCk = selected?.let { com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(it) }.orEmpty()
+                val relaxed = mutableSetOf<String>()
+                for (s in rawSongs) {
+                    if (com.lxlia.player.lx.HomeFeedApi.isSongHidden(s, disliked, blockedNorms)) continue
+                    val ck = com.lxlia.player.lx.HomeFeedApi.canonicalSongKey(s)
+                    if (s.key == curKey || (curCk.isNotEmpty() && ck == curCk)) continue
+                    if (s.key in relaxed || (ck.isNotEmpty() && ck in relaxed)) continue
+                    relaxed.add(s.key)
+                    if (ck.isNotEmpty()) relaxed.add(ck)
+                    additions.add(s)
+                }
+            }
+            if (additions.isNotEmpty()) {
+                roamPool.addAll(additions)
+                recordRoamSeenSongs(additions)
+                while (roamPool.size > 60) roamPool.removeAt(roamPool.lastIndex)
+                hydrateCoversFor(additions.take(12))
+            }
+        } finally {
+            if (token == roamToken) roamLoading = false
+        }
+    }
+    roamFetchJob = job
+    job.join()
 }
 
 fun AppViewModel.ensureRoamPool() {
@@ -2095,6 +2152,11 @@ fun AppViewModel.ensureRoamPool() {
 }
 
 fun AppViewModel.advanceRoam(step: Int, completed: Boolean = false, skipHistory: Boolean = false) {
+    if (!completed) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastRoamAdvanceAt < 180L) return
+        lastRoamAdvanceAt = now
+    }
     if (completed) flushListenHabit(completed = true)
     if (step < 0) {
         if (roamHistory.isEmpty()) {
@@ -2102,11 +2164,13 @@ fun AppViewModel.advanceRoam(step: Int, completed: Boolean = false, skipHistory:
             notify("已经是随心听第一首了", 1600)
             return
         }
+        roamAdvanceSeq++
         val prev = roamHistory.removeAt(roamHistory.lastIndex)
         selected?.let { cur -> roamPool.add(0, cur) }
         playSong(prev, listOf(prev), autoPlay = true, preserveRoam = true)
         return
     }
+    val seq = ++roamAdvanceSeq
     viewModelScope.launch {
         val disliked = dislikedKeys.toSet()
         val blockedNorms = blockedArtists.map { com.lxlia.player.lx.HomeFeedApi.normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
@@ -2120,12 +2184,15 @@ fun AppViewModel.advanceRoam(step: Int, completed: Boolean = false, skipHistory:
         var next = popValid()
         if (next == null) {
             fetchRoamPoolSuspended(resetSeen = false)
+            if (seq != roamAdvanceSeq) return@launch
             next = popValid()
         }
         if (next == null) {
             fetchRoamPoolSuspended(resetSeen = true)
+            if (seq != roamAdvanceSeq) return@launch
             next = popValid()
         }
+        if (seq != roamAdvanceSeq) return@launch
         if (next == null) {
             PlaybackController.clearSeamlessSwitch()
             notify("暂时没有获取到新的随心听推荐，请检查网络后重试", 2200)
@@ -2416,20 +2483,22 @@ fun AppViewModel.restorePlaybackIfReady() {
     val saved = pendingPlayback ?: return
     if (!resumeOnStartup && !saved.explicit) {
         pendingPlayback = null
-    matchedFromSongKey = ""
+        matchedFromSongKey = ""
         playing = false
         loadCoverColors(saved.song)
         loadLyricsFor(saved.song)
         return
     }
-    if (!engine.ready && localMusic.pathFor(saved.song).isEmpty() && downloads.offline(saved.song).isEmpty()) return
+    val hasOffline = localMusic.pathFor(saved.song).isNotEmpty() || downloads.offline(saved.song).isNotEmpty()
+    val canOnline = engine.ready || com.lxlia.player.lx.PlatformAccountsService.hasAnyPlaybackAccount()
+    if (!hasOffline && !canOnline) return
     pendingPlayback = null
     matchedFromSongKey = ""
     playSong(
         saved.song,
         saved.queue.ifEmpty { listOf(saved.song) },
         saved.positionMs.coerceAtLeast(0),
-        saved.explicit || (resumeOnStartup && saved.playing),
+        saved.explicit || resumeOnStartup,
     )
 }
 
