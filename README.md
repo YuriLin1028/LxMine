@@ -95,17 +95,17 @@ Android 13 及以上提供液态玻璃与水球导航交互，Android 12 及以�
 
 ### HarmonyOS（应用市场邀请测试）
 
-[**加入 LxMine 1.4.0 邀请测试**](https://appgallery.huawei.com/apptest/join/e3e4c678d4d3a4fb0a895b5f525717f3)
+[**加入 LxMine 1.4.1 邀请测试**](https://appgallery.huawei.com/apptest/3kIyWVXaPlA)
 
 使用鸿蒙系统自带浏览器打开完整链接，点击「开始测试」，首次参与时点击「同意」加入
-测试群组，然后点击「安装」。1.4.0 沿用同一测试群组（`好友测试`），已有用户可直接从应用市场「应用尝鲜」
+测试群组，然后点击「安装」。该公开链接长期通用同一测试群组（`好友测试`），新老用户均可直接加入或从应用市场「应用尝鲜」
 查看可用版本并一键更新。
 
 在微信、QQ、抖音等应用中收到链接时，请复制下面的完整网址到手机系统自带浏览器的地址栏，
 再点击网页里的「开始测试」。
 
 ```text
-https://appgallery.huawei.com/apptest/join/e3e4c678d4d3a4fb0a895b5f525717f3
+https://appgallery.huawei.com/apptest/3kIyWVXaPlA
 ```
 
 当前测试包最低兼容 API 26.0.0，支持手机、平板和 PC/2in1，包名为 `com.lxmine.player`。
