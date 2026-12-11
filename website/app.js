@@ -85,7 +85,7 @@ async function loadRelease() {
     const res = await fetch('./store-release.json', { cache: 'no-cache' });
     if (res.ok) {
       const storeData = await res.json();
-      if (storeData && typeof storeData.invite_url === 'string' && (storeData.invite_url.startsWith('https://appgallery.huawei.com/apptest/join/') || storeData.invite_url.startsWith('https://appgallery.huawei.com/link/invite-test-wap'))) {
+      if (storeData && typeof storeData.invite_url === 'string' && (storeData.invite_url.startsWith('https://appgallery.huawei.com/apptest/') || storeData.invite_url.startsWith('https://appgallery.huawei.com/link/invite-test-wap'))) {
         const inviteBtn = el('harmony-invite');
         if (inviteBtn) inviteBtn.href = storeData.invite_url;
       }

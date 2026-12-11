@@ -5,7 +5,7 @@ import { PRODUCT_NAME, VERSION_NAME } from 'BuildProfile';
 
 export const UPDATE_REPO: string = 'YuriLin1028/LxMine';
 export const HARMONY_INVITE_URL: string =
-  'https://appgallery.huawei.com/link/invite-test-wap?taskId=cb0477c12f7f41de8b3af93a13bb9483&invitationCode=1Klp9jEJXOp';
+  'https://appgallery.huawei.com/apptest/3kIyWVXaPlA';
 
 export function isStoreEdition(): boolean {
   return PRODUCT_NAME.toString() === 'store';
