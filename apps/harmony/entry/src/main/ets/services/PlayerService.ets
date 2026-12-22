@@ -139,6 +139,7 @@ export class PlayerService {
   private audioSceneSubscribed: boolean = false;
   private callResumeTimer: number = -1;
   private lastInterruptResumeAt: number = 0;
+  private externalKeepAlive: boolean = false;
 
   private isCallAudioSceneActive(): boolean {
     try {
@@ -592,11 +593,32 @@ export class PlayerService {
     try {
       if (!this.spatialManager) this.spatialManager = audio.getAudioManager().getSpatializationManager();
       this.spatialSystemActive = this.spatialManager.isSpatializationEnabledForCurrentDevice();
-    } catch (_) {}
+    } catch (_) { this.spatialSystemActive = false; }
     return this.spatialSystemActive;
+  }
+  private readonly musicRoute: audio.AudioRendererInfo = {
+    usage: audio.StreamUsage.STREAM_USAGE_MUSIC, rendererFlags: 0
+  };
+  private readonly onMusicRoute = (): void => {
+    this.spatialCallback?.(this.isSystemSpatialAudioActive());
+  };
+  canUseHuaweiSpatial(): boolean {
+    // 只检查当前媒体路由。仅已配对、蓝牙通话、车机和外放均不算。
+    try {
+      if (!this.isSystemSpatialAudioActive()) return false;
+      const routing = audio.getAudioManager().getRoutingManager();
+      const outputs = routing.getPreferredOutputDeviceForRendererInfoSync(this.musicRoute);
+      if (outputs.length !== 1 || outputs[0].deviceType !== audio.DeviceType.BLUETOOTH_A2DP) return false;
+      const name = outputs[0].displayName || outputs[0].name || '';
+      return /\b(?:FreeBuds\s*(?:Pro\s*(?:[2-5]|2\s*\+)|[56]|7i?|Lipstick\s*2|Neo)|FreeClip(?:\s*2)?)(?![a-z0-9]|\s+(?:i\b|lite\b))/i.test(name);
+    } catch (_) { return false; }
   }
   onSpatialAudioChange(callback: (active: boolean) => void): void {
     this.spatialCallback = callback;
+    try {
+      if (!this.routingManager) this.routingManager = audio.getAudioManager().getRoutingManager();
+      this.routingManager.on('preferOutputDeviceChangeForRendererInfo', this.musicRoute, this.onMusicRoute);
+    } catch (_) {}
     try {
       if (!this.spatialManager) this.spatialManager = audio.getAudioManager().getSpatializationManager();
       this.spatialSystemActive = this.spatialManager.isSpatializationEnabledForCurrentDevice();
@@ -1942,7 +1964,16 @@ export class PlayerService {
         console.error(`[Session] state ${e.code} ${e.message}`);
       });
   }
+  async setExternalAudioKeepAlive(active: boolean): Promise<void> {
+    this.externalKeepAlive = active;
+    if (active) {
+      await this.startBackground();
+    } else if (this.state !== 'playing') {
+      await this.stopBackground();
+    }
+  }
   private async stopBackground(): Promise<void> {
+    if (this.externalKeepAlive) return;
     if (!this.background || !this.context) { this.background = false; return; }
     try { await backgroundTaskManager.stopBackgroundRunning(this.context); } catch (_) {}
     this.background = false;
@@ -1987,6 +2018,8 @@ export class PlayerService {
     if (this.defaultArtwork) { await this.defaultArtwork.then((map: image.PixelMap) => map.release()).catch(() => {}); this.defaultArtwork = null; }
     try { this.spatialManager?.off('spatializationEnabledChangeForCurrentDevice'); } catch (_) {}
     this.spatialManager = null;
+    this.spatialCallback = null;
+    try { this.routingManager?.off('preferOutputDeviceChangeForRendererInfo', this.onMusicRoute); } catch (_) {}
     try { this.routingManager?.off('deviceChange'); } catch (_) {}
     this.routingManager = null;
     if (this.audioSceneSubscribed) {

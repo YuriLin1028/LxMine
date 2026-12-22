@@ -14,7 +14,7 @@ const ALLOWED_PROVIDERS = new Set(['netease', 'qq', 'kugou', 'qishui', 'local', 
 const TRACK_FIELDS = [
   'lxSource', 'singer', 'albumName', 'coverUrl', 'qualitys', 'hashes', '_types', 'songmid',
   'provider', 'source', 'type', 'id', 'providerSongId', 'provider_song_id', 'trackId', 'track_id',
-  'mid', 'songmid', 'mediaMid', 'media_mid', 'qqId',
+  'mid', 'songmid', 'mediaMid', 'media_mid', 'strMediaMid', 'songId', 'qqId',
   'hash', 'fileHash', 'audioHash', 'albumId', 'album_id', 'albumMid', 'albummid',
   'albumAudioId', 'album_audio_id', 'mixSongId', 'mix_song_id', 'hqHash', 'hq_hash',
   'sqHash', 'sq_hash', 'resHash', 'res_hash',

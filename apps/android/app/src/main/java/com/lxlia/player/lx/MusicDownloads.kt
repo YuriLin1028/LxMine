@@ -57,6 +57,7 @@ data class MusicDownload(
     val exportError: String = "",
     val publicLocation: String = "",
     val exportedUris: List<String> = emptyList(),
+    val lyricPath: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -73,6 +74,7 @@ data class MusicDownload(
         .put("exportError", exportError)
         .put("publicLocation", publicLocation)
         .put("exportedUris", JSONArray().apply { exportedUris.forEach { put(it) } })
+        .put("lyricPath", lyricPath)
 
     companion object {
         fun fromJson(json: JSONObject): MusicDownload? {
@@ -101,6 +103,7 @@ data class MusicDownload(
                 exportError = json.optString("exportError"),
                 publicLocation = json.optString("publicLocation"),
                 exportedUris = uris,
+                lyricPath = json.optString("lyricPath"),
             )
         }
     }
@@ -132,6 +135,8 @@ class MusicDownloads(private val context: Context, http: OkHttpClient) {
     var onChange: (List<MusicDownload>) -> Unit = {}
     var onError: (String) -> Unit = {}
     var urlResolver: (suspend (Song, String) -> Pair<String, String>)? = null
+    var lyricResolver: (suspend (Song) -> String)? = null
+    @Volatile var syncLyricsEnabled: Boolean = false
 
     companion object {
         private const val MAX_CONCURRENT = 2
@@ -270,7 +275,7 @@ class MusicDownloads(private val context: Context, http: OkHttpClient) {
                 }
                 val id = "${System.currentTimeMillis()}-${(0..1_000_000).random().toString(36)}"
                 val q = spec.quality.ifEmpty { "128k" }
-                val extension = if (q.contains("flac", true)) "flac" else "mp3"
+                val extension = if (com.lxlia.player.model.QualityCatalog.isLossless(q)) "flac" else "mp3"
                 newEntries.add(
                     MusicDownload(
                         id = id,
@@ -329,7 +334,7 @@ class MusicDownloads(private val context: Context, http: OkHttpClient) {
                     if (stopReasons.containsKey(id)) return@launch
                     resolvedUrl = freshUrl.trim()
                     if (resolvedUrl.isEmpty()) throw IllegalStateException("暂未获取到有效下载地址")
-                    val ext = if (freshQuality.contains("flac", true)) "flac" else "mp3"
+                    val ext = if (com.lxlia.player.model.QualityCatalog.isLossless(freshQuality)) "flac" else "mp3"
                     val updatedPath = if (current.path.endsWith(".$ext", true)) current.path else File(dir, "${current.id}.$ext").absolutePath
                     current = current.copy(
                         sourceUrl = resolvedUrl,
@@ -345,14 +350,51 @@ class MusicDownloads(private val context: Context, http: OkHttpClient) {
                 val latest = items().firstOrNull { it.id == id } ?: return@launch
                 if (latest.state == "downloading") {
                     val size = temp.length()
+                    val head = readAudioHeader(temp)
+                    val (realExt, _) = sniffAudioFile(head)
+                    val flac = com.lxlia.player.model.QualityCatalog.readFlacInfo(head)
+                    if (realExt.isEmpty() || (realExt == "flac" && flac == null)) {
+                        temp.delete()
+                        throw IllegalStateException("无法验证音频格式，请切换音质或平台重试")
+                    }
+                    val durMs = latest.song.durationMs
+                    val short = if (flac != null && flac.durationMs > 0L) flac.durationMs < durMs * 0.85 else size < durMs * 8L
+                    if (size < 16384L || (durMs >= 45_000L && short)) {
+                        temp.delete()
+                        throw IllegalStateException("下载到的音频疑似试听片段或已损坏，请切换音质或平台重试")
+                    }
+                    val finalQuality = when {
+                        flac != null -> if (flac.bits >= 24 && flac.sampleRate >= 44100) "flac24bit" else "flac"
+                        realExt == "wav" -> "flac"
+                        com.lxlia.player.model.QualityCatalog.isLossless(latest.quality) ->
+                            if (durMs > 0L && (size * 8L + durMs / 2) / durMs >= 230L) "320k" else "128k"
+                        else -> latest.quality
+                    }
+                    val finalPath = File(dir, "${latest.id}.$realExt").absolutePath
+                    val targetFile = File(finalPath)
+                    if (targetFile.exists()) targetFile.delete()
+                    if (!temp.renameTo(targetFile)) throw IllegalStateException("保存文件失败")
+                    var savedLyricPath = ""
+                    if (syncLyricsEnabled && lyricResolver != null) {
+                        val lrcText = runCatching { lyricResolver?.invoke(latest.song).orEmpty().trim() }.getOrDefault("")
+                        if (lrcText.isNotEmpty()) {
+                            runCatching {
+                                val lrcFile = File(dir, "${latest.id}.lrc")
+                                lrcFile.writeText(lrcText, Charsets.UTF_8)
+                                savedLyricPath = lrcFile.absolutePath
+                            }
+                        }
+                    }
                     val updated = latest.copy(
                         state = "complete",
+                        quality = finalQuality,
+                        path = finalPath,
                         received = size,
                         total = size,
                         speedBytesPerSec = 0L,
                         error = "",
+                        lyricPath = savedLyricPath,
                     )
-                    if (!temp.renameTo(File(latest.path))) throw IllegalStateException("保存文件失败")
                     replace(updated, persist = true)
                     val tree = latest.targetTreeUri.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
                     if (tree != null) {
@@ -554,8 +596,26 @@ class MusicDownloads(private val context: Context, http: OkHttpClient) {
             context.contentResolver.openOutputStream(createdUri, "w")?.use { output ->
                 File(item.path).inputStream().use { it.copyTo(output, 65536) }
             } ?: throw IllegalStateException("无法写入所选目录")
-            val nextUris = (item.exportedUris + createdUri.toString()).distinct()
-            replace(item.copy(publicUri = createdUri.toString(), publicLocation = "系统所选目录", exportError = "", exportedUris = nextUris), true)
+            val nextUris = (item.exportedUris + createdUri.toString()).toMutableList()
+            val lrcFile = resolveSandboxLyricFile(item)
+            if (lrcFile != null) {
+                runCatching {
+                    val lrcName = displayName.substringBeforeLast('.') + ".lrc"
+                    val lrcUri = android.provider.DocumentsContract.createDocument(
+                        context.contentResolver,
+                        parentDocUri,
+                        "text/plain",
+                        lrcName,
+                    )
+                    if (lrcUri != null) {
+                        context.contentResolver.openOutputStream(lrcUri, "w")?.use { out ->
+                            lrcFile.inputStream().use { it.copyTo(out, 16384) }
+                        }
+                        nextUris.add(lrcUri.toString())
+                    }
+                }
+            }
+            replace(item.copy(publicUri = createdUri.toString(), publicLocation = "系统所选目录", exportError = "", exportedUris = nextUris.distinct()), true)
         }
     }
 
@@ -605,8 +665,28 @@ class MusicDownloads(private val context: Context, http: OkHttpClient) {
                     file.inputStream().use { it.copyTo(output, 65536) }
                 } ?: throw IllegalStateException("无法写入系统音乐文件")
                 context.contentResolver.update(uri, ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) }, null, null)
-                val nextUris = (item.exportedUris + uri.toString()).distinct()
-                replace(item.copy(publicUri = uri.toString(), publicLocation = "Music/LxMine", exportError = "", exportedUris = nextUris), true)
+                val nextUris = (item.exportedUris + uri.toString()).toMutableList()
+                val lrcFile = resolveSandboxLyricFile(item)
+                if (lrcFile != null && Build.VERSION.SDK_INT >= 29) {
+                    runCatching {
+                        val lrcName = exportName(item).substringBeforeLast('.') + ".lrc"
+                        val lrcVals = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, lrcName)
+                            put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/LxMine")
+                            put(MediaStore.Downloads.IS_PENDING, 1)
+                        }
+                        val lrcUri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, lrcVals)
+                        if (lrcUri != null) {
+                            context.contentResolver.openOutputStream(lrcUri, "w")?.use { out ->
+                                lrcFile.inputStream().use { it.copyTo(out, 16384) }
+                            }
+                            context.contentResolver.update(lrcUri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+                            nextUris.add(lrcUri.toString())
+                        }
+                    }
+                }
+                replace(item.copy(publicUri = uri.toString(), publicLocation = "Music/LxMine", exportError = "", exportedUris = nextUris.distinct()), true)
             } catch (error: Exception) {
                 uri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
                 replace(item.copy(exportError = error.message ?: "保存到系统失败"), true)
@@ -615,28 +695,43 @@ class MusicDownloads(private val context: Context, http: OkHttpClient) {
         }
     }
 
+    fun readLyricText(item: MusicDownload): String =
+        resolveSandboxLyricFile(item)?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrDefault("") }.orEmpty()
+
+    private fun resolveSandboxLyricFile(item: MusicDownload): File? {
+        val explicit = item.lyricPath.takeIf { it.isNotBlank() }?.let { File(it) }
+        if (explicit != null && explicit.isFile) return explicit
+        val fallback = File(dir, "${item.id}.lrc")
+        return if (fallback.isFile) fallback else null
+    }
+
     fun exportName(item: MusicDownload): String {
         val name = listOf(item.song.singer, item.song.name).filter { it.isNotBlank() }.joinToString(" - ")
             .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").take(160).ifBlank { "LxMine" }
         return "$name.${audioFormat(item).first}"
     }
 
-    private fun audioFormat(item: MusicDownload): Pair<String, String> {
-        val prefix = runCatching {
-            File(item.path).inputStream().use { input ->
-                val bytes = ByteArray(16)
-                val count = input.read(bytes)
-                String(bytes, 0, count.coerceAtLeast(0), Charsets.ISO_8859_1)
-            }
-        }.getOrDefault("")
+    private fun readAudioHeader(file: File): ByteArray = file.inputStream().use { input ->
+        val buf = ByteArray(64)
+        buf.copyOf(input.read(buf).coerceAtLeast(0))
+    }
+
+    private fun sniffAudioFile(bytes: ByteArray): Pair<String, String> {
+        val prefix = String(bytes, Charsets.ISO_8859_1)
         return when {
             prefix.startsWith("fLaC") -> "flac" to "audio/flac"
             prefix.startsWith("OggS") -> "ogg" to "audio/ogg"
-            prefix.startsWith("RIFF") && prefix.substring(8).startsWith("WAVE") -> "wav" to "audio/wav"
+            prefix.startsWith("RIFF") && prefix.length >= 12 && prefix.substring(8, 12) == "WAVE" -> "wav" to "audio/wav"
             prefix.length >= 8 && prefix.substring(4, 8) == "ftyp" -> "m4a" to "audio/mp4"
-            item.quality.contains("flac") && prefix.isEmpty() -> "flac" to "audio/flac"
-            else -> "mp3" to "audio/mpeg"
+            prefix.startsWith("ID3") -> "mp3" to "audio/mpeg"
+            bytes.size >= 2 && (bytes[0].toInt() and 0xFF) == 0xFF && (bytes[1].toInt() and 0xE0) == 0xE0 -> "mp3" to "audio/mpeg"
+            else -> "" to ""
         }
+    }
+
+    private fun audioFormat(item: MusicDownload): Pair<String, String> {
+        val format = sniffAudioFile(readAudioHeader(File(item.path)))
+        return if (format.first.isNotEmpty()) format else "bin" to "application/octet-stream"
     }
 
     suspend fun exportTo(id: String, uri: Uri) = withContext(Dispatchers.IO) {
@@ -678,6 +773,13 @@ class MusicDownloads(private val context: Context, http: OkHttpClient) {
             .url(url)
             .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
             .header("Accept-Encoding", "identity")
+        val lowUrl = url.lowercase()
+        when {
+            "163.com" in lowUrl || "126.net" in lowUrl -> reqBuilder.header("Referer", "https://music.163.com/")
+            "qq.com" in lowUrl || "qqmusic" in lowUrl -> reqBuilder.header("Referer", "https://y.qq.com/")
+            "kugou.com" in lowUrl -> reqBuilder.header("Referer", "https://www.kugou.com/")
+            "kuwo.cn" in lowUrl || "kwcdn" in lowUrl -> reqBuilder.header("Referer", "https://www.kuwo.cn/")
+        }
         if (resumeOffset > 0L) {
             reqBuilder.header("Range", "bytes=$resumeOffset-")
         }
@@ -879,6 +981,11 @@ class MusicDownloads(private val context: Context, http: OkHttpClient) {
                         removedPaths.add(item.path)
                     } else {
                         failedFileCount += 1
+                    }
+                }
+                resolveSandboxLyricFile(item)?.let { lf ->
+                    if (lf.absolutePath.startsWith(dir.absolutePath + File.separator)) {
+                        runCatching { lf.delete() }
                     }
                 }
                 val allPublicUris = (item.exportedUris + item.publicUri).filter { it.isNotBlank() }.distinct()

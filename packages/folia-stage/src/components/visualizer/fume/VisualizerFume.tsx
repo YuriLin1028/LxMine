@@ -101,6 +101,21 @@ const VisualizerFume: React.FC<VisualizerProps> = (props) => {
         return () => observer.disconnect();
     }, []);
 
+    useEffect(() => {
+        if (paused) return;
+        const element = viewportRef.current;
+        if (!element) return;
+        const w = element.clientWidth || window.innerWidth;
+        const h = element.clientHeight || window.innerHeight;
+        if (w > 1 && h > 1) {
+            setViewport(previous => (
+                previous.width === w && previous.height === h
+                    ? previous
+                    : { width: w, height: h }
+            ));
+        }
+    }, [paused]);
+
     const runtime = useMemo(() => {
         const activeLine = lines[currentLineIndex] ?? null;
         const timeNow = currentTime.get();

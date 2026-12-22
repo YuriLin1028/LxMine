@@ -247,7 +247,7 @@
   }
   async function findMatchingSong(original, io, preferred = ['wy', 'tx', 'kg', 'kw']) {
     const targetPlatforms = Array.isArray(preferred) && preferred.length ? preferred : ['wy', 'tx', 'kg', 'kw'];
-    const key = [original.source, original.id, original.name, original.singer, original.durationMs, original.albumName, targetPlatforms.join(',')].join(':');
+    const key = [original.source, original.id, original.hash, original.name, original.singer, original.durationMs, original.albumName, targetPlatforms.join(',')].join(':');
     if (matchedSongs.has(key)) return matchedSongs.get(key);
     const pending = (async () => {
       if (!original.name) throw new Error('歌曲名称信息不完整');
@@ -650,6 +650,11 @@
     return false;
   }
   function candidateScore(original, candidate) {
+    // 同一酷狗文件的封面优先于仅曲名、歌手相同的其他录音。
+    if (original.source === 'kg' && candidate.source === 'kg') {
+      const hash = str(original.hash || original.id).trim().toLowerCase();
+      if (hash && hash === str(candidate.hash || candidate.id).trim().toLowerCase()) return 1000;
+    }
     const origExact = matchingText(original.name);
     const candExact = matchingText(candidate.name);
     const origCore = coreTitle(original.name);
@@ -713,7 +718,9 @@
     if (hasConflictingVersionTag(original.name, candidate.name, original.albumName, candidate.albumName)) return -1;
     if (hasConflictingArtistPersona(original.singer, candidate.singer)) return -1;
     const titleExact = candCore === origCore;
-    const titleContains = !titleExact && Math.min(candCore.length, origCore.length) >= 2 && (candCore.includes(origCore) || origCore.includes(candCore));
+    const minLen = Math.min(candCore.length, origCore.length);
+    const maxLen = Math.max(candCore.length, origCore.length);
+    const titleContains = !titleExact && minLen >= 4 && (minLen / Math.max(1, maxLen) >= 0.65) && (candCore.includes(origCore) || origCore.includes(candCore));
     if (!titleExact && !titleContains) return -1;
     const origArtists = artistTokens(original.singer);
     const candArtists = artistTokens(candidate.singer);

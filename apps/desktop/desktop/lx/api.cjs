@@ -115,6 +115,7 @@ function createLxApi(options) {
         body,
         form,
         formData,
+        probeOnly = false,
       } = requestOptions || {};
       const controller = new AbortController();
       const waitMs = typeof timeout === 'number' && timeout > 0
@@ -125,25 +126,64 @@ function createLxApi(options) {
       (async () => {
         try {
           const { payload, headers: extraHeaders } = buildBody({ body, form, formData });
+          const reqMethod = String(method).toUpperCase();
           const response = await fetchImpl(url, {
-            method: String(method).toUpperCase(),
+            method: reqMethod,
             headers: { ...headers, ...extraHeaders },
             body: payload,
             signal: controller.signal,
             redirect: 'follow',
           });
-          const raw = Buffer.from(await response.arrayBuffer());
-          const text = raw.toString('utf8');
+          const respHeaders = toHeaderObject(response.headers);
+          const ct = String(respHeaders['content-type'] || '').toLowerCase();
+          const isBinaryMedia = ct.startsWith('audio/') || ct.startsWith('video/') ||
+            ct.startsWith('image/') || ct.includes('application/octet-stream');
+          const contentLen = Number(respHeaders['content-length'] || 0);
+          const MAX_HTTP_BODY_BYTES = 8 * 1024 * 1024;
+          let raw = Buffer.alloc(0);
+          if (probeOnly || reqMethod === 'HEAD' || isBinaryMedia || (Number.isFinite(contentLen) && contentLen > MAX_HTTP_BODY_BYTES)) {
+            try { await response.body?.cancel?.(); } catch {}
+          } else if (response.body && typeof response.body.getReader === 'function') {
+            const reader = response.body.getReader();
+            const chunks = [];
+            let total = 0;
+            let overflow = false;
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value && value.byteLength) {
+                  total += value.byteLength;
+                  if (total > MAX_HTTP_BODY_BYTES) {
+                    overflow = true;
+                    try { await reader.cancel(); } catch {}
+                    break;
+                  }
+                  chunks.push(Buffer.from(value));
+                }
+              }
+            } finally {
+              try { reader.releaseLock(); } catch {}
+            }
+            raw = overflow ? Buffer.alloc(0) : Buffer.concat(chunks, total);
+          } else {
+            const buf = Buffer.from(await response.arrayBuffer());
+            raw = buf.length > MAX_HTTP_BODY_BYTES ? Buffer.alloc(0) : buf;
+          }
+          const text = raw.length ? raw.toString('utf8') : '';
           let parsed = text;
-          try {
-            parsed = JSON.parse(text);
-          } catch {
-            // 非 JSON 响应保留原文，与上游 needle 的行为一致。
+          const trimmed = text.trimStart();
+          if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+            try {
+              parsed = JSON.parse(trimmed);
+            } catch {
+              // 非 JSON 响应保留原文，与上游 needle 的行为一致。
+            }
           }
           const result = {
             statusCode: response.status,
             statusMessage: response.statusText,
-            headers: toHeaderObject(response.headers),
+            headers: respHeaders,
             bytes: raw.length,
             raw,
             body: parsed,

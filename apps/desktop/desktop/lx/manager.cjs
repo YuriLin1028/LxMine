@@ -6,6 +6,7 @@
 const path = require('node:path');
 const { createLxSourceStore } = require('./store.cjs');
 const { createLxRuntime } = require('./runtime.cjs');
+const { inferActualQualityFromStream } = require('../../shared/quality-catalog.cjs');
 
 function createLxManager(options) {
   const filePath = options.filePath;
@@ -72,15 +73,23 @@ function createLxManager(options) {
   const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
   const QUALITY_ORDER = ['flac24bit', 'flac', '320k', '128k'];
 
+  const normalizeLxQuality = (requested) => {
+    const v = String(requested || '128k').trim().toLowerCase();
+    if (v === 'flac24bit' || v === 'hires' || v === 'jymaster' || v === 'sky' || v === 'jyeffect' || v === 'master' || v === 'ultrahd' || v === 'uhd') return 'flac24bit';
+    if (v === 'flac' || v === 'lossless' || v === 'spatial') return 'flac';
+    if (v === '320k' || v === 'exhigh' || v === 'hq') return '320k';
+    return '128k';
+  };
+
   const buildQualityChain = (requested) => {
-    const req = String(requested || '128k');
+    const req = normalizeLxQuality(requested);
     const idx = QUALITY_ORDER.indexOf(req);
     if (idx >= 0) {
       const chain = QUALITY_ORDER.slice(idx);
       if (req === '128k') chain.push('320k');
       return chain;
     }
-    return [req, '320k', '128k'];
+    return ['320k', '128k'];
   };
 
   const isSourceCoolingDown = (sourceId) => {
@@ -93,8 +102,8 @@ function createLxManager(options) {
   };
   const markSourceFail = (sourceId, err) => {
     const msg = String((err && err.message) || err || '');
-    // 平台未声明、单曲试听拦截、版本冲突、重复 URL 排除、冷启动脚本初始化超时不代表音源本身损坏，禁止污染冷却状态。
-    if (msg === 'unsupported_platform' || msg === 'preview_30s' || msg === 'wrong_version' || msg === 'excluded_url' || msg === 'init_timeout') return;
+    // 平台/音质未声明、实际返回降级流、单曲试听拦截、版本冲突、重复 URL 排除、冷启动脚本初始化超时不代表音源本身损坏，禁止污染冷却状态。
+    if (msg === 'unsupported_platform' || msg === 'unsupported_quality' || msg === 'quality_downgraded' || msg === 'preview_30s' || msg === 'wrong_version' || msg === 'excluded_url' || msg === 'init_timeout') return;
     const prev = sourceHealth.get(sourceId) || { failCount: 0, lastFailAt: 0, lastOkAt: 0 };
     sourceHealth.set(sourceId, { failCount: prev.failCount + 1, lastFailAt: Date.now(), lastOkAt: prev.lastOkAt });
   };
@@ -121,7 +130,7 @@ function createLxManager(options) {
     }
     const origName = String(songName || '');
     const doFetch = fetchImpl || globalThis.fetch;
-    if (typeof doFetch !== 'function') return url;
+    if (typeof doFetch !== 'function') return { url, contentType: '', totalBytes: 0 };
     const probeOnce = async (method, headers) => {
       const controller = typeof AbortController === 'function' ? new AbortController() : null;
       const timer = setTimeout(() => { try { controller?.abort(); } catch (_) {} }, 2800);
@@ -145,7 +154,7 @@ function createLxManager(options) {
         if (resp.status === 405 || resp.status === 403) {
           // 部分音乐 CDN 拒绝 Range/HEAD 探测但播放器直连 GET 200 可正常播，不直接误杀
           try { await resp.body?.cancel?.(); } catch (_) {}
-          return url;
+          return { url, contentType: '', totalBytes: 0 };
         }
       }
       if (resp.status >= 400) {
@@ -184,17 +193,17 @@ function createLxManager(options) {
         const minExpectedBytes = Math.min(1_450_000, Math.floor((durMs / 1000) * bytesPerSec));
         if (totalBytes < minExpectedBytes) throw new Error('preview_30s');
       }
-      return url;
+      return { url, contentType: ct, totalBytes };
     } catch (err) {
       const msg = String(err && err.message || '');
       if (msg === 'preview_30s' || msg === 'wrong_version' || msg === 'excluded_url' || msg === 'non_audio_content' || msg === 'empty_audio' || msg.startsWith('http_')) {
         throw err;
       }
-      return url;
+      return { url, contentType: '', totalBytes: 0 };
     }
   };
 
-  const requestFromSource = async (source, info, timeoutMs, expectedDurationMs, excludeUrlSet) => {
+  const requestFromSource = async (source, info, timeoutMs, expectedDurationMs, excludeUrlSet, softFallbackRef = null) => {
     const runtime = await withTimeout(getRuntime(source.id), Math.min(Math.max(3500, timeoutMs), 5000), 'init_timeout');
     const declared = runtime.sourceInfo?.sources?.[info?.source];
     if (!declared || !Array.isArray(declared.actions) || !declared.actions.includes('musicUrl')) {
@@ -202,8 +211,8 @@ function createLxManager(options) {
     }
     const reqInfo = { ...info };
     if (Array.isArray(declared.qualitys) && declared.qualitys.length && !declared.qualitys.includes(reqInfo.type)) {
-      const fallbackQ = buildQualityChain(reqInfo.type).find(q => declared.qualitys.includes(q));
-      reqInfo.type = fallbackQ || declared.qualitys[0];
+      // 严禁在无损轮次内悄悄降级，避免快响应的 128k/320k 源在 Promise.any 中抢跑击败真正的无损源
+      throw new Error('unsupported_quality');
     }
     const result = await withTimeout(runtime.request({
       source: reqInfo?.source,
@@ -212,9 +221,20 @@ function createLxManager(options) {
     }), timeoutMs, 'request_timeout');
     const url = result?.data?.url;
     if (!url) throw new Error('empty_url');
-    await probePlayableUrl(url, expectedDurationMs, excludeUrlSet, reqInfo?.musicInfo?.name);
+    const probe = await probePlayableUrl(url, expectedDurationMs, excludeUrlSet, reqInfo?.musicInfo?.name);
+    const actualType = inferActualQualityFromStream('lx', reqInfo.type, url, probe.contentType, probe.totalBytes, expectedDurationMs);
     markSourceSuccess(source.id);
-    return { url, sourceId: source.id, sourceName: source.name, type: reqInfo.type };
+    const hit = { url, sourceId: source.id, sourceName: source.name, type: actualType };
+    const wantLossless = reqInfo.type === 'flac24bit' || reqInfo.type === 'flac';
+    const gotLossy = actualType === '128k' || actualType === '320k';
+    if (wantLossless && gotLossy && softFallbackRef) {
+      // 源声称支持无损但实际返回 MP3/AAC：记录为保底候选并让本轮真正无损源继续竞速
+      if (!softFallbackRef.hit || (softFallbackRef.hit.type === '128k' && actualType === '320k')) {
+        softFallbackRef.hit = hit;
+      }
+      throw new Error('quality_downgraded');
+    }
+    return hit;
   };
 
   const inflightUrlRaces = new Map();
@@ -223,14 +243,16 @@ function createLxManager(options) {
     if (!allSources.length) throw new Error('没有启用的自定义源');
     const exclude = new Set(Array.isArray(opts.excludeSourceIds) ? opts.excludeSourceIds : []);
     const excludeUrlSet = new Set(Array.isArray(opts.excludeUrls) ? opts.excludeUrls.filter(Boolean) : []);
-    const key = cacheKeyFor(info);
+    const normReqType = normalizeLxQuality(info?.type || '128k');
+    const normInfo = { ...info, type: normReqType };
+    const key = cacheKeyFor(normInfo);
     const canDedupe = Boolean(key && !opts.forceResolve && exclude.size === 0 && excludeUrlSet.size === 0);
     if (key && !canDedupe) {
       urlCache.delete(key);
     }
     if (canDedupe) {
       const cached = getCachedUrl(key);
-      if (cached && allSources.some(s => s.id === cached.sourceId)) return { ...cached, switched: false };
+      if (cached && cached.type === normReqType && allSources.some(s => s.id === cached.sourceId)) return { ...cached, switched: false };
       if (inflightUrlRaces.has(key)) return inflightUrlRaces.get(key);
     }
     const candidates = allSources.filter(s => !exclude.has(s.id));
@@ -240,48 +262,69 @@ function createLxManager(options) {
     const healthy = candidates.filter(s => !isSourceCoolingDown(s.id));
     const pool = healthy.length ? healthy : candidates;
 
-    const racePool = async (srcPool, reqInfo, timeoutMs) => {
-      const winner = await Promise.any(srcPool.map(src =>
-        requestFromSource(src, reqInfo, timeoutMs, expectedDurationMs, excludeUrlSet).catch(err => {
-          markSourceFail(src.id, err);
-          throw err;
-        })
-      ));
+    const finalizeHit = (winner) => {
       const switched = winner.sourceId !== activeId;
       if (switched) {
         try { store.setActive(winner.sourceId); } catch (_) {}
       }
       const out = { ...winner, switched };
-      putCachedUrl(key, out);
+      // 仅当实际交付音质与请求音质匹配时写入该音质缓存，杜绝 128k 降级流污染 flac/flac24bit 缓存键
+      if (out.type === normReqType) {
+        putCachedUrl(key, out);
+      }
       return out;
     };
 
+    const racePool = async (srcPool, reqInfo, timeoutMs, softFallbackRef) => {
+      const winner = await Promise.any(srcPool.map(src =>
+        requestFromSource(src, reqInfo, timeoutMs, expectedDurationMs, excludeUrlSet, softFallbackRef).catch(err => {
+          markSourceFail(src.id, err);
+          throw err;
+        })
+      ));
+      return finalizeHit(winner);
+    };
+
     const runRace = async () => {
-      // 音质阶梯自动降级（flac24bit -> flac -> 320k -> 128k），同时受总墙钟预算与取消令牌约束，
-      // 避免单首失效曲目挂死 30~90 秒或阻塞后续切歌。
       const isCancelled = typeof opts.isCancelled === 'function' ? opts.isCancelled : () => false;
       const totalBudgetMs = Math.max(2500, Number(opts.maxTotalMs) || 8500);
       const deadline = Date.now() + totalBudgetMs;
-      const qualityChain = buildQualityChain(info?.type || '128k');
+      const qualityChain = buildQualityChain(normReqType);
+      const softFallbackRef = { hit: null };
       for (let qi = 0; qi < qualityChain.length; qi++) {
         if (isCancelled()) throw new Error('cancelled');
         const remain = deadline - Date.now();
         if (remain < 700) break;
         const q = qualityChain[qi];
-        const reqInfo = { ...info, type: q };
+        // 若进入有损轮次且已有更优保底（如 320k），优先继续匹配或兜底
+        let roundMusicInfo = normInfo.musicInfo;
+        if (normInfo.source === 'kg' && roundMusicInfo) {
+          const tHash = (roundMusicInfo._types && roundMusicInfo._types[q] && roundMusicInfo._types[q].hash)
+            || (roundMusicInfo.hashes && roundMusicInfo.hashes[q])
+            || (q === '128k' ? (roundMusicInfo.hash || roundMusicInfo.id) : '');
+          if (tHash && tHash !== roundMusicInfo.hash) {
+            roundMusicInfo = { ...roundMusicInfo, type: q, hash: tHash, songmid: tHash };
+          } else {
+            roundMusicInfo = { ...roundMusicInfo, type: q };
+          }
+        }
+        const reqInfo = { ...normInfo, type: q, musicInfo: roundMusicInfo };
         const roundTimeout = Math.min(remain, qi === 0 ? 4500 : 3000);
         try {
-          return await racePool(pool, reqInfo, roundTimeout);
+          return await racePool(pool, reqInfo, roundTimeout, softFallbackRef);
         } catch (_) {
           if (isCancelled()) throw new Error('cancelled');
           const remain2 = deadline - Date.now();
           const fallbackPool = candidates.filter(s => !pool.includes(s));
           if (fallbackPool.length && remain2 >= 900) {
             try {
-              return await racePool(fallbackPool, reqInfo, Math.min(remain2, 2500));
+              return await racePool(fallbackPool, reqInfo, Math.min(remain2, 2500), softFallbackRef);
             } catch (_) {}
           }
         }
+      }
+      if (softFallbackRef.hit) {
+        return finalizeHit(softFallbackRef.hit);
       }
       throw new Error('当前歌曲暂无法获取完整音源');
     };

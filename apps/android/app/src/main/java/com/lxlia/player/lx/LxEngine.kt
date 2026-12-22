@@ -30,7 +30,13 @@ data class ResolvedSongMedia(
 class LxEngine(private val host: LxHost) {
     private val activationMutex = Mutex()
     private val urlCache = java.util.concurrent.ConcurrentHashMap<String, CachedUrlEntry>()
-    private data class CachedUrlEntry(val url: String, val sourceId: String, val sourceName: String, val at: Long)
+    private data class CachedUrlEntry(
+        val url: String,
+        val sourceId: String,
+        val sourceName: String,
+        val actualQuality: String,
+        val at: Long,
+    )
     private val urlCacheTtlMs = 90_000L
     @Volatile
     var lastWinnerSourceId: String = ""
@@ -55,7 +61,39 @@ class LxEngine(private val host: LxHost) {
     var onError: ((String) -> Unit)? = null
     var onPersist: (() -> Unit)? = null
     var onTrackAutoMatched: ((Song, Song) -> Unit)? = null
-    var onResolvedSourceChanged: ((String, String) -> Unit)? = null
+    var onResolvedSourceChanged: ((String, String, String, String) -> Unit)? = null
+
+    private fun entitlementTierForBucket(bucket: String): Int {
+        val b = com.lxlia.player.model.QualityCatalog.normalizeBucket(bucket)
+        if (b == "lx") return 3
+        if (b == "hw") {
+            val st = HuaweiMusicService.status()
+            if (!st.loggedIn) return 0
+            val m = st.membership ?: return 0
+            if (!m.isVip || (m.expireMs > 0L && m.expireMs <= System.currentTimeMillis())) return 0
+            return when {
+                m.isSuperDiamond || m.tier >= 3 -> 3
+                m.isSvip || m.tier >= 2 -> 2
+                m.isVip || m.tier >= 1 -> 1
+                else -> 0
+            }
+        }
+        val rec = PlatformAccountsService.status().accounts[b] ?: return 0
+        if (!com.lxlia.player.lx.PlatformAccountsService.isEntitledVip(rec)) return 0
+        return when {
+            rec.isSvip -> 2
+            rec.isVip -> 1
+            else -> 0
+        }
+    }
+
+    private fun effectivePrefsMap(qualityOverride: String = ""): Map<String, String> {
+        val ov = qualityOverride.trim()
+        return com.lxlia.player.model.QualityCatalog.BUCKETS.associateWith { b ->
+            val raw = ov.ifBlank { qualityPrefs[b] ?: quality }
+            com.lxlia.player.model.QualityCatalog.clampForTier(b, raw, entitlementTierForBucket(b), "128k")
+        }
+    }
 
     fun restore(sources: List<SyncSourcePayload>, activeId: String, quality: String, qualityPrefs: Map<String, String>? = null) {
         this.sources = sources
@@ -182,23 +220,63 @@ class LxEngine(private val host: LxHost) {
         preferCrossPlatform: Boolean = false,
         excludeUrls: List<String> = emptyList(),
         preferredBucket: String = "",
-    ): String = withContext(Dispatchers.IO) {
+        updateResolvedMeta: Boolean = !silent,
+    ): String = resolveUrlWithMeta(
+        song = song,
+        excludeSourceIds = excludeSourceIds,
+        raceAll = raceAll,
+        silent = silent,
+        forceResolve = forceResolve,
+        preferCrossPlatform = preferCrossPlatform,
+        excludeUrls = excludeUrls,
+        preferredBucket = preferredBucket,
+        updateResolvedMeta = updateResolvedMeta,
+    ).url
+
+    suspend fun resolveUrlWithMeta(
+        song: Song,
+        excludeSourceIds: List<String> = emptyList(),
+        raceAll: Boolean = false,
+        silent: Boolean = false,
+        forceResolve: Boolean = false,
+        preferCrossPlatform: Boolean = false,
+        excludeUrls: List<String> = emptyList(),
+        preferredBucket: String = "",
+        qualityOverride: String = "",
+        updateResolvedMeta: Boolean = !silent,
+    ): ResolvedPlaybackHit = withContext(Dispatchers.IO) {
         val hasAccount = PlatformAccountsService.hasAnyPlaybackAccount()
         if (sources.isEmpty() && !hasAccount) throw IllegalStateException("先在设置中启用一个音源或登录音乐平台账号")
         val songBucket = com.lxlia.player.model.QualityCatalog.normalizeBucket(song.source)
-        val effQuality = com.lxlia.player.model.QualityCatalog.qualityFor(qualityPrefs, songBucket, quality)
+        val effectivePrefs = effectivePrefsMap(qualityOverride)
+        val effQuality = effectivePrefs[songBucket] ?: com.lxlia.player.model.QualityCatalog.clampForTier(
+            songBucket,
+            qualityOverride.trim().ifBlank { quality },
+            entitlementTierForBucket(songBucket),
+            "128k",
+        )
         val prefsSig = com.lxlia.player.model.QualityCatalog.BUCKETS.joinToString(",") { b ->
-            "$b:${qualityPrefs[b] ?: quality}"
+            "$b:${effectivePrefs[b] ?: quality}"
         }
         val cacheKey = "${song.key}|$preferredBucket|$prefsSig"
         val now = System.currentTimeMillis()
-        if (!forceResolve && !preferCrossPlatform && excludeSourceIds.isEmpty() && excludeUrls.isEmpty() && !raceAll && preferredBucket.isEmpty()) {
+        if (!forceResolve && !preferCrossPlatform && excludeSourceIds.isEmpty() && excludeUrls.isEmpty() && !raceAll && preferredBucket.isEmpty() && qualityOverride.isBlank()) {
             val cached = urlCache[cacheKey]
             if (cached != null && now - cached.at < urlCacheTtlMs && cached.url.isNotEmpty()) {
-                lastWinnerSourceId = cached.sourceId
-                lastWinnerSourceName = cached.sourceName
-                withContext(Dispatchers.Main) { onResolvedSourceChanged?.invoke(cached.sourceId, cached.sourceName) }
-                return@withContext cached.url
+                if (updateResolvedMeta) {
+                    lastWinnerSourceId = cached.sourceId
+                    lastWinnerSourceName = cached.sourceName
+                    withContext(Dispatchers.Main) {
+                        onResolvedSourceChanged?.invoke(song.key, cached.sourceId, cached.sourceName, cached.actualQuality)
+                    }
+                }
+                return@withContext ResolvedPlaybackHit(
+                    url = cached.url,
+                    origin = if (cached.sourceId.startsWith("account:")) "account" else "lx",
+                    sourceId = cached.sourceId,
+                    sourceName = cached.sourceName,
+                    actualQuality = cached.actualQuality,
+                )
             }
         } else {
             urlCache.remove(cacheKey)
@@ -251,6 +329,7 @@ class LxEngine(private val host: LxHost) {
                     origin = "lx",
                     sourceId = obj.optString("sourceId", ""),
                     sourceName = obj.optString("sourceName", ""),
+                    actualQuality = obj.optString("type", ""),
                     switched = obj.optBoolean("switched", false),
                     matchedSong = obj.optJSONObject("matchedSong")?.let { Song.fromJson(it) },
                 )
@@ -266,20 +345,26 @@ class LxEngine(private val host: LxHost) {
                 forceResolve = forceResolve,
                 preferCrossPlatform = preferCrossPlatform,
                 accountVipPriority = accountSnap.settings.accountVipPriority,
-                accountResolver = PlatformAccountsService.createResolver(host, qualityPrefs),
+                accountResolver = PlatformAccountsService.createResolver(host, effectivePrefs),
                 lxResolver = lxResolver,
-                qualityPrefs = qualityPrefs,
+                qualityPrefs = effectivePrefs,
                 preferredBucket = preferredBucket,
+                preferredPlatform = accountSnap.settings.preferredPlayPlatform,
             )
             val url = hit.url
             val winnerId = hit.sourceId
             val winnerName = hit.sourceName
             val switched = hit.switched
             val matchedSong = hit.matchedSong
-            lastWinnerSourceId = winnerId
-            lastWinnerSourceName = winnerName
-            withContext(Dispatchers.Main) { onResolvedSourceChanged?.invoke(winnerId, winnerName) }
-            urlCache[cacheKey] = CachedUrlEntry(url, winnerId, winnerName, System.currentTimeMillis())
+            val resolvedActualQ = hit.actualQuality.ifBlank { effQuality }
+            if (updateResolvedMeta) {
+                lastWinnerSourceId = winnerId
+                lastWinnerSourceName = winnerName
+                withContext(Dispatchers.Main) {
+                    onResolvedSourceChanged?.invoke(song.key, winnerId, winnerName, resolvedActualQ)
+                }
+            }
+            urlCache[cacheKey] = CachedUrlEntry(url, winnerId, winnerName, resolvedActualQ, System.currentTimeMillis())
             if (urlCache.size > 80) {
                 val oldest = urlCache.entries.minByOrNull { it.value.at }?.key
                 if (oldest != null) urlCache.remove(oldest)
@@ -302,7 +387,7 @@ class LxEngine(private val host: LxHost) {
                     onMessage?.invoke("已自动切换至「$winnerName」")
                 }
             }
-            return@withContext url
+            return@withContext hit.copy(actualQuality = resolvedActualQ)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
@@ -313,8 +398,9 @@ class LxEngine(private val host: LxHost) {
     /** 静默预解析下一首播放地址并写入 90s 缓存，显著缩短切歌等待。 */
     suspend fun preResolveUrl(song: Song) {
         if (song.source == "local" || (sources.isEmpty() && !PlatformAccountsService.hasAnyPlaybackAccount())) return
+        val effectivePrefs = effectivePrefsMap()
         val prefsSig = com.lxlia.player.model.QualityCatalog.BUCKETS.joinToString(",") { b ->
-            "$b:${qualityPrefs[b] ?: quality}"
+            "$b:${effectivePrefs[b] ?: quality}"
         }
         val cacheKey = "${song.key}||$prefsSig"
         val cached = urlCache[cacheKey]

@@ -97,15 +97,47 @@ const __lxPreviewUrlRe = /(?:free_?trial|try_?listen|audition|shiting|preview_?(
 const __lxChromeUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const __lxQualityOrder = ['flac24bit', 'flac', '320k', '128k'];
 
+function __lxNormalizeQuality(requested) {
+  const v = String(requested || '128k').trim().toLowerCase();
+  if (v === 'flac24bit' || v === 'hires' || v === 'jymaster' || v === 'sky' || v === 'jyeffect' || v === 'master' || v === 'ultrahd' || v === 'uhd') return 'flac24bit';
+  if (v === 'flac' || v === 'lossless' || v === 'spatial') return 'flac';
+  if (v === '320k' || v === 'exhigh' || v === 'hq') return '320k';
+  return '128k';
+}
+
 function __lxBuildQualityChain(requested) {
-  const req = String(requested || '128k');
+  const req = __lxNormalizeQuality(requested);
   const idx = __lxQualityOrder.indexOf(req);
   if (idx >= 0) {
     const chain = __lxQualityOrder.slice(idx);
     if (req === '128k') chain.push('320k');
     return chain;
   }
-  return [req, '320k', '128k'];
+  return ['320k', '128k'];
+}
+
+function __lxInferActualQuality(reported, url, contentType, totalBytes, durationMs) {
+  const rep = __lxNormalizeQuality(reported);
+  const u = String(url || '').trim().toLowerCase();
+  const pathPart = u.split('?')[0].split('#')[0];
+  const ct = String(contentType || '').trim().toLowerCase();
+  const bytes = Number(totalBytes) || 0;
+  const dur = Number(durationMs) || 0;
+  const kbps = (bytes > 0 && dur >= 15000) ? Math.round((bytes * 8) / dur) : 0;
+  const isLosslessExt = /\.(flac|wav|alac|ape|aiff)$/.test(pathPart) || ct.includes('audio/flac') || ct.includes('audio/x-flac') || ct.includes('audio/wav');
+  const isLossyExt = /\.(mp3|m4a|aac|ogg|opus|wma)$/.test(pathPart) || ct.includes('audio/mpeg') || ct.includes('audio/mp3') || ct.includes('audio/aac') || ct.includes('audio/mp4') || ct.includes('audio/ogg');
+  if (isLossyExt || (!isLosslessExt && kbps >= 20 && kbps < 450)) {
+    if (kbps >= 230) return '320k';
+    if (kbps > 0 && kbps < 230) return '128k';
+    if (/320k|m800|[-_]320[-_]|hq\b|exhigh/.test(u) || rep === '320k') return '320k';
+    return '128k';
+  }
+  if (isLosslessExt || kbps >= 500) {
+    if (rep === '128k' || rep === '320k') return kbps >= 1450 ? 'flac24bit' : 'flac';
+    if (rep === 'flac24bit' && kbps > 0 && kbps < 1050) return 'flac';
+    return rep;
+  }
+  return rep;
 }
 
 function __lxFormatInterval(interval, durationMs) {
@@ -126,7 +158,7 @@ function __lxMarkOk(sourceId) {
 }
 function __lxMarkFail(sourceId, err) {
   const msg = String((err && err.message) || err || '');
-  if (msg === 'unsupported_platform' || msg === 'preview_30s' || msg === 'excluded_url' || msg === 'wrong_version' || msg === 'init_timeout') return;
+  if (msg === 'unsupported_platform' || msg === 'unsupported_quality' || msg === 'quality_downgraded' || msg === 'preview_30s' || msg === 'excluded_url' || msg === 'wrong_version' || msg === 'init_timeout') return;
   const prev = __lxSourceHealth[sourceId] || { failCount: 0, lastFailAt: 0, lastOkAt: 0 };
   __lxSourceHealth[sourceId] = { failCount: prev.failCount + 1, lastFailAt: Date.now(), lastOkAt: prev.lastOkAt };
 }
@@ -249,19 +281,20 @@ function __lxProbePlayableUrl(url, expectedDurationMs, excludeUrlSet, songName) 
     });
   };
   return doProbe('GET', { Range: 'bytes=0-1', 'User-Agent': __lxChromeUa }).then(function (response) {
-    if (!response) return url;
+    if (!response) return { url: url, contentType: '', totalBytes: 0 };
     const code = Number(response.statusCode) || 0;
     if (code === 403 || code === 405 || code === 416) {
       return doProbe('HEAD', { 'User-Agent': __lxChromeUa }).then(function (headResp) {
-        if (!headResp) return url;
+        if (!headResp) return { url: url, contentType: '', totalBytes: 0 };
         const hCode = Number(headResp.statusCode) || 0;
-        if (hCode === 403 || hCode === 405) return url;
+        if (hCode === 403 || hCode === 405) return { url: url, contentType: '', totalBytes: 0 };
         return headResp;
       });
     }
     return response;
   }).then(function (response) {
-    if (!response || typeof response === 'string') return url;
+    if (!response) return { url: url, contentType: '', totalBytes: 0 };
+    if (response.url && response.statusCode === undefined) return response;
     const code = Number(response.statusCode) || 0;
     if (code >= 400) throw new Error('http_' + code);
     const headers = response.headers || {};
@@ -297,32 +330,34 @@ function __lxProbePlayableUrl(url, expectedDurationMs, excludeUrlSet, songName) 
       const minExpected = Math.min(1450000, Math.floor((durMs / 1000) * bytesPerSec));
       if (totalBytes < minExpected) throw new Error('preview_30s');
     }
-    return url;
+    return { url: url, contentType: ct, totalBytes: totalBytes };
   });
 }
 
 function __lxBuildSongPayload(song, quality, declaredSources) {
   const src = String(song.source || 'wy');
   const declared = declaredSources && declaredSources[src];
-  let type = String(quality || '128k');
+  const type = __lxNormalizeQuality(quality);
   if (declared && Array.isArray(declared.qualitys) && declared.qualitys.length && !declared.qualitys.includes(type)) {
-    const chain = __lxBuildQualityChain(type);
-    const matched = chain.find(function (q) { return declared.qualitys.includes(q); });
-    type = matched || declared.qualitys[0];
+    throw new Error('unsupported_quality');
   }
   const typesMap = Object.assign({}, song._types || {});
   const hashes = song.hashes || {};
   Object.keys(hashes).forEach(function (q) {
     if (hashes[q] && !typesMap[q]) typesMap[q] = { hash: hashes[q] };
   });
+  if (song.hash && !typesMap['128k']) {
+    typesMap['128k'] = { hash: song.hash };
+  }
   if (song.hash && !typesMap[type]) {
     typesMap[type] = { hash: song.hash };
   }
+  const selectedHash = hashes[type] || (typesMap[type] && typesMap[type].hash) || song.hash || hashes['320k'] || hashes['128k'] || song.id;
   const musicInfo = {
     id: song.id,
     songId: song.songId || song.id,
-    songmid: song.songmid || song.id,
-    hash: hashes[type] || song.hash || hashes['320k'] || hashes['128k'] || song.id,
+    songmid: src === 'kg' ? selectedHash : (song.songmid || song.id),
+    hash: selectedHash,
     strMediaMid: song.strMediaMid || song.songmid || song.id,
     name: song.name || '',
     singer: song.singer || '',
@@ -343,6 +378,7 @@ function __lxRaceOnce(sources, activeId, song, quality, excludeSet, raceAll, exc
   if (!candidates.length) return Promise.reject(new Error('no_sources'));
   const deadline = Date.now() + Math.max(2500, Number(maxTotalMs) || 8500);
   const expectedDurationMs = Number(song.durationMs) || 0;
+  const softFallback = { hit: null };
   const trySource = function (src, targetQuality, timeoutMs) {
     return __lxInitPooledSource(src).then(function (entry) {
       if (!entry.handler) throw new Error('no_handler');
@@ -354,9 +390,19 @@ function __lxRaceOnce(sources, activeId, song, quality, excludeSet, raceAll, exc
       return __lxWithTimeout(entry.handler({ source: req.source, action: 'musicUrl', info: req.info }), timeoutMs, 'request_timeout')
         .then(function (url) {
           if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new Error('invalid_url');
-          return __lxProbePlayableUrl(url, expectedDurationMs, excludeUrlSet, song && song.name).then(function (okUrl) {
+          return __lxProbePlayableUrl(url, expectedDurationMs, excludeUrlSet, song && song.name).then(function (probe) {
+            const actualType = __lxInferActualQuality(req.type, probe.url, probe.contentType, probe.totalBytes, expectedDurationMs);
             __lxMarkOk(src.id);
-            return { url: okUrl, sourceId: src.id, sourceName: src.name || src.id, type: req.type, switched: src.id !== activeId };
+            const hit = { url: probe.url, sourceId: src.id, sourceName: src.name || src.id, type: actualType, switched: src.id !== activeId };
+            const wantLossless = req.type === 'flac24bit' || req.type === 'flac';
+            const gotLossy = actualType === '128k' || actualType === '320k';
+            if (wantLossless && gotLossy) {
+              if (!softFallback.hit || (softFallback.hit.type === '128k' && actualType === '320k')) {
+                softFallback.hit = hit;
+              }
+              throw new Error('quality_downgraded');
+            }
+            return hit;
           });
         });
     }).catch(function (err) {
@@ -396,7 +442,10 @@ function __lxRaceOnce(sources, activeId, song, quality, excludeSet, raceAll, exc
       });
     });
   });
-  return attemptChain;
+  return attemptChain.catch(function (err) {
+    if (softFallback.hit) return softFallback.hit;
+    throw err;
+  });
 }
 
 const __lxUrlCache = new Map();
@@ -412,7 +461,7 @@ window.__lxCatalogue = function (id, operation, params) {
     const sources = Array.isArray(params && params.sources) ? params.sources : [];
     const activeId = String((params && params.activeId) || '');
     const song = (params && params.song) || {};
-    const quality = String((params && params.quality) || '128k');
+    const quality = __lxNormalizeQuality((params && params.quality) || '128k');
     const excludeSet = new Set(Array.isArray(params && params.excludeSourceIds) ? params.excludeSourceIds : []);
     const excludeUrlSet = new Set(Array.isArray(params && params.excludeUrls) ? params.excludeUrls.filter(Boolean) : []);
     const raceAll = !!(params && params.raceAll);
@@ -426,7 +475,7 @@ window.__lxCatalogue = function (id, operation, params) {
     if (canDedupe) {
       const hitCache = __lxUrlCache.get(cacheKey);
       if (hitCache) {
-        if (Date.now() < hitCache.expiresAt && sources.some(function (s) { return s && s.id === hitCache.data.sourceId; })) {
+        if (Date.now() < hitCache.expiresAt && hitCache.data && hitCache.data.type === quality && sources.some(function (s) { return s && s.id === hitCache.data.sourceId; })) {
           window.__lxNative.onResult(id, JSON.stringify({ ok: true, data: Object.assign({}, hitCache.data, { switched: false }) }));
           return;
         }
@@ -512,7 +561,7 @@ window.__lxCatalogue = function (id, operation, params) {
     }
     flow
       .then(function (data) {
-        if (cacheKey && data && data.url) {
+        if (cacheKey && data && data.url && data.type === quality) {
           __lxUrlCache.set(cacheKey, { data: data, expiresAt: Date.now() + 90000 });
           if (__lxUrlCache.size > 80) __lxUrlCache.delete(__lxUrlCache.keys().next().value);
         }

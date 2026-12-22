@@ -37,6 +37,9 @@ fun AppViewModel.onHostReady() {
         sources = engine.sources
         consumeSharedPlaylist()
         restorePlaybackIfReady()
+        if (soundfieldState.mode == "slave" && selected != null && lyrics.isEmpty()) {
+            selected?.let { loadLyricsFor(it) }
+        }
         hydrateLibraryPlaylistCovers()
         refreshHomeFeed()
     }
@@ -66,11 +69,16 @@ internal fun AppViewModel.consumeSharedPlaylist() {
 
 fun AppViewModel.onForeground() {
     foreground = true
+    checkHuaweiSpatialRoute()
     if (com.lxlia.player.audio.PlaybackController.current != null) {
         syncPlaybackState()
     }
     com.lxlia.player.audio.DesktopLyricsOverlay.updateAppVisibility(foreground = true, showPlayer = showPlayer)
-    lanDiscoveryRestart()
+    if (systemHandoff) {
+        handoffNoticeBlocked = !handoffNotice.available()
+        refreshLanHandoffCandidate()
+    }
+    if (!systemHandoff || handoffCandidates.none { lanDiscovery?.recentPeer(it.id) != null }) lanDiscoveryRestart()
     maybeRefreshHomeOnResumeOrTab()
 }
 
@@ -334,8 +342,12 @@ fun AppViewModel.onBackPress(): Boolean {
     val now = System.currentTimeMillis()
     if (now < backGuardUntil) return true
     fun consume(): Boolean {
-        backGuardUntil = now + 1500
+        backGuardUntil = now + 250
         return true
+    }
+    if (soundfieldState.pendingInvite != null) {
+        respondSoundfieldInvite(false)
+        return consume()
     }
     if (librarySearchOpen) {
         librarySearchOpen = false
@@ -439,6 +451,14 @@ fun AppViewModel.onBackPress(): Boolean {
     }
     if (commentsOpen) {
         commentsOpen = false
+        return consume()
+    }
+    if (roamIpodMode) {
+        if (roamIpodLocked) {
+            return consume()
+        }
+        roamIpodMode = false
+        roamIpodLocked = false
         return consume()
     }
     if (showPlayer) {
@@ -881,7 +901,17 @@ fun AppViewModel.setLanAutoSync(value: Boolean) {
 
 fun AppViewModel.setLanHandoffEnabled(value: Boolean) {
     lanHandoffEnabled = value
+    handoffPicking = false
     if (!value && islandPreviewActive) islandPreviewActive = false
+    save()
+    refreshLanHandoffCandidate()
+}
+
+fun AppViewModel.selectHandoffPresentation(system: Boolean) {
+    systemHandoff = system
+    handoffPicking = false
+    islandPreviewActive = false
+    handoffNoticeBlocked = system && !handoffNotice.available()
     save()
     refreshLanHandoffCandidate()
 }
@@ -1093,6 +1123,9 @@ private fun handoffDismissToken(pb: LanPlaybackSummary): String =
 
 fun AppViewModel.refreshLanHandoffCandidate() {
     if (!lanHandoffEnabled || soundfieldState.mode == "master" || soundfieldState.mode == "slave") {
+        handoffCandidates = emptyList()
+        handoffPicking = false
+        handoffNotice.clear()
         lanHandoffPeers = emptyList()
         return
     }
@@ -1111,8 +1144,11 @@ fun AppViewModel.refreshLanHandoffCandidate() {
         candidates.add(dev)
     }
     handoffDismissed.keys.retainAll(onlineIds)
+    handoffCandidates = candidates
     if (candidates.isEmpty()) {
-        lanHandoffPeers = if (islandPreviewActive) listOf(buildIslandPreviewPeer()) else emptyList()
+        handoffPicking = false
+        handoffNotice.clear()
+        lanHandoffPeers = if (!systemHandoff && islandPreviewActive) listOf(buildIslandPreviewPeer()) else emptyList()
         return
     }
     candidates.sortWith(
@@ -1120,10 +1156,39 @@ fun AppViewModel.refreshLanHandoffCandidate() {
             .thenByDescending { it.playback?.rev ?: 0L }
             .thenBy { it.id },
     )
-    lanHandoffPeers = candidates
+    if (!systemHandoff || handoffNoticeBlocked || handoffPicking) {
+        handoffNoticeFallback()
+    } else {
+        lanHandoffPeers = emptyList()
+        handoffNotice.show(candidates)
+    }
+}
+
+internal fun AppViewModel.handoffNoticeFallback() {
+    handoffNotice.clear()
+    lanHandoffPeers = handoffCandidates
+}
+
+internal fun AppViewModel.openHandoffNotice(ticket: String?) {
+    if (!systemHandoff || !lanHandoffEnabled || !handoffNotice.matches(ticket, handoffCandidates)) {
+        notify("接续提示已过期，请查看当前在线设备")
+        return
+    }
+    val fresh = handoffCandidates.mapNotNull { lanDiscovery?.recentPeer(it.id) }
+    if (handoffNoticeKey(fresh) != handoffNoticeKey(handoffCandidates)) {
+        handoffNotice.clear()
+        notify("设备已离线或播放内容已变化")
+        return
+    }
+    handoffNotice.clear()
+    if (fresh.size > 1) {
+        handoffPicking = true
+        lanHandoffPeers = fresh
+    } else acceptLanHandoff(fresh.single(), requireClaim = true)
 }
 
 fun AppViewModel.dismissLanHandoff(peers: List<LanDevice>) {
+    handoffPicking = false
     var previewDismissed = false
     for (peer in peers) {
         if (peer.id == "__island_preview__") {
@@ -1139,7 +1204,8 @@ fun AppViewModel.dismissLanHandoff(peers: List<LanDevice>) {
     refreshLanHandoffCandidate()
 }
 
-fun AppViewModel.acceptLanHandoff(peer: LanDevice) {
+fun AppViewModel.acceptLanHandoff(peer: LanDevice, requireClaim: Boolean = handoffPicking) {
+    handoffPicking = false
     if (peer.id == "__island_preview__") {
         islandPreviewActive = false
         refreshLanHandoffCandidate()
@@ -1147,6 +1213,12 @@ fun AppViewModel.acceptLanHandoff(peer: LanDevice) {
         return
     }
     val pb = peer.playback ?: return
+    if (requireClaim && sources.isEmpty() && !com.lxlia.player.lx.PlatformAccountsService.hasAnyPlaybackAccount()
+        && downloads.offline(pb.toSong()).isEmpty() && localMusic.pathFor(pb.toSong()).isEmpty()) {
+        dismissLanHandoff(listOf(peer))
+        notify("本机没有可用音源，请先登录音乐平台或添加音源")
+        return
+    }
     // 立即抑制对端暂停过渡期与暂停后的同曲回显，防止灵动岛重复弹出。
     handoffClaimedGuard["${peer.id}|${pb.songKey}"] = System.currentTimeMillis() + 5000L
     handoffDismissed[peer.id] = "${pb.songKey}|0"
@@ -1155,10 +1227,17 @@ fun AppViewModel.acceptLanHandoff(peer: LanDevice) {
     viewModelScope.launch {
         val claimed = withContext(Dispatchers.IO) {
             val res = LanSyncClient.claimHandoff(peer, deviceId, deviceName, pb.songKey)
-            if (res == null && peer.address.isNotEmpty()) {
+            if (!requireClaim && res == null && peer.address.isNotEmpty()) {
                 lanDiscovery?.sendUdpHandoffClaim(peer.address, peer.id, pb.songKey)
             }
             res
+        }
+        if (requireClaim && (claimed?.accepted != true || claimed.song == null)) {
+            handoffClaimedGuard.remove("${peer.id}|${pb.songKey}")
+            handoffDismissed.remove(peer.id)
+            refreshLanHandoffCandidate()
+            notify("接续未完成，请确认对方设备仍在播放")
+            return@launch
         }
         val targetSong = claimed?.song?.takeIf { it.id.isNotEmpty() } ?: fallbackSong
         val targetQueue = claimed?.queue?.takeIf { it.isNotEmpty() } ?: listOf(targetSong)

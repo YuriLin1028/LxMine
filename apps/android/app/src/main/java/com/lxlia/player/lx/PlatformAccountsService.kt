@@ -72,6 +72,9 @@ data class PlatformAccountsSettings(
     val accountVipPriority: Boolean = true,
     val mergeFavorites: Boolean = false,
     val mergeRecent: Boolean = false,
+    val scrobbleEnabled: Boolean = true,
+    val mergeDuplicateSongs: Boolean = true,
+    val preferredPlayPlatform: String = "",
 )
 
 data class PlatformAccountsSnapshot(
@@ -112,7 +115,9 @@ object PlatformAccountsService {
     private const val CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     private const val EAPI_KEY = "e82ckenh8dichen8"
     private const val KUGOU_H5_SALT = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
+    private const val KUGOU_ANDROID_SALT = "OIlwieks28dk2k092lksi2UIkp"
     private const val KUGOU_SIGN_KEY_SALT = "57ae12eb6890223e355ccfcb74edf70d"
+    private const val KUGOU_GATEWAY_UA = "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
     private val PREVIEW_URL_RE = Regex("(?:free_?trial|try_?listen|audition|shiting|/yp/p_\\d+_\\d+/|preview_?(?:30|45|60)|(?:30|45|60)s_?trial|trial_?play|/trial/|[?&](?:free|try|trial|preview)=1(?:&|$))", RegexOption.IGNORE_CASE)
 
     private var storeFile: File? = null
@@ -124,6 +129,11 @@ object PlatformAccountsService {
     private val cachedFavorites = ConcurrentHashMap<String, List<Song>>()
     private val cachedRecent = ConcurrentHashMap<String, List<Song>>()
     private val urlCache = ConcurrentHashMap<String, Pair<ResolvedPlaybackHit, Long>>()
+    private val qqMediaMidCache = ConcurrentHashMap<String, String>()
+    private val kugouFileIdByHash = ConcurrentHashMap<String, String>()
+    @Volatile private var kugouFavListId: String = ""
+    @Volatile private var kugouFavListUid: String = ""
+    @Volatile private var kugouDfidCache: String = ""
     @Volatile private var kwHmKey: String = ""
     @Volatile private var kwHmVal: String = ""
 
@@ -175,7 +185,15 @@ object PlatformAccountsService {
         val now = System.currentTimeMillis()
         for (p in PLATFORMS) {
             val rec = records[p] ?: PlatformAccountRecord(p, LABELS[p] ?: p)
-            snapMap[p] = rec.copy(hasCookie = cookies[p].orEmpty().isNotBlank())
+            val expired = rec.expiresAt > 0L && rec.expiresAt <= now
+            val valid = rec.loggedIn && rec.membershipVerified && rec.isVip && !expired
+            val stale = rec.loggedIn && !valid && (rec.isVip || rec.isSvip)
+            snapMap[p] = rec.copy(
+                hasCookie = cookies[p].orEmpty().isNotBlank(),
+                isVip = valid, isSvip = valid && rec.isSvip,
+                vipLevel = if (valid) rec.vipLevel else "none",
+                vipLabel = if (!stale) rec.vipLabel else if (expired) "会员已过期" else "会员待核实",
+            )
         }
         val vipList = PLATFORMS.filter { isEntitledVip(records[it], now) }
         val anyPlayback = PLATFORMS.any { p ->
@@ -236,11 +254,18 @@ object PlatformAccountsService {
         accountVipPriority: Boolean? = null,
         mergeFavorites: Boolean? = null,
         mergeRecent: Boolean? = null,
+        scrobbleEnabled: Boolean? = null,
+        mergeDuplicateSongs: Boolean? = null,
+        preferredPlayPlatform: String? = null,
     ): PlatformAccountsSnapshot {
+        val normPref = preferredPlayPlatform?.let { PlaybackRacer.normalizeAccountPlatform(it) }
         settings = settings.copy(
             accountVipPriority = accountVipPriority ?: settings.accountVipPriority,
             mergeFavorites = mergeFavorites ?: settings.mergeFavorites,
             mergeRecent = mergeRecent ?: settings.mergeRecent,
+            scrobbleEnabled = scrobbleEnabled ?: settings.scrobbleEnabled,
+            mergeDuplicateSongs = mergeDuplicateSongs ?: settings.mergeDuplicateSongs,
+            preferredPlayPlatform = normPref ?: settings.preferredPlayPlatform,
         )
         saveToDisk()
         return status()
@@ -299,11 +324,183 @@ object PlatformAccountsService {
     fun qqMusicKeyFromCookies(map: Map<String, String>): String =
         (map["qm_keyst"] ?: map["qqmusic_key"] ?: map["p_skey"] ?: map["skey"] ?: "").trim()
 
-    fun kugouUserIdFromCookies(map: Map<String, String>): String =
-        (map["userid"] ?: map["KugooID"] ?: map["kugoo_id"] ?: "").replace(Regex("\\D"), "")
+    fun parseKuGooCompound(raw: String?): Map<String, String> {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        text.split('&').forEach { part ->
+            val idx = part.indexOf('=')
+            if (idx <= 0) return@forEach
+            val k = part.substring(0, idx).trim()
+            val v = part.substring(idx + 1).trim()
+            if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
+        }
+        return out
+    }
 
-    fun kugouTokenFromCookies(map: Map<String, String>): String =
-        (map["token"] ?: map["t"] ?: "").trim()
+    fun decodeKugouDisplayText(raw: String?): String {
+        var text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return ""
+        text = Regex("%u([0-9a-fA-F]{4})").replace(text) { m ->
+            val code = m.groupValues[1].toIntOrNull(16) ?: return@replace m.value
+            code.toChar().toString()
+        }
+        return runCatching { java.net.URLDecoder.decode(text, "UTF-8") }.getOrDefault(text).trim()
+    }
+
+    fun kugouUserIdFromCookies(map: Map<String, String>): String {
+        val kugoo = parseKuGooCompound(map["KuGoo"] ?: map["kugou"] ?: map["Kugou"])
+        val raw = map["userid"] ?: map["UserId"] ?: map["KugooID"] ?: map["kugouID"] ?: map["kugoo_id"]
+            ?: kugoo["KugooID"] ?: kugoo["kugouID"] ?: kugoo["userid"] ?: kugoo["uid"] ?: ""
+        val digits = raw.replace(Regex("\\D"), "")
+        return if (digits == "0") "" else digits
+    }
+
+    fun kugouTokenFromCookies(map: Map<String, String>): String {
+        val kugoo = parseKuGooCompound(map["KuGoo"] ?: map["kugou"] ?: map["Kugou"])
+        return (map["token"] ?: map["Token"] ?: map["t"] ?: map["T"] ?: kugoo["t"] ?: kugoo["token"] ?: "").trim()
+    }
+
+    private fun kugouMidFromCookies(map: Map<String, String>, uid: String): String =
+        (map["kg_mid"] ?: map["KG_MID"] ?: map["KUGOU_API_MID"] ?: map["mid"]).orEmpty().trim()
+            .ifBlank { md5Hex("lxmine-kugou:${uid.ifBlank { "guest" }}") }
+
+    private fun ensureKugouDfid(map: Map<String, String>, mid: String, cookie: String): String {
+        val existing = (map["kg_dfid"] ?: map["KG_DFID"] ?: map["dfid"] ?: map["DFID"]).orEmpty().trim()
+        if (existing.isNotEmpty() && existing != "-") return existing
+        if (kugouDfidCache.isNotEmpty() && kugouDfidCache != "-") return kugouDfidCache
+        val registered = runCatching {
+            val nowMs = System.currentTimeMillis()
+            val bodyObj = JSONObject().put("mid", mid).put("uuid", mid).put("appid", "1014").put("userid", "0")
+            val payloadB64 = android.util.Base64.encodeToString(bodyObj.toString().toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+            val params = sortedMapOf(
+                "appid" to "1014",
+                "clienttime" to (nowMs / 1000L).toString(),
+                "clientver" to "20000",
+                "dfid" to "-",
+                "mid" to mid,
+                "platid" to "4",
+                "srcappid" to "2919",
+                "userid" to "0",
+                "uuid" to mid,
+            )
+            val sig = md5Hex(KUGOU_H5_SALT + params.entries.joinToString("") { "${it.key}=${it.value}" } + payloadB64 + KUGOU_H5_SALT)
+            val qs = params.entries.joinToString("&") { "${it.key}=${URLEncoder.encode(it.value, "UTF-8")}" } + "&signature=$sig"
+            val req = Request.Builder()
+                .url("https://userservice.kugou.com/risk/v1/r_register_dev?$qs")
+                .header("User-Agent", CHROME_UA)
+                .header("Referer", "https://www.kugou.com/")
+                .header("Cookie", cookie)
+                .post(payloadB64.toRequestBody("text/plain; charset=utf-8".toMediaType()))
+                .build()
+            Http.client.newCall(req).execute().use { resp ->
+                JSONObject(resp.body?.string().orEmpty()).optJSONObject("data")?.optString("dfid", "").orEmpty().trim()
+            }
+        }.getOrDefault("")
+        if (registered.isNotEmpty() && registered != "-") {
+            kugouDfidCache = registered
+            return registered
+        }
+        return "-"
+    }
+
+    private fun parseKugouListId(raw: String): String {
+        val id = raw.trim()
+        if (id.isEmpty()) return ""
+        if (id.matches(Regex("^\\d+$"))) return id
+        val m = Regex("collection_\\d+_\\d+_(\\d+)_\\d+").find(id)
+        return m?.groupValues?.get(1) ?: id
+    }
+
+    private fun kugouH5GatewayPost(
+        path: String,
+        cookie: String,
+        bodyObj: JSONObject,
+        extraParams: Map<String, String> = emptyMap(),
+        router: String = "cloudlist.service.kugou.com",
+    ): JSONObject {
+        val map = parseCookies(cookie)
+        val uid = kugouUserIdFromCookies(map)
+        val token = kugouTokenFromCookies(map)
+        val mid = kugouMidFromCookies(map, uid)
+        val dfid = ensureKugouDfid(map, mid, cookie)
+        val nowMs = System.currentTimeMillis()
+        val params = sortedMapOf(
+            "appid" to "1014",
+            "clienttime" to nowMs.toString(),
+            "clientver" to "20000",
+            "dfid" to dfid,
+            "mid" to mid,
+            "srcappid" to "2919",
+            "token" to token,
+            "userid" to (uid.ifBlank { "0" }),
+            "uuid" to nowMs.toString(),
+        )
+        extraParams.forEach { (k, v) -> params[k] = v }
+        val bodyText = bodyObj.toString()
+        val sig = md5Hex(KUGOU_H5_SALT + params.entries.joinToString("") { "${it.key}=${it.value}" } + bodyText + KUGOU_H5_SALT)
+        val qs = params.entries.joinToString("&") { "${it.key}=${URLEncoder.encode(it.value, "UTF-8")}" } + "&signature=$sig"
+        val rb = Request.Builder()
+            .url("https://gateway.kugou.com$path?$qs")
+            .header("User-Agent", CHROME_UA)
+            .header("Referer", "https://www.kugou.com/")
+            .header("Cookie", cookie)
+            .post(bodyText.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        if (router.isNotBlank()) rb.header("x-router", router)
+        Http.client.newCall(rb.build()).execute().use { resp ->
+            return runCatching { JSONObject(resp.body?.string().orEmpty()) }.getOrDefault(JSONObject())
+        }
+    }
+
+    fun clearPlatformWebSession(platform: String) {
+        val p = platform.lowercase(Locale.ROOT)
+        val domains = when (p) {
+            "hw" -> return
+            "tx" -> listOf(
+                "https://y.qq.com", "https://u.y.qq.com", "https://c.y.qq.com", "https://qq.com",
+                "https://ptlogin2.qq.com", "https://ssl.ptlogin2.qq.com", "https://xui.ptlogin2.qq.com",
+                "https://graph.qq.com", "https://open.weixin.qq.com", "https://weixin.qq.com",
+            )
+            "wy" -> listOf(
+                "https://music.163.com", "https://interface.music.163.com", "https://interface3.music.163.com",
+                "https://163.com", "https://reg.163.com",
+            )
+            "kg" -> listOf(
+                "https://www.kugou.com", "https://m.kugou.com", "https://vip.kugou.com",
+                "https://login.kugou.com", "https://user.kugou.com", "https://kugou.com",
+                "https://graph.qq.com", "https://ptlogin2.qq.com", "https://open.weixin.qq.com",
+            )
+            "kw" -> listOf(
+                "https://www.kuwo.cn", "https://m.kuwo.cn", "https://nplserver.kuwo.cn", "https://kuwo.cn",
+                "https://graph.qq.com", "https://ptlogin2.qq.com", "https://open.weixin.qq.com",
+            )
+            else -> emptyList()
+        }
+        runCatching {
+            val cm = android.webkit.CookieManager.getInstance()
+            for (url in domains) {
+                val raw = cm.getCookie(url).orEmpty()
+                val host = runCatching { java.net.URL(url).host }.getOrDefault("")
+                val rootDom = host.split('.').takeLast(2).joinToString(".")
+                for (part in raw.split(';')) {
+                    val name = part.substringBefore('=').trim()
+                    if (name.isEmpty()) continue
+                    cm.setCookie(url, "$name=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
+                    if (host.isNotEmpty()) {
+                        cm.setCookie(url, "$name=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Domain=$host; Path=/")
+                    }
+                    if (rootDom.isNotEmpty() && rootDom != host) {
+                        cm.setCookie(url, "$name=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Domain=.$rootDom; Path=/")
+                    }
+                }
+            }
+            cm.removeSessionCookies(null)
+            cm.flush()
+        }
+        runCatching {
+            android.webkit.WebStorage.getInstance().deleteAllData()
+        }
+    }
 
     fun kuwoUserIdFromCookies(map: Map<String, String>): String =
         (map["userid"] ?: map["uid"] ?: map["userId"] ?: map["KW_UID"] ?: "").replace(Regex("\\D"), "")
@@ -337,7 +534,26 @@ object PlatformAccountsService {
 
     private fun neteaseEapiPost(apiPath: String, payload: JSONObject, cookie: String = ""): Pair<JSONObject, List<String>> {
         val url = "https://interface3.music.163.com${apiPath.replaceFirst("/api/", "/eapi/")}"
-        val paramsHex = eapiEncrypt(apiPath, payload)
+        val cookieMap = parseCookies(cookie)
+        val wrapped = JSONObject(payload.toString())
+        if (!wrapped.has("header")) {
+            val nowMs = System.currentTimeMillis()
+            val headerObj = JSONObject()
+                .put("osver", "Microsoft-Windows-10-Professional-build-22631-64bit")
+                .put("deviceId", cookieMap["sdeviceid"] ?: cookieMap["NMTID"] ?: "lxmine_android_pc_01")
+                .put("os", "pc")
+                .put("appver", "8.10.90")
+                .put("versioncode", "140")
+                .put("mobilename", "")
+                .put("buildver", (nowMs / 1000L).toString())
+                .put("resolution", "1920x1080")
+                .put("__csrf", cookieMap["__csrf"].orEmpty())
+                .put("channel", "netease")
+                .put("requestId", "${nowMs}_${(1000..9999).random()}")
+            cookieMap["MUSIC_U"]?.takeIf { it.isNotBlank() }?.let { headerObj.put("MUSIC_U", it) }
+            wrapped.put("header", headerObj.toString())
+        }
+        val paramsHex = eapiEncrypt(apiPath, wrapped)
         val cookieHeader = buildString {
             append("os=pc; appver=8.10.90")
             if (cookie.isNotBlank()) {
@@ -424,6 +640,12 @@ object PlatformAccountsService {
         cachedFavorites.remove(p)
         cachedRecent.remove(p)
         urlCache.clear()
+        if (p == "kg") {
+            kugouFavListId = ""
+            kugouFavListUid = ""
+            kugouFileIdByHash.clear()
+        }
+        clearPlatformWebSession(p)
         saveToDisk()
         return status()
     }
@@ -452,6 +674,7 @@ object PlatformAccountsService {
             prev.copy(lastError = e.message?.take(140) ?: "刷新失败")
         }
         records[p] = next
+        urlCache.clear()
         saveToDisk()
         next
     }
@@ -463,9 +686,11 @@ object PlatformAccountsService {
             if (pkg == null) return false to 0L
             val exp = pkg.optLong("expireTime", 0L).takeIf { it > 0L } ?: pkg.optLong("expire_time", 0L)
             if (exp in 1L..now) return false to exp
-            val lvl = pkg.optInt("vipLevel", 0).takeIf { it > 0 } ?: pkg.optInt("vipCode", 0)
-            val active = lvl > 0 || exp > now
-            return active to (if (active) exp else 0L)
+            if (exp > now) return true to exp
+            // 网易云普通账号也会返回静态 vipCode (100/220) + expireTime=0，绝不可凭 vipCode 误判为 VIP/SVIP
+            val rights = pkg.optBoolean("rights", false) || pkg.optBoolean("isRights", false)
+            val lvl = pkg.optInt("vipLevel", 0).takeIf { it > 0 } ?: pkg.optInt("vip_level", 0)
+            return (rights && lvl > 0) to 0L
         }
         val redplus = activePkg(vipData?.optJSONObject("redplus") ?: vipData?.optJSONObject("redPlus"))
         val assoc = activePkg(vipData?.optJSONObject("associator"))
@@ -493,7 +718,7 @@ object PlatformAccountsService {
             isSvip = isSvip,
             expiresAt = exp,
             membershipKnown = true,
-            membershipVerified = hasVipData || (profile?.optLong("userId", 0L) ?: 0L) > 0L,
+            membershipVerified = hasVipData,
             vipLabel = label,
         )
     }
@@ -566,25 +791,26 @@ object PlatformAccountsService {
             parseExp(obj.opt("vip_end_time")),
             parseExp(obj.opt("greenvip_end_time")),
             parseExp(obj.opt("musicvip_end_time")),
+            parseExp(obj.opt("luxury_vip_end_time")),
             parseExp(obj.opt("end_time")),
         )
         val svipExp = maxOf(
             parseExp(obj.opt("svip_end_time")),
             parseExp(obj.opt("super_end_time")),
-            parseExp(obj.opt("luxury_vip_end_time")),
         )
         val svipFlag = obj.optInt("is_super_vip", 0) > 0 || obj.optInt("iSuperVip", 0) > 0 || obj.optInt("iNewSuperVip", 0) > 0 || obj.optInt("svip", 0) > 0 || obj.optBoolean("isSvip", false)
         val vipFlag = svipFlag || obj.optInt("is_vip", 0) > 0 || obj.optInt("iVipFlag", 0) > 0 || obj.optInt("iNewVip", 0) > 0 || obj.optInt("vip", 0) > 0 || obj.optInt("greenvip", 0) > 0 || obj.optBoolean("isVip", false)
         val hasKnownField = obj.has("is_vip") || obj.has("iVipFlag") || obj.has("iNewVip") || obj.has("vip") || obj.has("is_super_vip") || obj.has("iSuperVip") || obj.has("greenvip")
         val svipValid = svipFlag && playbackReady && (svipExp <= 0L || svipExp > now)
-        val vipValid = (vipFlag || svipFlag) && playbackReady && (vipExp <= 0L || vipExp > now)
+        val maxExp = maxOf(vipExp, svipExp)
+        val vipValid = svipValid || (vipFlag && playbackReady && (maxExp <= 0L || maxExp > now))
         val lvl = when {
             svipValid -> "svip"
             vipValid -> "vip"
             else -> "none"
         }
         val label = when {
-            svipValid -> "豪华绿钻"
+            svipValid -> "超级会员 SVIP"
             vipValid -> "绿钻会员"
             hasKnownField -> "普通账号"
             else -> "待同步"
@@ -595,7 +821,7 @@ object PlatformAccountsService {
             vipLevel = lvl,
             isVip = vipValid,
             isSvip = svipValid,
-            expiresAt = maxOf(svipExp, vipExp),
+            expiresAt = maxExp,
             membershipKnown = hasKnownField,
             membershipVerified = hasKnownField,
             vipLabel = label,
@@ -728,7 +954,7 @@ object PlatformAccountsService {
                     val pic = data.optString("headImg").ifBlank { data.optString("avatar") }
                     if (pic.isNotBlank()) avatar = pic
                     val vipLv = data.optInt("vipLevel", data.optInt("vip_level", data.optInt("isVip", 0)))
-                    val svipFlag = data.optInt("isSvip", 0) > 0 || data.optInt("svip", 0) > 0 || vipLv >= 2
+                    val svipFlag = data.optInt("isSvip", 0) > 0 || data.optInt("svip", 0) > 0 || data.optInt("isLuxuryVip", 0) > 0 || data.optInt("vipLuxury", 0) > 0
                     val vipFlag = svipFlag || vipLv > 0 || data.optBoolean("isVip", false)
                     val expRaw = data.optLong("vipExpireTime", data.optLong("expireTime", 0L))
                     expiresAt = if (expRaw in 1L until 10_000_000_000L) expRaw * 1000L else expRaw
@@ -818,15 +1044,46 @@ object PlatformAccountsService {
             Http.client.newCall(req).execute().use { resp -> JSONObject(resp.body?.string().orEmpty()) }
         }.getOrNull()
         val mem = evaluateKugouRolePayload(roleJson, playbackReady)
-        val nick = map["KuGoo"]?.let { Regex("NickName=([^&;]+)").find(it)?.groupValues?.get(1) }
-            ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
-            ?.takeIf { it.isNotBlank() } ?: "酷狗用户 $uid"
+        val kugoo = parseKuGooCompound(map["KuGoo"] ?: map["kugou"] ?: map["Kugou"])
+        var nick = decodeKugouDisplayText(kugoo["NickName"] ?: kugoo["nickname"] ?: map["NickName"] ?: map["nickname"])
+        var avatar = (kugoo["Pic"] ?: kugoo["pic"] ?: map["Pic"] ?: "").trim()
+        if ((nick.isBlank() || avatar.isBlank()) && playbackReady) {
+            runCatching {
+                val plDoc = kugouH5GatewayPost(
+                    "/v7/get_all_list",
+                    cookie,
+                    JSONObject()
+                        .put("userid", uid.toLongOrNull() ?: 0L)
+                        .put("token", token)
+                        .put("total_ver", 979)
+                        .put("type", 2)
+                        .put("page", 1)
+                        .put("pagesize", 10),
+                    mapOf("plat" to "1"),
+                )
+                val arr = plDoc.optJSONObject("data")?.optJSONArray("info") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    if (nick.isBlank()) {
+                        val n = decodeKugouDisplayText(item.optString("list_create_username").ifBlank { item.optString("nickname") })
+                        if (n.isNotBlank()) nick = n
+                    }
+                    if (avatar.isBlank()) {
+                        val pic = item.optString("create_user_pic").ifBlank { item.optString("pic") }.replace("{size}", "120")
+                        if (pic.startsWith("http")) avatar = pic
+                    }
+                    if (nick.isNotBlank() && avatar.isNotBlank()) break
+                }
+            }
+        }
+        if (nick.isBlank()) nick = "酷狗用户 $uid"
         return prev.copy(
             loggedIn = true,
             hasCookie = true,
             playbackReady = playbackReady,
             userId = uid,
             nickname = nick,
+            avatar = avatar.ifBlank { prev.avatar },
             vipLevel = mem.vipLevel,
             isVip = mem.isVip,
             isSvip = mem.isSvip,
@@ -1035,28 +1292,60 @@ object PlatformAccountsService {
                 val token = kugouTokenFromCookies(map)
                 if (uid.isNotEmpty() && token.isNotEmpty() && (opts.syncFavorites || opts.syncPlaylists)) {
                     runCatching {
-                        val req = Request.Builder()
-                            .url("https://gateway.kugou.com/v7/get_all_list?userid=$uid&token=${URLEncoder.encode(token, "UTF-8")}&appid=1005&clientver=20489&page=1&pagesize=30")
-                            .header("User-Agent", CHROME_UA)
-                            .header("x-router", "cloudlist.service.kugou.com")
-                            .header("Cookie", cookie)
-                            .build()
-                        Http.client.newCall(req).execute().use { resp ->
-                            val arr = JSONObject(resp.body?.string().orEmpty()).optJSONObject("data")?.optJSONArray("info") ?: JSONArray()
-                            for (i in 0 until minOf(arr.length(), 15)) {
-                                val pl = arr.optJSONObject(i) ?: continue
-                                val gid = pl.optString("global_collection_id", "")
-                                val listid = pl.optString("listid", "").ifBlank { gid }
-                                if (gid.isBlank()) continue
-                                val name = pl.optString("name", "酷狗歌单")
-                                val isFav = name.contains("我喜欢")
-                                if (isFav && !opts.syncFavorites) continue
-                                if (!isFav && !opts.syncPlaylists) continue
-                                val tracks = fetchKugouPlaylistTracks(gid, uid, token, cookie)
-                                if (isFav) favTracks = tracks
-                                else if (tracks.isNotEmpty()) {
-                                    outLists.add(AccountSyncedPlaylist("kg:owned:$listid", name, pl.optString("pic", "").replace("{size}", "300"), tracks))
-                                }
+                        val doc = kugouH5GatewayPost(
+                            "/v7/get_all_list",
+                            cookie,
+                            JSONObject()
+                                .put("userid", uid.toLongOrNull() ?: 0L)
+                                .put("token", token)
+                                .put("total_ver", 979)
+                                .put("type", 2)
+                                .put("page", 1)
+                                .put("pagesize", 50),
+                            mapOf("plat" to "1"),
+                        )
+                        val dataObj = doc.optJSONObject("data") ?: JSONObject()
+                        val rawItems = ArrayList<JSONObject>()
+                        fun collectArr(a: JSONArray?) {
+                            if (a != null) for (i in 0 until a.length()) a.optJSONObject(i)?.let(rawItems::add)
+                        }
+                        collectArr(dataObj.optJSONArray("info"))
+                        if (rawItems.isEmpty()) {
+                            val infoObj = dataObj.optJSONObject("info") ?: dataObj
+                            collectArr(infoObj.optJSONArray("collect"))
+                            collectArr(infoObj.optJSONArray("love"))
+                            collectArr(infoObj.optJSONArray("self"))
+                            collectArr(infoObj.optJSONArray("list"))
+                            collectArr(dataObj.optJSONArray("list"))
+                        }
+                        val seenListIds = HashSet<String>()
+                        for (pl in rawItems.take(25)) {
+                            val gid = pl.optString("global_collection_id", "")
+                            val numListId = pl.optString("list_create_listid", "")
+                                .ifBlank { pl.optString("listid", "") }
+                                .ifBlank { parseKugouListId(gid) }
+                            val listKey = numListId.ifBlank { gid }
+                            if (listKey.isBlank() || !seenListIds.add(listKey)) continue
+                            val name = decodeKugouDisplayText(pl.optString("name", "").ifBlank { pl.optString("listname", "酷狗歌单") }).ifBlank { "酷狗歌单" }
+                            val isFav = numListId == "2" || pl.optInt("is_default", 0) == 1 || name.contains("我喜欢") || name.contains("我的收藏")
+                            if (isFav && numListId.isNotBlank()) {
+                                kugouFavListId = numListId
+                                kugouFavListUid = uid
+                            }
+                            if (isFav && !opts.syncFavorites) continue
+                            if (!isFav && !opts.syncPlaylists) continue
+                            val tracks = fetchKugouPlaylistTracks(numListId.ifBlank { gid }, uid, token, cookie)
+                            if (isFav) {
+                                favTracks = tracks
+                            } else {
+                                outLists.add(
+                                    AccountSyncedPlaylist(
+                                        portableId = "kg:owned:$listKey",
+                                        name = name,
+                                        coverUrl = pl.optString("pic", "").ifBlank { pl.optString("sizable_cover", "") }.replace("{size}", "300"),
+                                        tracks = tracks,
+                                    ),
+                                )
                             }
                         }
                     }
@@ -1206,6 +1495,15 @@ object PlatformAccountsService {
                     val req = Request.Builder().url(ep).header("User-Agent", CHROME_UA).header("Referer", "https://y.qq.com/").header("Cookie", cookie).post(form).build()
                     Http.client.newCall(req).execute().use { resp -> JSONObject(resp.body?.string().orEmpty()).optInt("code", -1) == 0 }
                 }
+                "kg" -> {
+                    val map = parseCookies(cookie)
+                    val uid = kugouUserIdFromCookies(map)
+                    val token = kugouTokenFromCookies(map)
+                    val listId = resolveKugouFavListId(uid, token, cookie)
+                    if (uid.isNotEmpty() && token.isNotEmpty() && listId.isNotEmpty()) {
+                        kugouMutateListSong(listId, song, want, uid, token, cookie)
+                    } else false
+                }
                 "kw" -> {
                     val map = parseCookies(cookie)
                     val uid = kuwoUserIdFromCookies(map)
@@ -1252,6 +1550,28 @@ object PlatformAccountsService {
                         val dirid = j.optInt("dirid", 0)
                         val tid = j.optString("tid", "")
                         if (tid.isNotBlank()) remoteId = if (dirid > 0) "$tid:$dirid" else tid
+                    }
+                }
+                "kg" -> {
+                    val map = parseCookies(cookie)
+                    val uid = kugouUserIdFromCookies(map)
+                    val token = kugouTokenFromCookies(map)
+                    if (uid.isNotEmpty() && token.isNotEmpty()) {
+                        val doc = kugouH5GatewayPost(
+                            "/v4/add_list",
+                            cookie,
+                            JSONObject()
+                                .put("userid", uid.toLongOrNull() ?: 0L)
+                                .put("token", token)
+                                .put("name", clean)
+                                .put("is_pri", 0)
+                                .put("type", 0),
+                            mapOf("plat" to "1"),
+                        )
+                        val data = doc.optJSONObject("data")
+                        remoteId = data?.optString("listid", "").orEmpty()
+                            .ifBlank { data?.optString("global_collection_id", "").orEmpty() }
+                            .ifBlank { doc.optString("listid", "") }
                     }
                 }
                 "kw" -> {
@@ -1343,6 +1663,15 @@ object PlatformAccountsService {
                     val ep = if (add) "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_add2songdir.fcg" else "https://c.y.qq.com/splcloud/fcgi-bin/fcg_music_delbatchsong.fcg"
                     val req = Request.Builder().url(ep).header("User-Agent", CHROME_UA).header("Referer", "https://y.qq.com/").header("Cookie", cookie).post(form).build()
                     Http.client.newCall(req).execute().use { resp -> (JSONObject(resp.body?.string().orEmpty()).optInt("code", -1) == 0) to "" }
+                }
+                "kg" -> {
+                    val map = parseCookies(cookie)
+                    val uid = kugouUserIdFromCookies(map)
+                    val token = kugouTokenFromCookies(map)
+                    val listId = parseKugouListId(remoteId)
+                    if (uid.isNotEmpty() && token.isNotEmpty() && listId.isNotEmpty()) {
+                        kugouMutateListSong(listId, song, add, uid, token, cookie) to ""
+                    } else (false to "")
                 }
                 "kw" -> {
                     val map = parseCookies(cookie)
@@ -1443,70 +1772,228 @@ object PlatformAccountsService {
         return out
     }
 
-    private fun fetchKugouPlaylistTracks(gid: String, uid: String, token: String, cookie: String): List<Song> = runCatching {
-        val req = Request.Builder()
-            .url("https://gateway.kugou.com/pubsongs/v2/get_other_list_file_nofilt?global_collection_id=${URLEncoder.encode(gid, "UTF-8")}&userid=$uid&token=${URLEncoder.encode(token, "UTF-8")}&appid=1005&clientver=20489&page=1&pagesize=1000")
-            .header("User-Agent", CHROME_UA)
-            .header("Cookie", cookie)
-            .build()
-        Http.client.newCall(req).execute().use { resp ->
-            val arr = JSONObject(resp.body?.string().orEmpty()).optJSONObject("data")?.optJSONArray("songs") ?: JSONArray()
-            val out = ArrayList<Song>()
+    private fun resolveKugouFavListId(uid: String, token: String, cookie: String): String {
+        if (kugouFavListId.isNotEmpty() && kugouFavListUid == uid) return kugouFavListId
+        return runCatching {
+            val doc = kugouH5GatewayPost(
+                "/v7/get_all_list",
+                cookie,
+                JSONObject()
+                    .put("userid", uid.toLongOrNull() ?: 0L)
+                    .put("token", token)
+                    .put("total_ver", 979)
+                    .put("type", 2)
+                    .put("page", 1)
+                    .put("pagesize", 50),
+                mapOf("plat" to "1"),
+            )
+            val arr = doc.optJSONObject("data")?.optJSONArray("info") ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val pl = arr.optJSONObject(i) ?: continue
+                val numId = pl.optString("list_create_listid", "").ifBlank { pl.optString("listid", "") }
+                    .ifBlank { parseKugouListId(pl.optString("global_collection_id", "")) }
+                val name = pl.optString("name", "")
+                if (numId == "2" || pl.optInt("is_default", 0) == 1 || name.contains("我喜欢")) {
+                    if (numId.isNotEmpty()) {
+                        kugouFavListId = numId
+                        kugouFavListUid = uid
+                        return@runCatching numId
+                    }
+                }
+            }
+            "2"
+        }.getOrDefault("2")
+    }
+
+    private fun kugouMutateListSong(listId: String, song: Song, add: Boolean, uid: String, token: String, cookie: String): Boolean {
+        val hash = (song.hash.orEmpty().ifBlank { song.id }).trim().lowercase(Locale.ROOT)
+        if (hash.isEmpty()) return false
+        val numListId = listId.toLongOrNull()
+        val numUid = uid.toLongOrNull() ?: 0L
+        return if (add) {
+            val resObj = JSONObject()
+                .put("number", 1)
+                .put("name", song.name.trim())
+                .put("hash", hash)
+                .put("size", 0)
+                .put("sort", 0)
+                .put("timelen", song.durationMs)
+                .put("bitrate", 0)
+                .put("album_id", song.albumId.toLongOrNull() ?: 0L)
+                .put("mixsongid", song.mixSongId.toLongOrNull() ?: 0L)
+            val body = JSONObject()
+                .put("userid", numUid)
+                .put("token", token)
+                .put("listid", numListId ?: listId)
+                .put("list_ver", 0)
+                .put("type", 0)
+                .put("slow_upload", 1)
+                .put("scene", "false;null")
+                .put("data", JSONArray().put(resObj))
+            val doc = kugouH5GatewayPost(
+                "/v6/add_song",
+                cookie,
+                body,
+                mapOf(
+                    "last_time" to (System.currentTimeMillis() / 1000L).toString(),
+                    "last_area" to "gztx",
+                    "userid" to uid,
+                    "token" to token,
+                ),
+            )
+            doc.optInt("status", 0) == 1
+        } else {
+            var fileId = kugouFileIdByHash[hash].orEmpty()
+            if (fileId.isEmpty()) {
+                fetchKugouPlaylistTracks(listId, uid, token, cookie)
+                fileId = kugouFileIdByHash[hash].orEmpty()
+            }
+            if (fileId.isEmpty()) return false
+            val body = JSONObject()
+                .put("listid", numListId ?: listId)
+                .put("userid", numUid)
+                .put("token", token)
+                .put("type", 0)
+                .put("list_ver", 0)
+                .put("data", JSONArray().put(JSONObject().put("fileid", fileId.toLongOrNull() ?: fileId)))
+            val doc = kugouH5GatewayPost("/v4/delete_songs", cookie, body)
+            if (doc.optInt("status", 0) == 1) {
+                kugouFileIdByHash.remove(hash)
+                true
+            } else false
+        }
+    }
+
+    private fun fetchKugouPlaylistTracks(listIdOrGid: String, uid: String, token: String, cookie: String): List<Song> = runCatching {
+        val listId = parseKugouListId(listIdOrGid)
+        if (listId.isEmpty()) return@runCatching emptyList()
+        val out = ArrayList<Song>()
+        val seen = HashSet<String>()
+        val pageSize = 50
+        for (page in 1..20) {
+            val body = JSONObject()
+                .put("listid", listId.toLongOrNull() ?: listId)
+                .put("userid", uid.toLongOrNull() ?: 0L)
+                .put("area_code", 1)
+                .put("show_relate_goods", 1)
+                .put("pagesize", pageSize)
+                .put("allplatform", 1)
+                .put("show_cover", 1)
+                .put("type", 0)
+                .put("token", token)
+                .put("page", page)
+            val doc = kugouH5GatewayPost("/v4/get_list_all_file", cookie, body, mapOf("plat" to "1"))
+            val data = doc.optJSONObject("data") ?: break
+            val arr = data.optJSONArray("info")
+                ?: data.optJSONArray("songs")
+                ?: data.optJSONArray("lists")
+                ?: data.optJSONArray("file")
+                ?: break
+            if (arr.length() == 0) break
+            var added = 0
             for (i in 0 until arr.length()) {
                 val s = arr.optJSONObject(i) ?: continue
-                val hash = s.optString("hash", "")
-                val full = s.optString("name", "").trim()
+                val hash = s.optString("hash", "").ifBlank { s.optString("FileHash", "") }.trim()
+                val full = decodeKugouDisplayText(s.optString("name", "").ifBlank { s.optString("filename", "") })
                 if (hash.isBlank() || full.isEmpty()) continue
+                if (!seen.add(hash.lowercase(Locale.ROOT))) continue
+                val fileId = s.optString("fileid", "").ifBlank { s.optString("file_id", "") }
+                if (fileId.isNotBlank()) kugouFileIdByHash[hash.lowercase(Locale.ROOT)] = fileId
+                val singersArr = s.optJSONArray("singerinfo")
+                val singerFromArr = if (singersArr != null) {
+                    (0 until singersArr.length()).mapNotNull {
+                        singersArr.optJSONObject(it)?.optString("name")?.takeIf { n -> n.isNotBlank() }
+                    }.joinToString(" / ")
+                } else ""
                 val parts = full.split(" - ", limit = 2)
-                val singer = if (parts.size == 2) parts[0].trim() else ""
+                val singer = singerFromArr.ifBlank { if (parts.size == 2) parts[0].trim() else "" }
                 val name = if (parts.size == 2) parts[1].trim() else full
+                val durRaw = s.optLong("timelen", 0L).takeIf { it > 0L } ?: (s.optLong("duration", 0L) * 1000L)
+                val mixId = s.optString("mixsongid", "").ifBlank { s.optString("album_audio_id", "") }
+                val hashes = LinkedHashMap<String, String>()
+                hashes["128k"] = hash
+                s.optJSONObject("relate_goods")?.let { rg ->
+                    rg.optString("hash_320").takeIf { it.isNotBlank() }?.let { hashes["320k"] = it }
+                    rg.optString("hash_flac").takeIf { it.isNotBlank() }?.let { hashes["flac"] = it }
+                    rg.optString("hash_high").takeIf { it.isNotBlank() }?.let { hashes["flac24bit"] = it }
+                }
+                s.optString("hash_320").takeIf { it.isNotBlank() }?.let { hashes["320k"] = it }
+                s.optString("hash_flac").takeIf { it.isNotBlank() }?.let { hashes["flac"] = it }
+                s.optString("hash_high").takeIf { it.isNotBlank() }?.let { hashes["flac24bit"] = it }
                 out.add(
                     Song(
                         id = hash,
                         name = name,
                         singer = singer,
-                        albumName = s.optJSONObject("albuminfo")?.optString("name", "").orEmpty(),
-                        albumId = s.optString("album_id", ""),
-                        coverUrl = s.optString("cover", "").replace("{size}", "300"),
-                        durationMs = s.optLong("timelen", 0L),
+                        albumName = s.optJSONObject("albuminfo")?.optString("name", "").orEmpty().ifBlank { s.optString("album_name", "") },
+                        albumId = s.optJSONObject("albuminfo")?.optString("id", "").orEmpty().ifBlank { s.optString("album_id", "") },
+                        coverUrl = s.optString("cover", "").ifBlank { s.optJSONObject("trans_param")?.optString("union_cover", "").orEmpty() }.replace("{size}", "300"),
+                        durationMs = if (durRaw in 1..9999) durRaw * 1000L else durRaw,
                         source = "kg",
                         hash = hash,
+                        hashes = hashes,
+                        mixSongId = mixId,
                     ),
                 )
+                added++
             }
-            out
+            val total = data.optInt("count", 0)
+            if (arr.length() < pageSize || added == 0 || (total > 0 && out.size >= total)) break
         }
+        out.reverse()
+        out
     }.getOrDefault(emptyList())
 
+    private data class ProbeAudioResult(
+        val ok: Boolean,
+        val contentType: String = "",
+        val totalBytes: Long = 0L,
+    )
+
     // ---------- Official Account Playback URL Resolution + Range Probe ----------
-    private fun probeAudioUrl(url: String, expectedDurationMs: Long, excludeUrls: List<String>): Boolean {
-        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return false
-        if (url in excludeUrls) return false
-        if (expectedDurationMs >= 45_000L && PREVIEW_URL_RE.containsMatchIn(url)) return false
+    private fun probeAudioUrl(url: String, expectedDurationMs: Long, excludeUrls: List<String>): ProbeAudioResult {
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return ProbeAudioResult(false)
+        if (url in excludeUrls) return ProbeAudioResult(false)
+        if (expectedDurationMs >= 45_000L && PREVIEW_URL_RE.containsMatchIn(url)) return ProbeAudioResult(false)
         return runCatching {
-            val rb = Request.Builder().url(url).header("User-Agent", CHROME_UA).header("Range", "bytes=0-1")
-            val low = url.lowercase()
-            when {
-                "163.com" in low || "126.net" in low -> rb.header("Referer", "https://music.163.com/")
-                "qq.com" in low || "qqmusic" in low -> rb.header("Referer", "https://y.qq.com/")
-                "kugou.com" in low -> rb.header("Referer", "https://www.kugou.com/")
-            }
-            Http.client.newCall(rb.build()).execute().use { resp ->
-                if (resp.code >= 400 && resp.code != 403 && resp.code != 405 && resp.code != 416) return false
-                val ct = resp.header("Content-Type").orEmpty().lowercase()
-                if (ct.contains("text/html") || ct.contains("application/json") || ct.contains("text/plain")) return false
-                val cr = resp.header("Content-Range").orEmpty()
-                val total = Regex("/(\\d+)\\s*$").find(cr)?.groupValues?.get(1)?.toLongOrNull()
-                    ?: (if (resp.code == 200) resp.header("Content-Length")?.toLongOrNull() ?: 0L else 0L)
-                if (total in 1L..23_999L) return false
-                if (expectedDurationMs >= 45_000L && total > 0L) {
-                    val isLossless = low.contains(".flac") || ct.contains("flac")
-                    val minExpected = minOf(1_450_000L, ((expectedDurationMs / 1000L) * if (isLossless) 11_000L else 5_200L))
-                    if (total < minExpected) return false
+            fun buildReq(method: String): Request {
+                val rb = Request.Builder().url(url).header("User-Agent", CHROME_UA)
+                if (method == "GET") rb.header("Range", "bytes=0-1")
+                val low = url.lowercase(Locale.ROOT)
+                when {
+                    "163.com" in low || "126.net" in low -> rb.header("Referer", "https://music.163.com/")
+                    "qq.com" in low || "qqmusic" in low -> rb.header("Referer", "https://y.qq.com/")
+                    "kugou.com" in low -> rb.header("Referer", "https://www.kugou.com/")
+                    "kuwo.cn" in low || "kwcdn" in low -> rb.header("Referer", "https://www.kuwo.cn/")
                 }
-                true
+                if (method == "HEAD") rb.head()
+                return rb.build()
             }
-        }.getOrDefault(true)
+            val low = url.lowercase(Locale.ROOT)
+            Http.client.newCall(buildReq("GET")).execute().use { firstResp ->
+                val respToCheck = if (firstResp.code in setOf(403, 405, 416)) {
+                    Http.client.newCall(buildReq("HEAD")).execute()
+                } else firstResp
+                try {
+                    if (respToCheck.code >= 400) return ProbeAudioResult(false)
+                    val ct = respToCheck.header("Content-Type").orEmpty().lowercase(Locale.ROOT)
+                    if (ct.contains("text/html") || ct.contains("application/json") || ct.contains("text/plain") || ct.contains("application/xml")) return ProbeAudioResult(false, ct, 0L)
+                    val cr = respToCheck.header("Content-Range").orEmpty()
+                    val total = Regex("/(\\d+)\\s*$").find(cr)?.groupValues?.get(1)?.toLongOrNull()
+                        ?: (if (respToCheck.code == 200) respToCheck.header("Content-Length")?.toLongOrNull() ?: 0L else 0L)
+                    if (total in 1L..23_999L) return ProbeAudioResult(false, ct, total)
+                    if (expectedDurationMs >= 45_000L && total > 0L) {
+                        val isLossless = Regex("\\.(?:flac|ape|wav)(?:$|\\?)").containsMatchIn(low) || ct.contains("flac") || ct.contains("wav")
+                        val durSec = expectedDurationMs / 1000L
+                        val minExpected = durSec * (if (isLossless) 45_000L else 9_500L)
+                        if (total < minExpected) return ProbeAudioResult(false, ct, total)
+                    }
+                    ProbeAudioResult(true, ct, total)
+                } finally {
+                    if (respToCheck !== firstResp) respToCheck.close()
+                }
+            }
+        }.getOrDefault(ProbeAudioResult(true))
     }
 
     suspend fun resolveNative(
@@ -1527,13 +2014,14 @@ object PlatformAccountsService {
         }
         val isVip = isEntitledVip(rec)
         val isSvip = isEntitledSvip(rec)
-        val url = when (p) {
+        val resolved = when (p) {
             "wy" -> resolveNeteaseUrl(cookie, song, quality, isVip, isSvip, excludeUrls)
-            "tx" -> resolveQQUrl(cookie, rec.userId, song, quality, isVip, excludeUrls)
-            "kg" -> resolveKugouUrl(cookie, song, quality, isVip, excludeUrls)
-            "kw" -> resolveKuwoUrl(cookie, song, quality, isVip, excludeUrls)
+            "tx" -> resolveQQUrl(cookie, rec.userId, song, quality, isVip, isSvip, excludeUrls)
+            "kg" -> resolveKugouUrl(cookie, song, quality, isVip, isSvip, excludeUrls)
+            "kw" -> resolveKuwoUrl(cookie, song, quality, isVip, isSvip, excludeUrls)
             else -> null
         } ?: return@withContext null
+        val (url, actualQ) = resolved
         val label = if (isVip) "${LABELS[p]}会员账号" else "${LABELS[p]}账号"
         val hit = ResolvedPlaybackHit(
             url = url,
@@ -1541,26 +2029,53 @@ object PlatformAccountsService {
             sourceId = "account:$p",
             sourceName = label,
             switched = false,
+            actualQuality = actualQ,
         )
         urlCache[cacheKey] = hit to (System.currentTimeMillis() + 90_000L)
         hit
     }
 
-    private fun resolveNeteaseUrl(cookie: String, song: Song, quality: String, isVip: Boolean, isSvip: Boolean, excludeUrls: List<String>): String? {
+    private fun mapNeteaseActualQuality(entry: JSONObject, fallbackQ: String): String {
+        val lvl = entry.optString("level", "").trim().lowercase(Locale.ROOT)
+        if (lvl.isNotEmpty()) {
+            return when (lvl) {
+                "jymaster" -> "jymaster"
+                "sky" -> "sky"
+                "jyeffect" -> "jyeffect"
+                "hires" -> "flac24bit"
+                "lossless" -> "flac"
+                "exhigh" -> "320k"
+                "standard", "higher" -> "128k"
+                else -> fallbackQ
+            }
+        }
+        val type = entry.optString("type", "").trim().lowercase(Locale.ROOT)
+        val br = entry.optInt("br", 0)
+        return when {
+            type == "flac" || br >= 600_000 -> if (br >= 1_400_000) "flac24bit" else "flac"
+            br >= 256_000 -> "320k"
+            br > 0 -> "128k"
+            else -> fallbackQ
+        }
+    }
+
+    private fun resolveNeteaseUrl(cookie: String, song: Song, quality: String, isVip: Boolean, isSvip: Boolean, excludeUrls: List<String>): Pair<String, String>? {
         val id = song.songId.ifBlank { song.id }.trim()
         if (!id.matches(Regex("^\\d+$"))) return null
         val allLevels = listOf(
             Triple("jymaster", "jymaster", true to true),
             Triple("sky", "sky", true to true),
-            Triple("jyeffect", "jyeffect", true to false),
+            Triple("jyeffect", "jyeffect", true to true),
             Triple("flac24bit", "hires", true to false),
             Triple("flac", "lossless", true to false),
             Triple("320k", "exhigh", false to false),
             Triple("128k", "standard", false to false),
         )
         val reqKey = when (quality.trim().lowercase(Locale.ROOT)) {
-            "hires" -> "flac24bit"
-            "lossless" -> "flac"
+            "hires", "master", "ultrahd" -> "flac24bit"
+            "lossless", "spatial" -> "flac"
+            "exhigh", "hq" -> "320k"
+            "standard" -> "128k"
             else -> quality.trim().lowercase(Locale.ROOT)
         }
         val startIdx = allLevels.indexOfFirst { it.first == reqKey || it.second == reqKey }.takeIf { it >= 0 } ?: (allLevels.size - 2)
@@ -1568,79 +2083,130 @@ object PlatformAccountsService {
             val (vipOnly, svipOnly) = flags
             (!svipOnly || isSvip) && (!vipOnly || isVip)
         }
+        var fallbackCandidate: Pair<String, String>? = null
         for ((qKey, level, _) in chain) {
-            var explicitRestricted = false
-            var entry = runCatching {
-                neteaseEapiPost(
-                    "/api/song/enhance/player/url/v1",
-                    JSONObject().put("ids", "[$id]").put("level", level).put("encodeType", "flac"),
-                    cookie,
-                ).first.optJSONArray("data")?.optJSONObject(0)
-            }.getOrNull()
-            if (entry != null) {
-                val fee = entry.optInt("fee", 0)
-                val code = entry.optInt("code", 0)
-                val trial = !entry.isNull("freeTrialInfo") && entry.optJSONObject("freeTrialInfo") != null
-                if (trial || code == -110 || code == 404 || (entry.optString("url", "").isBlank() && !isVip && (fee == 1 || fee == 4))) {
-                    explicitRestricted = true
-                }
-            }
-            if (explicitRestricted) return null
-            val u1 = entry?.optString("url", "").orEmpty()
-            if (u1.isBlank()) {
-                val br = when (qKey) {
-                    "128k" -> 128000
-                    "320k" -> 320000
-                    else -> 999000
-                }
-                val alt = runCatching {
-                    neteaseEapiPost(
-                        "/api/song/enhance/player/url",
-                        JSONObject().put("ids", "[$id]").put("br", br),
-                        cookie,
-                    ).first.optJSONArray("data")?.optJSONObject(0)
-                }.getOrNull()
-                if (alt != null && !alt.isNull("freeTrialInfo") && alt.optJSONObject("freeTrialInfo") != null) return null
-                if (alt != null && alt.optString("url", "").isNotBlank()) entry = alt
-            }
-            if (entry == null) continue
-            val url = entry.optString("url", "")
+            val isHighTier = qKey != "128k" && qKey != "320k"
+            val payload = JSONObject()
+                .put("ids", "[$id]")
+                .put("level", level)
+                .put("encodeType", if (isHighTier) "flac" else "aac")
+            if (level == "sky") payload.put("immerseType", "c51")
+            val entry = runCatching {
+                neteaseEapiPost("/api/song/enhance/player/url/v1", payload, cookie)
+                    .first.optJSONArray("data")?.optJSONObject(0)
+            }.getOrNull() ?: continue
+            val fee = entry.optInt("fee", 0)
+            val code = entry.optInt("code", 0)
             val hasTrial = !entry.isNull("freeTrialInfo") && entry.optJSONObject("freeTrialInfo") != null
-            if (url.isBlank() || hasTrial) continue
-            if (probeAudioUrl(url, song.durationMs, excludeUrls)) return url
+            val url = entry.optString("url", "")
+            if (hasTrial || (url.isBlank() && !isVip && (fee == 1 || fee == 4))) {
+                if (!isVip || qKey == "128k") return fallbackCandidate
+                continue
+            }
+            if (url.isBlank() || code == -110 || code == 404) continue
+            val reportedQ = mapNeteaseActualQuality(entry, qKey)
+            val entrySize = entry.optLong("size", 0L)
+            val durMs = if (song.durationMs > 0L) song.durationMs else entry.optLong("time", 0L)
+            if (durMs >= 45_000L && entrySize > 0L) {
+                val minSize = (durMs / 1000L) * (if (com.lxlia.player.model.QualityCatalog.isLossless(reportedQ)) 45_000L else 9_500L)
+                if (entrySize < minSize) continue
+            }
+            val pr = probeAudioUrl(url, song.durationMs, excludeUrls)
+            if (!pr.ok) continue
+            val actualQ = com.lxlia.player.model.QualityCatalog.inferActualQualityFromStream(
+                "wy", reportedQ, url, pr.contentType, if (pr.totalBytes > 0L) pr.totalBytes else entrySize, durMs,
+            )
+            if (com.lxlia.player.model.QualityCatalog.isLossless(qKey) && !com.lxlia.player.model.QualityCatalog.isLossless(actualQ)) {
+                if (fallbackCandidate == null) fallbackCandidate = url to actualQ
+                continue
+            }
+            return url to actualQ
+        }
+        if (fallbackCandidate != null) return fallbackCandidate
+        val alt = runCatching {
+            val br = if (isVip) 999000 else 320000
+            neteaseEapiPost("/api/song/enhance/player/url", JSONObject().put("ids", "[$id]").put("br", br), cookie)
+                .first.optJSONArray("data")?.optJSONObject(0)
+        }.getOrNull()
+        if (alt != null) {
+            val u2 = alt.optString("url", "")
+            val hasTrial2 = !alt.isNull("freeTrialInfo") && alt.optJSONObject("freeTrialInfo") != null
+            if (u2.isNotBlank() && !hasTrial2) {
+                val pr2 = probeAudioUrl(u2, song.durationMs, excludeUrls)
+                if (pr2.ok) {
+                    val rep2 = mapNeteaseActualQuality(alt, if (isVip) "flac" else "320k")
+                    val durMs2 = if (song.durationMs > 0L) song.durationMs else alt.optLong("time", 0L)
+                    val actualQ2 = com.lxlia.player.model.QualityCatalog.inferActualQualityFromStream(
+                        "wy", rep2, u2, pr2.contentType, if (pr2.totalBytes > 0L) pr2.totalBytes else alt.optLong("size", 0L), durMs2,
+                    )
+                    return u2 to actualQ2
+                }
+            }
         }
         return null
     }
 
-    private fun resolveQQUrl(cookie: String, userId: String, song: Song, quality: String, isVip: Boolean, excludeUrls: List<String>): String? {
+    private fun fetchQQMediaMid(mid: String, uin: String, cookie: String): String {
+        qqMediaMidCache[mid]?.let { return it }
+        val found = runCatching {
+            val reqBody = JSONObject()
+                .put("comm", JSONObject().put("uin", uin).put("format", "json").put("ct", 24).put("cv", 0))
+                .put(
+                    "req_0",
+                    JSONObject()
+                        .put("module", "music.pf_song_detail_svr")
+                        .put("method", "get_song_detail_yqq")
+                        .put("param", JSONObject().put("song_mid", mid).put("song_type", 0)),
+                )
+            val doc = qqMusicuPost(reqBody, cookie)
+            doc.optJSONObject("req_0")?.optJSONObject("data")?.optJSONObject("track_info")
+                ?.optJSONObject("file")?.optString("media_mid", "").orEmpty().trim()
+        }.getOrDefault("")
+        if (found.isNotEmpty()) {
+            if (qqMediaMidCache.size > 200) qqMediaMidCache.clear()
+            qqMediaMidCache[mid] = found
+        }
+        return found
+    }
+
+    private fun resolveQQUrl(cookie: String, userId: String, song: Song, quality: String, isVip: Boolean, isSvip: Boolean, excludeUrls: List<String>): Pair<String, String>? {
         val mid = song.id.trim()
         if (mid.isEmpty()) return null
-        val mediaMid = song.strMediaMid.ifBlank { mid }
         val map = parseCookies(cookie)
         val uin = qqUinFromCookies(map).ifBlank { userId }
         val key = qqPlaybackKeyFromCookies(map)
         if (uin.isEmpty() || key.isEmpty()) return null
+        val rawMediaMid = song.strMediaMid.trim()
+        val mediaMid = if (rawMediaMid.isNotEmpty() && rawMediaMid != mid) {
+            rawMediaMid
+        } else {
+            fetchQQMediaMid(mid, uin, cookie).ifBlank { rawMediaMid.ifBlank { mid } }
+        }
+        data class QQTemplate(val key: String, val prefix: String, val ext: String, val vipOnly: Boolean, val svipOnly: Boolean)
         val templates = listOf(
-            Triple("master", "AI00" to ".flac", true),
-            Triple("flac24bit", "RS01" to ".flac", true),
-            Triple("flac", "F000" to ".flac", true),
-            Triple("320k", "M800" to ".mp3", true),
-            Triple("128k", "M500" to ".mp3", false),
-            Triple("128k", "C400" to ".m4a", false),
+            QQTemplate("master", "AI00", ".flac", true, true),
+            QQTemplate("flac24bit", "RS01", ".flac", true, true),
+            QQTemplate("flac", "F000", ".flac", true, false),
+            QQTemplate("320k", "M800", ".mp3", true, false),
+            QQTemplate("128k", "M500", ".mp3", false, false),
+            QQTemplate("128k", "C400", ".m4a", false, false),
         )
         val reqKey = when (quality.trim().lowercase(Locale.ROOT)) {
-            "hires" -> "flac24bit"
-            "lossless" -> "flac"
+            "hires", "jymaster", "ultrahd" -> "flac24bit"
+            "lossless", "spatial" -> "flac"
+            "exhigh", "hq" -> "320k"
+            "standard" -> "128k"
             else -> quality.trim().lowercase(Locale.ROOT)
         }
-        val start = templates.indexOfFirst { it.first == reqKey }.takeIf { it >= 0 } ?: (templates.size - 2)
-        val allowed = templates.drop(start).filter { !it.third || isVip }
+        val start = templates.indexOfFirst { it.key == reqKey }.takeIf { it >= 0 } ?: (templates.size - 2)
+        val allowed = templates.drop(start).filter { (!it.svipOnly || isSvip) && (!it.vipOnly || isVip) }
         val filenames = JSONArray()
         val mids = JSONArray()
         val types = JSONArray()
-        for (mId in listOf(mediaMid, mid).distinct()) {
-            for ((_, pair, _) in allowed) {
-                filenames.put("${pair.first}$mId${pair.second}")
+        val mediaIds = listOf(mediaMid, mid).distinct()
+        for (tpl in allowed) {
+            for (mId in mediaIds) {
+                filenames.put("${tpl.prefix}$mId${tpl.ext}")
                 mids.put(mid)
                 types.put(0)
             }
@@ -1676,100 +2242,241 @@ object PlatformAccountsService {
             if (isEmpty()) add("https://ws.stream.qqmusic.qq.com/")
         }
         for (i in 0 until infos.length()) {
-            val purl = infos.optJSONObject(i)?.optString("purl", "").orEmpty()
-            if (purl.isBlank()) continue
+            val info = infos.optJSONObject(i) ?: continue
+            val purl = info.optString("purl", "").trim()
+            val ekey = info.optString("ekey", "").trim()
+            if (purl.isBlank() || ekey.isNotEmpty()) continue
+            val lowPurl = purl.lowercase(Locale.ROOT)
+            if (lowPurl.contains(".mflac") || lowPurl.contains(".mgg") || lowPurl.contains(".qmc")) continue
+            val purlSeg = purl.substringAfterLast('/').substringBefore('?')
+            val fname = purlSeg.ifBlank { info.optString("filename", "") }.uppercase(Locale.ROOT)
+            val reportedQ = when {
+                fname.contains("AI00") -> "master"
+                fname.contains("RS01") -> "flac24bit"
+                fname.contains("F000") || lowPurl.contains(".flac") -> "flac"
+                fname.contains("M800") -> "320k"
+                else -> "128k"
+            }
             for (sip in sipList.take(2)) {
                 val u = "$sip$purl"
-                if (probeAudioUrl(u, song.durationMs, excludeUrls)) return u
+                val pr = probeAudioUrl(u, song.durationMs, excludeUrls)
+                if (pr.ok) {
+                    val actualQ = com.lxlia.player.model.QualityCatalog.inferActualQualityFromStream(
+                        "tx", reportedQ, u, pr.contentType, pr.totalBytes, song.durationMs,
+                    )
+                    return u to actualQ
+                }
             }
         }
         return null
     }
 
-    private fun resolveKugouUrl(cookie: String, song: Song, quality: String, isVip: Boolean, excludeUrls: List<String>): String? {
-        val hash = song.hashes[quality]?.takeIf { it.isNotBlank() }
-            ?: song.hash.orEmpty().ifBlank { song.id }.trim()
-        if (hash.isEmpty()) return null
+    private fun resolveKugouUrl(cookie: String, song: Song, quality: String, isVip: Boolean, isSvip: Boolean, excludeUrls: List<String>): Pair<String, String>? {
+        val baseHash = song.hash.orEmpty().ifBlank { song.id }.trim()
+        if (baseHash.isEmpty()) return null
         val map = parseCookies(cookie)
         val uid = kugouUserIdFromCookies(map)
         val token = kugouTokenFromCookies(map)
-        val mid = map["kg_mid"]?.takeIf { it.isNotBlank() } ?: map["mid"]?.takeIf { it.isNotBlank() } ?: md5Hex("lxmine-$uid")
-        val dfid = map["kg_dfid"]?.takeIf { it.isNotBlank() } ?: map["dfid"]?.takeIf { it.isNotBlank() } ?: "-"
+        val mid = kugouMidFromCookies(map, uid)
+        val dfid = ensureKugouDfid(map, mid, cookie)
         val albumAudioId = song.mixSongId.trim().takeIf { it.matches(Regex("^\\d+$")) } ?: "0"
-        // 1) Official H5 signed /v5/url when playbackReady
-        if (uid.isNotEmpty() && token.isNotEmpty()) {
-            val qParam = when {
-                !isVip -> "128"
-                quality.contains("flac") -> "flac"
-                quality == "320k" -> "320"
-                else -> "128"
-            }
-            val nowSec = System.currentTimeMillis() / 1000L
-            val fileHash = hash.lowercase()
-            val key = md5Hex("${fileHash}${KUGOU_SIGN_KEY_SALT}1014$mid$uid")
-            val params = sortedMapOf(
-                "album_audio_id" to albumAudioId,
-                "album_id" to (song.albumId.ifBlank { "0" }),
-                "appid" to "1014",
-                "area_code" to "1",
-                "behavior" to "play",
-                "cdnBackup" to "1",
-                "clienttime" to nowSec.toString(),
-                "clientver" to "20000",
-                "cmd" to "26",
-                "dfid" to dfid,
-                "hash" to fileHash,
-                "IsFreePart" to (if (isVip) "0" else "1"),
-                "key" to key,
-                "mid" to mid,
-                "module" to "",
-                "pid" to "2",
-                "pidversion" to "3001",
-                "quality" to qParam,
-                "srcappid" to "2919",
-                "ssa_flag" to "is_fromtrack",
-                "token" to token,
-                "userid" to uid,
-                "uuid" to mid,
-                "version" to "11430",
-            )
-            val sigRaw = KUGOU_H5_SALT + params.entries.joinToString("") { "${it.key}=${it.value}" } + KUGOU_H5_SALT
-            val sig = md5Hex(sigRaw)
-            val qs = params.entries.joinToString("&") { "${it.key}=${URLEncoder.encode(it.value, "UTF-8")}" } + "&signature=$sig"
-            var kgRestricted = false
-            val url = runCatching {
-                val req = Request.Builder()
-                    .url("https://gateway.kugou.com/v5/url?$qs")
+        val qLow = when (quality.trim().lowercase(Locale.ROOT)) {
+            "hires", "jymaster", "master", "ultrahd" -> "flac24bit"
+            "lossless", "spatial" -> "flac"
+            "exhigh", "hq" -> "320k"
+            "standard" -> "128k"
+            else -> quality.trim().lowercase(Locale.ROOT)
+        }
+        var h320 = song.hashes["320k"].orEmpty().trim()
+        var hFlac = song.hashes["flac"].orEmpty().trim()
+        var hRes = song.hashes["flac24bit"].orEmpty().trim()
+        if (isVip && qLow != "128k" && (h320.isEmpty() || hFlac.isEmpty() || hRes.isEmpty())) {
+            runCatching {
+                val infoKey = md5Hex("${baseHash}kgcloud")
+                val infoReq = Request.Builder()
+                    .url("https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=$baseHash&key=$infoKey&album_id=${song.albumId.ifBlank { "0" }}")
                     .header("User-Agent", CHROME_UA)
-                    .header("x-router", "trackercdn.kugou.com")
-                    .header("Referer", "https://www.kugou.com/")
+                    .header("Referer", "https://m.kugou.com/")
                     .header("Cookie", cookie)
                     .build()
-                Http.client.newCall(req).execute().use { resp ->
-                    val json = JSONObject(resp.body?.string().orEmpty())
-                    val dataObj = json.optJSONObject("data")
-                    val isTrial = json.optInt("is_free_part", 0) == 1 || (dataObj?.optInt("is_free_part", 0) == 1)
-                    val priv = json.optInt("privilege", dataObj?.optInt("privilege", 0) ?: 0)
-                    val failProc = json.optInt("fail_process", dataObj?.optInt("fail_process", 0) ?: 0)
-                    if (isTrial || (!isVip && (priv >= 8 || failProc == 4))) {
-                        kgRestricted = true
-                        return@use null
+                Http.client.newCall(infoReq).execute().use { resp ->
+                    val extra = JSONObject(resp.body?.string().orEmpty()).optJSONObject("extra")
+                    if (extra != null) {
+                        if (h320.isEmpty()) h320 = extra.optString("320hash", "").trim()
+                        if (hFlac.isEmpty()) hFlac = extra.optString("sqhash", "").trim()
+                        if (hRes.isEmpty()) hRes = extra.optString("highhash", "").trim()
                     }
-                    val arr = json.optJSONArray("url") ?: json.optJSONArray("backupUrl")
-                    arr?.optString(0, "")?.takeIf { it.startsWith("http") }
-                        ?: json.optString("url", "").takeIf { it.startsWith("http") }
                 }
-            }.getOrNull()
-            if (kgRestricted) return null
-            if (url != null && probeAudioUrl(url, song.durationMs, excludeUrls)) return url
-            // 1b) Official H5 signed wwwapi.kugou.com/play/songinfo fallback
+            }
+        }
+        data class KgTier(val key: String, val qParam: String, val hash: String, val vipOnly: Boolean, val svipOnly: Boolean)
+        val allTiers = listOf(
+            KgTier("flac24bit", "hires", hRes, true, true),
+            KgTier("flac", "flac", hFlac, true, false),
+            KgTier("320k", "320", h320, true, false),
+            KgTier("128k", "128", song.hashes["128k"].orEmpty().ifBlank { baseHash }, false, false),
+        )
+        val startIdx = allTiers.indexOfFirst { it.key == qLow }.takeIf { it >= 0 } ?: 3
+        val chain = allTiers.drop(startIdx).filter { (!it.svipOnly || isSvip) && (!it.vipOnly || isVip) && it.hash.isNotBlank() }
+
+        if (uid.isNotEmpty() && token.isNotEmpty()) {
+            for (tier in chain) {
+                val fileHash = tier.hash.lowercase(Locale.ROOT)
+                val nowMs = System.currentTimeMillis()
+                val h5Key = md5Hex("${fileHash}${KUGOU_SIGN_KEY_SALT}1014$mid$uid")
+                val h5Params = sortedMapOf(
+                    "album_audio_id" to albumAudioId,
+                    "album_id" to (song.albumId.ifBlank { "0" }),
+                    "appid" to "1014",
+                    "area_code" to "1",
+                    "behavior" to "play",
+                    "cdnBackup" to "1",
+                    "clienttime" to nowMs.toString(),
+                    "clientver" to "20000",
+                    "cmd" to "26",
+                    "dfid" to dfid,
+                    "hash" to fileHash,
+                    "IsFreePart" to (if (isVip) "0" else "1"),
+                    "key" to h5Key,
+                    "mid" to mid,
+                    "module" to "",
+                    "pid" to "2",
+                    "pidversion" to "3001",
+                    "quality" to tier.qParam,
+                    "srcappid" to "2919",
+                    "ssa_flag" to "is_fromtrack",
+                    "token" to token,
+                    "userid" to uid,
+                    "uuid" to nowMs.toString(),
+                    "version" to "11430",
+                )
+                val sig = md5Hex(KUGOU_H5_SALT + h5Params.entries.joinToString("") { "${it.key}=${it.value}" } + KUGOU_H5_SALT)
+                val qs = h5Params.entries.joinToString("&") { "${it.key}=${URLEncoder.encode(it.value, "UTF-8")}" } + "&signature=$sig"
+                var kgRestricted = false
+                val h5Res = runCatching {
+                    val req = Request.Builder()
+                        .url("https://gateway.kugou.com/v5/url?$qs")
+                        .header("User-Agent", CHROME_UA)
+                        .header("x-router", "trackercdn.kugou.com")
+                        .header("Referer", "https://www.kugou.com/")
+                        .header("Cookie", cookie)
+                        .build()
+                    Http.client.newCall(req).execute().use { resp ->
+                        val json = JSONObject(resp.body?.string().orEmpty())
+                        val dataObj = json.optJSONObject("data")
+                        val isTrial = json.optInt("is_free_part", 0) == 1 || (dataObj?.optInt("is_free_part", 0) == 1)
+                        val priv = json.optInt("privilege", dataObj?.optInt("privilege", 0) ?: 0)
+                        val failProc = json.optInt("fail_process", dataObj?.optInt("fail_process", 0) ?: 0)
+                        if (isTrial || (!isVip && (priv >= 8 || failProc == 4))) {
+                            kgRestricted = true
+                            return@use null
+                        }
+                        val u = (json.optJSONArray("url") ?: json.optJSONArray("backupUrl"))?.optString(0, "")?.takeIf { it.startsWith("http") }
+                            ?: json.optString("url", "").takeIf { it.startsWith("http") }
+                        if (u == null) return@use null
+                        val ext = json.optString("extName", "").lowercase(Locale.ROOT)
+                        val br = json.optInt("bitRate", 0)
+                        val kbps = if (br >= 10_000) br / 1000 else br
+                        val reportedQ = when {
+                            ext == "flac" || u.contains(".flac", true) -> if (tier.key == "flac24bit" || kbps >= 1400) "flac24bit" else "flac"
+                            kbps >= 256 -> "320k"
+                            else -> "128k"
+                        }
+                        u to reportedQ
+                    }
+                }.getOrNull()
+                if (kgRestricted) {
+                    if (!isVip || tier.key == "128k") return null
+                    continue
+                }
+                if (h5Res != null) {
+                    val pr = probeAudioUrl(h5Res.first, song.durationMs, excludeUrls)
+                    if (pr.ok) {
+                        val actualQ = com.lxlia.player.model.QualityCatalog.inferActualQualityFromStream(
+                            "kg", h5Res.second, h5Res.first, pr.contentType, pr.totalBytes, song.durationMs,
+                        )
+                        return h5Res.first to actualQ
+                    }
+                }
+
+                val nowSec = System.currentTimeMillis() / 1000L
+                val andKey = md5Hex("${fileHash}${KUGOU_SIGN_KEY_SALT}1005$mid$uid")
+                val andParams = sortedMapOf(
+                    "album_audio_id" to albumAudioId,
+                    "album_id" to (song.albumId.ifBlank { "0" }),
+                    "appid" to "1005",
+                    "area_code" to "1",
+                    "behavior" to "play",
+                    "cdnBackup" to "1",
+                    "clienttime" to nowSec.toString(),
+                    "clientver" to "20489",
+                    "cmd" to "26",
+                    "dfid" to dfid,
+                    "hash" to fileHash,
+                    "IsFreePart" to (if (isVip) "0" else "1"),
+                    "key" to andKey,
+                    "mid" to mid,
+                    "module" to "",
+                    "pid" to "2",
+                    "pidversion" to "3001",
+                    "quality" to tier.qParam,
+                    "ssa_flag" to "is_fromtrack",
+                    "token" to token,
+                    "userid" to uid,
+                    "uuid" to "-",
+                    "version" to "11430",
+                )
+                val andSig = md5Hex(KUGOU_ANDROID_SALT + andParams.entries.joinToString("") { "${it.key}=${it.value}" } + KUGOU_ANDROID_SALT)
+                val andQs = andParams.entries.joinToString("&") { "${it.key}=${URLEncoder.encode(it.value, "UTF-8")}" } + "&signature=$andSig"
+                val andRes = runCatching {
+                    val req = Request.Builder()
+                        .url("https://gateway.kugou.com/v5/url?$andQs")
+                        .header("User-Agent", KUGOU_GATEWAY_UA)
+                        .header("dfid", dfid)
+                        .header("mid", mid)
+                        .header("clienttime", nowSec.toString())
+                        .header("x-router", "trackercdn.kugou.com")
+                        .header("Referer", "https://www.kugou.com/")
+                        .header("Cookie", cookie)
+                        .build()
+                    Http.client.newCall(req).execute().use { resp ->
+                        val json = JSONObject(resp.body?.string().orEmpty())
+                        val dataObj = json.optJSONObject("data")
+                        val isTrial = json.optInt("is_free_part", 0) == 1 || (dataObj?.optInt("is_free_part", 0) == 1)
+                        val priv = json.optInt("privilege", dataObj?.optInt("privilege", 0) ?: 0)
+                        val failProc = json.optInt("fail_process", dataObj?.optInt("fail_process", 0) ?: 0)
+                        if (isTrial || (!isVip && (priv >= 8 || failProc == 4))) return@use null
+                        val u = (json.optJSONArray("url") ?: json.optJSONArray("backupUrl"))?.optString(0, "")?.takeIf { it.startsWith("http") }
+                            ?: json.optString("url", "").takeIf { it.startsWith("http") }
+                        if (u == null) return@use null
+                        val ext = json.optString("extName", "").lowercase(Locale.ROOT)
+                        val br = json.optInt("bitRate", 0)
+                        val kbps = if (br >= 10_000) br / 1000 else br
+                        val reportedQ = when {
+                            ext == "flac" || u.contains(".flac", true) -> if (tier.key == "flac24bit" || kbps >= 1400) "flac24bit" else "flac"
+                            kbps >= 256 -> "320k"
+                            else -> "128k"
+                        }
+                        u to reportedQ
+                    }
+                }.getOrNull()
+                if (andRes != null) {
+                    val pr = probeAudioUrl(andRes.first, song.durationMs, excludeUrls)
+                    if (pr.ok) {
+                        val actualQ = com.lxlia.player.model.QualityCatalog.inferActualQualityFromStream(
+                            "kg", andRes.second, andRes.first, pr.contentType, pr.totalBytes, song.durationMs,
+                        )
+                        return andRes.first to actualQ
+                    }
+                }
+            }
             val webParams = sortedMapOf(
                 "album_id" to (song.albumId.ifBlank { "0" }),
                 "appid" to "1014",
                 "clienttime" to System.currentTimeMillis().toString(),
                 "clientver" to "20000",
                 "dfid" to dfid,
-                "hash" to hash,
+                "hash" to baseHash,
                 "mid" to mid,
                 "platid" to "4",
                 "srcappid" to "2919",
@@ -1780,7 +2487,7 @@ object PlatformAccountsService {
             if (albumAudioId != "0") webParams["album_audio_id"] = albumAudioId
             val wSig = md5Hex(KUGOU_H5_SALT + webParams.entries.joinToString("") { "${it.key}=${it.value}" } + KUGOU_H5_SALT)
             val wQs = webParams.entries.joinToString("&") { "${it.key}=${URLEncoder.encode(it.value, "UTF-8")}" } + "&signature=$wSig"
-            val wUrl = runCatching {
+            val wRes = runCatching {
                 val req = Request.Builder()
                     .url("https://wwwapi.kugou.com/play/songinfo?$wQs")
                     .header("User-Agent", CHROME_UA)
@@ -1792,17 +2499,33 @@ object PlatformAccountsService {
                     val data = json.optJSONObject("data")
                     val isTrial = json.optInt("is_free_part", 0) == 1 || (data?.optInt("is_free_part", 0) == 1)
                     if (isTrial) return@use null
-                    data?.optString("play_url", "")?.takeIf { it.startsWith("http") }
+                    val u = data?.optString("play_url", "")?.takeIf { it.startsWith("http") }
                         ?: data?.optString("play_backup_url", "")?.takeIf { it.startsWith("http") }
+                        ?: return@use null
+                    val br = data.optInt("bitrate", 0)
+                    val kbps = if (br >= 10_000) br / 1000 else br
+                    val rep = when {
+                        u.contains(".flac", true) || kbps >= 900 -> "flac"
+                        kbps >= 256 -> "320k"
+                        else -> "128k"
+                    }
+                    u to rep
                 }
             }.getOrNull()
-            if (wUrl != null && probeAudioUrl(wUrl, song.durationMs, excludeUrls)) return wUrl
+            if (wRes != null) {
+                val pr = probeAudioUrl(wRes.first, song.durationMs, excludeUrls)
+                if (pr.ok) {
+                    val actualQ = com.lxlia.player.model.QualityCatalog.inferActualQualityFromStream(
+                        "kg", wRes.second, wRes.first, pr.contentType, pr.totalBytes, song.durationMs,
+                    )
+                    return wRes.first to actualQ
+                }
+            }
         }
-        // 2) Mobile free-track fallback
-        val mobKey = md5Hex("${hash}kgcloud")
+        val mobKey = md5Hex("${baseHash}kgcloud")
         val mobUrl = runCatching {
             val req = Request.Builder()
-                .url("https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=$hash&key=$mobKey&album_id=${song.albumId.ifBlank { "0" }}&pid=1&forceDown=0&vip=${if (isVip) "1" else "65530"}&userid=$uid&token=${URLEncoder.encode(token, "UTF-8")}")
+                .url("https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=$baseHash&key=$mobKey&album_id=${song.albumId.ifBlank { "0" }}&pid=1&forceDown=0&vip=${if (isVip) "1" else "65530"}&userid=$uid&token=${URLEncoder.encode(token, "UTF-8")}")
                 .header("User-Agent", CHROME_UA)
                 .header("Referer", "https://m.kugou.com/")
                 .header("Cookie", cookie)
@@ -1813,18 +2536,31 @@ object PlatformAccountsService {
                 json.optString("url", "").takeIf { it.startsWith("http") }
             }
         }.getOrNull()
-        return if (mobUrl != null && probeAudioUrl(mobUrl, song.durationMs, excludeUrls)) mobUrl else null
+        if (mobUrl != null) {
+            val pr = probeAudioUrl(mobUrl, song.durationMs, excludeUrls)
+            if (pr.ok) {
+                val actualQ = com.lxlia.player.model.QualityCatalog.inferActualQualityFromStream(
+                    "kg", "128k", mobUrl, pr.contentType, pr.totalBytes, song.durationMs,
+                )
+                return mobUrl to actualQ
+            }
+        }
+        return null
     }
 
-    private fun resolveKuwoUrl(cookie: String, song: Song, quality: String, isVip: Boolean, excludeUrls: List<String>): String? {
+    private fun resolveKuwoUrl(cookie: String, song: Song, quality: String, isVip: Boolean, isSvip: Boolean, excludeUrls: List<String>): Pair<String, String>? {
         val rid = song.songId.ifBlank { song.id }.replace("MUSIC_", "").trim()
         if (rid.isEmpty()) return null
         val qLow = quality.trim().lowercase(Locale.ROOT)
         val brs = when {
-            isVip && qLow == "flac24bit" -> listOf("4000kflac", "2000kflac", "320kmp3", "128kmp3")
-            isVip && qLow.contains("flac") -> listOf("2000kflac", "320kmp3", "128kmp3")
-            isVip && qLow == "320k" -> listOf("320kmp3", "128kmp3")
-            else -> listOf("128kmp3")
+            qLow == "flac24bit" || qLow == "hires" || qLow == "jymaster" || qLow == "master" -> when {
+                isSvip -> listOf("4000kflac" to "flac24bit", "2000kflac" to "flac", "320kmp3" to "320k", "128kmp3" to "128k")
+                isVip -> listOf("2000kflac" to "flac", "320kmp3" to "320k", "128kmp3" to "128k")
+                else -> listOf("128kmp3" to "128k")
+            }
+            qLow.contains("flac") || qLow == "lossless" || qLow == "spatial" -> if (isVip) listOf("2000kflac" to "flac", "320kmp3" to "320k", "128kmp3" to "128k") else listOf("128kmp3" to "128k")
+            (qLow == "320k" || qLow == "exhigh" || qLow == "hq") && isVip -> listOf("320kmp3" to "320k", "128kmp3" to "128k")
+            else -> listOf("128kmp3" to "128k")
         }
         var effectiveCookie = cookie
         val map = parseCookies(effectiveCookie).toMutableMap()
@@ -1859,7 +2595,7 @@ object PlatformAccountsService {
         }
         val csrf = map["kw_token"].orEmpty()
         var kwRestricted = false
-        for (br in brs) {
+        for ((br, qTag) in brs) {
             val url = runCatching {
                 val secret = if (hmKey.isNotEmpty()) computeKuwoSecret(map[hmKey].orEmpty(), hmKey) else ""
                 val builder = Request.Builder()
@@ -1883,13 +2619,21 @@ object PlatformAccountsService {
                 }
             }.getOrDefault("")
             if (kwRestricted) return null
-            if (url.startsWith("http") && probeAudioUrl(url, song.durationMs, excludeUrls)) return url
+            if (url.startsWith("http")) {
+                val pr = probeAudioUrl(url, song.durationMs, excludeUrls)
+                if (pr.ok) {
+                    val actualQ = com.lxlia.player.model.QualityCatalog.inferActualQualityFromStream(
+                        "kw", qTag, url, pr.contentType, pr.totalBytes, song.durationMs,
+                    )
+                    return url to actualQ
+                }
+            }
         }
-        // 免费曲目兜底：酷我官方移动端标准流（严格剔除 type==1 / bitrate<=1 / kw-er 提示音频）
         val mobiUrl = runCatching {
             val req = Request.Builder()
                 .url("https://mobi.kuwo.cn/mobi.s?f=web&source=kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&from=pc&type=convert_url_with_sign&br=128kmp3&rid=$rid")
-                .header("User-Agent", "okhttp/3.10.0")
+                .header("User-Agent", CHROME_UA)
+                .header("Referer", "https://www.kuwo.cn/")
                 .header("Cookie", effectiveCookie)
                 .build()
             Http.client.newCall(req).execute().use { resp ->
@@ -1901,7 +2645,14 @@ object PlatformAccountsService {
                 if (isErrClip) "" else u
             }
         }.getOrDefault("")
-        if (mobiUrl.startsWith("http") && probeAudioUrl(mobiUrl, song.durationMs, excludeUrls)) return mobiUrl
+        if (mobiUrl.startsWith("http")) {
+            val pr = probeAudioUrl(mobiUrl, song.durationMs, excludeUrls)
+            if (pr.ok) {
+                return mobiUrl to com.lxlia.player.model.QualityCatalog.inferActualQualityFromStream(
+                    "kw", "128k", mobiUrl, pr.contentType, pr.totalBytes, song.durationMs,
+                )
+            }
+        }
         return null
     }
 
@@ -1986,6 +2737,85 @@ object PlatformAccountsService {
         }
     }
 
+    suspend fun reportPlayback(
+        song: Song,
+        playedMs: Long,
+        totalMs: Long,
+        completed: Boolean = false,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!settings.scrobbleEnabled) return@withContext false
+        val rawSrc = song.source.trim().lowercase(Locale.ROOT)
+        val platform = when (rawSrc) {
+            "netease", "wy" -> "wy"
+            "qq", "tx" -> "tx"
+            else -> rawSrc
+        }
+        val rec = records[platform]
+        val ck = cookies[platform].orEmpty()
+        if (rec?.loggedIn != true || ck.isBlank()) return@withContext false
+        val playedSec = (if (totalMs > 0L) minOf(playedMs, totalMs) else playedMs) / 1000L
+        val totalSec = maxOf(playedSec, totalMs / 1000L)
+        if (playedMs < (if (completed) 15_000L else 30_000L)) return@withContext false
+        runCatching {
+            when (platform) {
+                "wy" -> {
+                    val songId = song.id.trim()
+                    if (!songId.matches(Regex("^\\d+$"))) return@runCatching false
+                    val actionObj = JSONObject()
+                        .put("action", "play")
+                        .put(
+                            "json",
+                            JSONObject()
+                                .put("download", 0)
+                                .put("end", if (completed) "playend" else "ui")
+                                .put("id", songId.toLong())
+                                .put("sourceId", "")
+                                .put("time", playedSec)
+                                .put("type", "song")
+                                .put("wifi", 0)
+                                .put("source", "list")
+                                .put("mainsite", 1)
+                                .put("content", ""),
+                        )
+                    val logs = JSONArray().put(actionObj)
+                    val (res, _) = neteaseEapiPost("/api/feedback/weblog", JSONObject().put("logs", logs.toString()), ck)
+                    res.optInt("code", -1) == 200
+                }
+                "tx" -> {
+                    val map = parseCookies(ck)
+                    val uin = qqUinFromCookies(map)
+                    val numericId = song.id.trim().takeIf { it.matches(Regex("^\\d+$")) }
+                        ?: song.songId?.trim()?.takeIf { it.matches(Regex("^\\d+$")) }
+                        ?: ""
+                    if (uin.isBlank() || numericId.isBlank()) return@runCatching false
+                    val nowSec = System.currentTimeMillis() / 1000L
+                    val q = listOf(
+                        "id" to numericId,
+                        "type" to "3",
+                        "uin" to uin,
+                        "playtime" to playedSec.toString(),
+                        "songtime" to totalSec.toString(),
+                        "starttime" to maxOf(1L, nowSec - playedSec).toString(),
+                        "endtime" to nowSec.toString(),
+                        "g_tk" to qqGtk(qqMusicKeyFromCookies(map)).toString(),
+                        "format" to "json",
+                        "inCharset" to "utf8",
+                        "outCharset" to "utf-8",
+                    ).joinToString("&") { (k, v) -> "$k=${URLEncoder.encode(v, "UTF-8")}" }
+                    val req = Request.Builder()
+                        .url("https://stat6.y.qq.com/pc/fcgi-bin/cgi_music_webreport.fcg?$q")
+                        .header("User-Agent", CHROME_UA)
+                        .header("Referer", "https://y.qq.com/")
+                        .header("Cookie", ck)
+                        .get()
+                        .build()
+                    Http.client.newCall(req).execute().use { it.isSuccessful }
+                }
+                else -> false
+            }
+        }.getOrDefault(false)
+    }
+
     // ---------- Persistence ----------
     private fun loadFromDisk() {
         val file = storeFile ?: return
@@ -1997,6 +2827,9 @@ object PlatformAccountsService {
                     accountVipPriority = s.optBoolean("accountVipPriority", true),
                     mergeFavorites = s.optBoolean("mergeFavorites", false),
                     mergeRecent = s.optBoolean("mergeRecent", false),
+                    scrobbleEnabled = s.optBoolean("scrobbleEnabled", true),
+                    mergeDuplicateSongs = s.optBoolean("mergeDuplicateSongs", true),
+                    preferredPlayPlatform = PlaybackRacer.normalizeAccountPlatform(s.optString("preferredPlayPlatform", "")),
                 )
             }
             root.optJSONObject("accounts")?.let { accs ->
@@ -2053,7 +2886,10 @@ object PlatformAccountsService {
                 JSONObject()
                     .put("accountVipPriority", settings.accountVipPriority)
                     .put("mergeFavorites", settings.mergeFavorites)
-                    .put("mergeRecent", settings.mergeRecent),
+                    .put("mergeRecent", settings.mergeRecent)
+                    .put("scrobbleEnabled", settings.scrobbleEnabled)
+                    .put("mergeDuplicateSongs", settings.mergeDuplicateSongs)
+                    .put("preferredPlayPlatform", settings.preferredPlayPlatform),
             )
             val accs = JSONObject()
             for (p in PLATFORMS) {

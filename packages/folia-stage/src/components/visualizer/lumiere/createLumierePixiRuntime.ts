@@ -170,6 +170,8 @@ export class LumierePixiRuntime {
         return runtime;
     }
 
+    private contextAbort: AbortController | null = null;
+
     private install() {
         this.resizeToHost(true);
         this.app.ticker.add(this.renderFrame);
@@ -178,6 +180,22 @@ export class LumierePixiRuntime {
             if (this.options.paused) this.renderOnce();
         });
         this.resizeObserver.observe(this.options.host);
+        this.contextAbort = new AbortController();
+        const canvas = this.app.canvas;
+        canvas.addEventListener('webglcontextlost', (e) => {
+            e.preventDefault();
+            this.app.stop();
+        }, { signal: this.contextAbort.signal });
+        canvas.addEventListener('webglcontextrestored', () => {
+            if (this.destroyed) return;
+            this.width = 0;
+            this.height = 0;
+            this.builtWidth = 0;
+            this.builtHeight = 0;
+            this.resizeToHost(true);
+            if (!this.options.paused) this.app.start();
+            else this.renderOnce();
+        }, { signal: this.contextAbort.signal });
         this.renderOnce();
         if (!this.options.paused) this.app.start();
     }
@@ -502,13 +520,17 @@ export class LumierePixiRuntime {
             this.app.stop();
             this.renderOnce();
         } else {
+            this.resizeToHost(false);
             this.app.start();
+            if (!this.app.ticker.started) this.app.ticker.start();
         }
     }
 
     destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
+        this.contextAbort?.abort();
+        this.contextAbort = null;
         // 先放掉等交接的人，否则 pixiRuntimeHost 的 drain 循环会一直停在这个 promise 上。
         this.songSwap.settle(false);
         if (this.rebuildTimer !== null) clearTimeout(this.rebuildTimer);

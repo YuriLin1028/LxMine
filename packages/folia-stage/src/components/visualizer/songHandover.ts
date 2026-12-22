@@ -63,8 +63,31 @@ const hashWordSegments = (lines: Line[]): number => {
  * An empty string means "no words", which is deliberately ambiguous between "still loading"
  * and "instrumental" - only playback can tell those apart.
  */
+const hashLyricsContent = (lines: Line[]): number => {
+    let hash = 2166136261;
+    const mixChar = (str: string | undefined) => {
+        if (!str) {
+            hash = Math.imul(hash ^ 0xff, 16777619);
+            return;
+        }
+        hash = Math.imul(hash ^ str.length, 16777619);
+        for (let i = 0; i < str.length; i += 1) {
+            hash = Math.imul(hash ^ str.charCodeAt(i), 16777619);
+        }
+    };
+    for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        mixChar(line?.fullText);
+        mixChar(line?.translation);
+        mixChar((line as Line & { romanization?: string })?.romanization);
+    }
+    return hash >>> 0;
+};
+
 export const getLyricsSignature = (lines: Line[]): string =>
-    lines.length === 0 ? '' : `${lines.length}|${lines[0]?.fullText ?? ''}|${hashWordSegments(lines)}`;
+    lines.length === 0
+        ? ''
+        : `${lines.length}|${lines[0]?.fullText ?? ''}|${hashLyricsContent(lines)}|${hashWordSegments(lines)}`;
 
 export interface VisualizerSongCommit {
     seed: string | number | undefined;

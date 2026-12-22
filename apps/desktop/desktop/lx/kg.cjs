@@ -55,6 +55,11 @@ function mapKugouItems(lists) {
       hashes.flac = raw.SQFileHash;
       qualitys.push('flac');
     }
+    const resHash = String(raw.ResFileHash || raw.SuperFileHash || '').trim();
+    if (resHash) {
+      hashes.flac24bit = resHash;
+      qualitys.push('flac24bit');
+    }
     const duration = Number.parseInt(raw.Duration, 10);
     items.push({
       id: String(raw.FileHash),
@@ -81,7 +86,7 @@ function mapKugouItems(lists) {
 
 async function searchKugou(options) {
   const { query, page = 1, limit = 30, fetchImpl = globalThis.fetch, timeoutMs = 15_000 } = options;
-  const url = `https://songsearch.kugou.com/song_search_v2?platform=AndroidFilter&iscorrection=1&keyword=${encodeURIComponent(query)}&hifiquality=0&pagesize=${limit}&PrivilegeFilter=0&page=${page}`;
+  const url = `https://songsearch.kugou.com/song_search_v2?platform=AndroidFilter&iscorrection=1&keyword=${encodeURIComponent(query)}&hifiquality=1&pagesize=${limit}&PrivilegeFilter=0&page=${page}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('Kugou search timeout')), timeoutMs);
   let payload;

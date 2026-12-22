@@ -18,9 +18,9 @@ const { decodePlaylistFile, MAX_PLAYLIST_BYTES } = require('../shared/lx-playlis
 const { importSourceFiles } = require('./lx/import-files.cjs');
 const updater = require('./updater.cjs');
 const { HuaweiMusicService } = require('./huawei-music.cjs');
-const { PlatformAccountsService } = require('./platform-accounts.cjs');
+const { PlatformAccountsService, accountEntitledVip } = require('./platform-accounts.cjs');
 const { raceAccountAndLx } = require('../shared/playback-racer.cjs');
-const { qualityForBucket, isLosslessQuality } = require('../shared/quality-catalog.cjs');
+const { QUALITY_BUCKETS, normalizeQualityBucket, clampQualityForTier, qualityForBucket, isLosslessQuality } = require('../shared/quality-catalog.cjs');
 
 function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }) {
   const sourcesPath = defaultLxSourcesPath(userDataPath);
@@ -39,6 +39,11 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
   const downloads = new MusicDownloads({
     userDataPath,
     resolveUrl: (song, quality, opts) => resolveDownloadTrack(song, quality, opts || {}),
+    resolveLyric: (song) => songAssets({
+      ...song,
+      source: sourceOf(song) || String(song.lxSource || song.source || '').trim(),
+      singer: song.singer || song.artist || '',
+    }).catch(() => ({})),
     onChange: jobs => {
       for (const window of require('electron').BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) window.webContents.send('lxmine-downloads-changed', jobs);
@@ -58,6 +63,7 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
   }
   const trashFallback = targetPath => shell.trashItem(targetPath);
   handle('downloads', () => downloads.snapshot());
+  handle('download-sync-lyrics-set', enabled => downloads.setSyncLyricsEnabled(Boolean(enabled)));
   handle('cancel-download', id => downloads.cancel(String(id)));
   handle('pause-download', id => downloads.pause(String(id)));
   handle('resume-download', id => downloads.resume(String(id)));
@@ -97,6 +103,13 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
       await fs.promises.mkdir(path.dirname(save.filePath), { recursive: true });
       await fs.promises.copyFile(job.filePath, save.filePath);
       downloads.recordExportedPath(job.id, save.filePath);
+      const srcLrc = job.lyricPath && fs.existsSync(job.lyricPath) ? job.lyricPath : job.filePath.replace(/\.[^.]+$/, '.lrc');
+      if (srcLrc && srcLrc !== job.filePath && fs.existsSync(srcLrc)) {
+        const destLrc = save.filePath.replace(/\.[^.]+$/, '.lrc');
+        if (destLrc !== save.filePath) {
+          await fs.promises.copyFile(srcLrc, destLrc).catch(() => {});
+        }
+      }
     }
     return { canceled: false, filePath: save.filePath };
   });
@@ -147,6 +160,13 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
         if (path.resolve(dest) !== path.resolve(job.filePath)) {
           await fs.promises.copyFile(job.filePath, dest);
           downloads.recordExportedPath(job.id, dest);
+          const srcLrc = job.lyricPath && fs.existsSync(job.lyricPath) ? job.lyricPath : job.filePath.replace(/\.[^.]+$/, '.lrc');
+          if (srcLrc && srcLrc !== job.filePath && fs.existsSync(srcLrc)) {
+            const destLrc = dest.replace(/\.[^.]+$/, '.lrc');
+            if (destLrc !== dest) {
+              await fs.promises.copyFile(srcLrc, destLrc).catch(() => {});
+            }
+          }
         }
         saved += 1;
       } catch (_) {}
@@ -343,15 +363,50 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
     };
   }
 
+  function entitlementTierForBucket(bucket) {
+    const b = normalizeQualityBucket(bucket);
+    if (b === 'lx') return 3;
+    if (b === 'hw') {
+      const hw = huaweiMusic.getStatus();
+      if (!hw || !hw.loggedIn) return 0;
+      const m = hw.membership;
+      if (!m || !m.isVip || (m.expireMs > 0 && m.expireMs <= Date.now())) return 0;
+      if (m.isSuperDiamond === true || (Number(m.tier) || 0) >= 3) return 3;
+      if (m.isSvip === true || (Number(m.tier) || 0) >= 2) return 2;
+      if (m.isVip === true || (Number(m.tier) || 0) >= 1) return 1;
+      return 0;
+    }
+    const status = platformAccounts.getStatus();
+    const rec = status && status.accounts && status.accounts[b];
+    if (!accountEntitledVip(rec)) return 0;
+    if (rec.isSvip) return 2;
+    if (rec.isVip) return 1;
+    return 0;
+  }
+
+  function clampedQualityPrefs(rawPrefs, fallbackQuality) {
+    const out = {};
+    for (const b of QUALITY_BUCKETS) {
+      const raw = (rawPrefs && typeof rawPrefs === 'object' && rawPrefs[b]) || fallbackQuality || '128k';
+      out[b] = clampQualityForTier(b, raw, entitlementTierForBucket(b), '128k');
+    }
+    return out;
+  }
+
   async function resolveTrackUnified(song, quality = '128k', options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
     const status = platformAccounts.getStatus();
+    const safePrefs = clampedQualityPrefs(opts.qualityPrefs, quality);
+    const songBucket = normalizeQualityBucket(song && (song.lxSource || song.source || song.provider));
+    const safeQuality = clampQualityForTier(songBucket, quality, entitlementTierForBucket(songBucket), '128k');
     return raceAccountAndLx({
       song,
-      quality,
+      quality: safeQuality,
       options: {
         ...opts,
+        qualityPrefs: safePrefs,
         accountVipPriority: status.settings.accountVipPriority !== false,
+        preferredPlatform: status.settings.preferredPlayPlatform || '',
       },
       accountResolver: createUnifiedAccountResolver(),
       lxResolver: {
@@ -379,7 +434,14 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
       filters: [{ name: '音频文件', extensions: [extension] }] };
     const save = win ? await dialog.showSaveDialog(win, saveOpts) : await dialog.showSaveDialog(saveOpts);
     if (save.canceled || !save.filePath) return null;
-    return downloads.start({ url: resolved.url, song, quality: resolved.type || quality, filePath: save.filePath });
+    return downloads.start({
+      url: resolved.url,
+      song,
+      quality: resolved.type || quality,
+      qualityPrefs: options && options.qualityPrefs ? options.qualityPrefs : null,
+      filePath: save.filePath,
+      syncLyrics: options && options.syncLyrics !== undefined ? Boolean(options.syncLyrics) : undefined,
+    });
   });
   handle('download-batch', async (songs, quality = '128k', options = {}) => {
     const dlOpts = options && typeof options === 'object' ? options : {};
@@ -394,11 +456,14 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
     const picked = win ? await dialog.showOpenDialog(win, openOpts) : await dialog.showOpenDialog(openOpts);
     if (picked.canceled || !picked.filePaths?.[0]) return { canceled: true, started: 0, skipped: 0, failed: 0 };
     const folder = picked.filePaths[0];
-    const extension = isLosslessQuality(quality) ? 'flac' : 'mp3';
+    const safePrefs = clampedQualityPrefs(dlOpts.qualityPrefs, quality);
     let skipped = 0;
     const usedNames = new Set();
     const entries = [];
     for (const song of list) {
+      const songBucket = normalizeQualityBucket(song.lxSource || song.source || song.provider);
+      const songQ = qualityForBucket(safePrefs, songBucket, quality);
+      const extension = isLosslessQuality(songQ) ? 'flac' : 'mp3';
       const baseName = `${song.artist || song.singer || ''} - ${song.name}`.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^\s*-\s*/, '').slice(0, 160) || 'song';
       let fileName = `${baseName}.${extension}`;
       let suffix = 1;
@@ -412,7 +477,14 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
       }
       if (!fileName) continue;
       usedNames.add(fileName.toLowerCase());
-      entries.push({ song, quality, qualityPrefs: dlOpts.qualityPrefs || null, url: '', filePath: path.join(folder, fileName) });
+      entries.push({
+        song,
+        quality: songQ,
+        qualityPrefs: safePrefs,
+        syncLyrics: dlOpts.syncLyrics !== undefined ? Boolean(dlOpts.syncLyrics) : undefined,
+        url: '',
+        filePath: path.join(folder, fileName),
+      });
     }
     const started = downloads.enqueueBatch(entries);
     return { canceled: false, started, skipped, failed: 0, folder };
@@ -888,6 +960,10 @@ function registerLxMineIpc({ userDataPath, trusted, library, localMusicLibrary }
     const p = String(platform || '').trim();
     if (p === 'hw') return huaweiMusic.logout();
     return platformAccounts.logout(p);
+  });
+  handle('accounts-report-playback', (payload) => {
+    const p = payload && typeof payload === 'object' ? payload : {};
+    return platformAccounts.reportPlayback(p.song || null, Number(p.playedMs) || 0, Number(p.totalMs) || 0, Boolean(p.completed));
   });
   handle('accounts-toggle-favorite', async ({ platform, song, want } = {}) => {
     const p = String(platform || '').trim();

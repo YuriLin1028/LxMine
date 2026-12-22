@@ -1145,15 +1145,22 @@ window.lxmineStage = {
     if (!state) return;
     const nextVisible = state.visible !== false;
     const nextDetail = state.detail === true;
-    if (presentationState.visible === nextVisible && presentationState.detail === nextDetail) return;
+    const changed = presentationState.visible !== nextVisible || presentationState.detail !== nextDetail;
     presentationState.visible = nextVisible;
     presentationState.detail = nextDetail;
-    setStageVisible?.(nextVisible && nextDetail);
+    const active = nextVisible && nextDetail;
+    setStageVisible?.(active);
+    if (!changed && !active) return;
     syncAudioStream();
-    if (nextVisible && nextDetail) {
+    if (active) {
       lastPushedSec = -1;
       ensureTickLoop();
       signalVisualReadySoon();
+      if (changed) {
+        requestAnimationFrame(() => {
+          window.dispatchEvent(new Event('resize'));
+        });
+      }
     } else if (!nextVisible && !isWallpaperHost && rafHandle) {
       cancelAnimationFrame(rafHandle);
       rafHandle = 0;
@@ -1453,7 +1460,14 @@ function FoliaStageApp() {
     setStageVisible = setVisible;
     // Sync any metadata or visibility updates that arrived before React mounted this effect.
     setMeta(latestMeta);
-    setVisible(stageVisible);
+    const liveVisible = presentationState.visible && presentationState.detail;
+    setVisible(liveVisible);
+    if (liveVisible) {
+      ensureTickLoop();
+      requestAnimationFrame(() => {
+        window.dispatchEvent(new Event('resize'));
+      });
+    }
     notifyHost('ready');
     if (latestMeta.mode) signalVisualReadySoon();
     return () => {

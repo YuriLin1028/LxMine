@@ -31,6 +31,8 @@ interface KgItem {
   Duration?: string;
   HQFileHash?: string;
   SQFileHash?: string;
+  ResFileHash?: string;
+  SuperFileHash?: string;
   Image?: string;
   trans_param?: KgTransParam;
   Grp?: KgItem[];
@@ -162,6 +164,7 @@ function buildKugouQualitys(entry: KgItem): string[] {
   const qualitys: string[] = ['128k'];
   if (entry.HQFileHash) qualitys.push('320k');
   if (entry.SQFileHash) qualitys.push('flac');
+  if (entry.ResFileHash || entry.SuperFileHash) qualitys.push('flac24bit');
   return qualitys;
 }
 
@@ -212,7 +215,7 @@ async function requestText(
 
 /** 酷狗：song_search_v2，拍平 Grp 子项并按 Audioid+FileHash 去重。 */
 async function searchKugou(keyword: string, page: number, limit: number): Promise<LxSearchResult> {
-  const url = `https://songsearch.kugou.com/song_search_v2?platform=AndroidFilter&iscorrection=1&keyword=${encodeURIComponent(keyword)}&hifiquality=0&pagesize=${limit}&PrivilegeFilter=0&page=${page}`;
+  const url = `https://songsearch.kugou.com/song_search_v2?platform=AndroidFilter&iscorrection=1&keyword=${encodeURIComponent(keyword)}&hifiquality=1&pagesize=${limit}&PrivilegeFilter=0&page=${page}`;
   const headers: HttpHeaders = { 'User-Agent': 'Mozilla/5.0 LxMine/0.1' };
   const text = await requestText(url, http.RequestMethod.GET, '', headers);
   const payload = JSON.parse(text) as KgResponse;
@@ -233,7 +236,7 @@ async function searchKugou(keyword: string, page: number, limit: number): Promis
     items.push({
       source: 'kg',
       hash: entry.FileHash,
-      hashes: { '128k': entry.FileHash, '320k': entry.HQFileHash ?? '', 'flac': entry.SQFileHash ?? '' },
+      hashes: { '128k': entry.FileHash, '320k': entry.HQFileHash ?? '', 'flac': entry.SQFileHash ?? '', 'flac24bit': entry.ResFileHash ?? entry.SuperFileHash ?? '' },
       id: entry.FileHash,
       name: decodeName(entry.SongName),
       singer: formatSinger(entry.SingerName),

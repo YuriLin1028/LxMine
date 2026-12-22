@@ -179,6 +179,9 @@
       }
       if (op !== null) {
         rules.push('#album-bg.visible, #album-bg-next.visible { opacity: ' + op.toFixed(3) + ' !important; }');
+        if (typeof SONIC_WORKSHOP_PRESET_INDEX !== 'undefined' && typeof fx !== 'undefined' && fx && Number(fx.preset) === SONIC_WORKSHOP_PRESET_INDEX) {
+          rules.push('#album-bg, #album-bg-next { display: block !important; z-index: 0 !important; }');
+        }
         if (op > 0.005) {
           rules.push('#sonic-workshop-layer { mix-blend-mode: screen !important; }');
         }

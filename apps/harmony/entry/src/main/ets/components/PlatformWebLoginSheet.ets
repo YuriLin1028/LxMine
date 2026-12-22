@@ -9,6 +9,7 @@ import {
   kugouTokenFromMap,
   kuwoUserIdFromMap,
   kuwoTokenFromMap,
+  clearPlatformWebSessionAsync,
 } from '../services/PlatformAccountsService';
 import { musicButtonPress } from './MaterialControls';
 import { TEXT, MUTED, ACCENT, ON_ACCENT } from './Theme';
@@ -96,7 +97,7 @@ export struct PlatformWebLoginSheet {
 
   private cookieDomainsFor(p: string): string[] {
     if (p === 'tx') return ['https://y.qq.com', 'https://u.y.qq.com', 'https://c.y.qq.com'];
-    if (p === 'kg') return ['https://www.kugou.com', 'https://m.kugou.com', 'https://vip.kugou.com'];
+    if (p === 'kg') return ['https://www.kugou.com', 'https://m.kugou.com', 'https://vip.kugou.com', 'https://login.kugou.com', 'https://user.kugou.com', 'https://kugou.com'];
     if (p === 'kw') return ['https://www.kuwo.cn', 'https://m.kuwo.cn'];
     return ['https://music.163.com', 'https://interface3.music.163.com'];
   }
@@ -240,12 +241,35 @@ export struct PlatformWebLoginSheet {
       } else {
         Stack() {
           ForEach([this.webReloadSeq], (_seq: number) => {
-            Web({ src: this.frozenUrl, controller: this.controller })
+            Web({ src: 'about:blank', controller: this.controller })
               .javaScriptAccess(true)
               .domStorageAccess(true)
+              .multiWindowAccess(true)
+              .allowWindowOpenMethod(true)
               .width('100%')
               .height('100%')
               .borderRadius(18)
+              .onControllerAttached(() => {
+                if (this.disposed) return;
+                if (this.platform !== 'hw') {
+                  try {
+                    this.controller.setCustomUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36');
+                  } catch (_) {}
+                }
+                try { this.controller.removeCache(true); } catch (_) {}
+                clearPlatformWebSessionAsync(this.platform).finally(() => {
+                  if (this.disposed || this.captured) return;
+                  try {
+                    this.controller.loadUrl(this.frozenUrl);
+                  } catch (_) {}
+                });
+              })
+              .onWindowNew((event) => {
+                if (!this.disposed && event && event.targetUrl && (event.targetUrl.startsWith('http://') || event.targetUrl.startsWith('https://'))) {
+                  try { this.controller.loadUrl(event.targetUrl); } catch (_) {}
+                }
+                try { event.handler.setWebController(null); } catch (_) {}
+              })
               .onPageEnd(() => {
                 if (this.disposed || this.captured) return;
               if (this.platform !== 'hw') {

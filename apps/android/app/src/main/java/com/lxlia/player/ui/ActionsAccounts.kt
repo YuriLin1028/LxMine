@@ -107,7 +107,13 @@ fun AppViewModel.refreshAccountsStateFromService() {
 fun AppViewModel.accountsSummaryDetail(): String {
     val tags = ArrayList<String>()
     if (huaweiStatus.loggedIn) {
-        val hwVip = if (huaweiStatus.membership?.isVip == true) "VIP" else "已登录"
+        val m = huaweiStatus.membership
+        val hwVip = when {
+            m?.isSuperDiamond == true || (m?.tier ?: 0) >= 3 -> "超钻"
+            m?.isSvip == true || (m?.tier ?: 0) >= 2 -> "超级会员"
+            m?.isVip == true -> "VIP"
+            else -> "已登录"
+        }
         tags.add("华为($hwVip)")
     }
     val names = mapOf("tx" to "QQ音乐", "wy" to "网易云", "kg" to "酷狗", "kw" to "酷我")
@@ -133,10 +139,20 @@ fun AppViewModel.updateAccountsSettings(
     accountVipPriority: Boolean? = null,
     mergeFavorites: Boolean? = null,
     mergeRecent: Boolean? = null,
+    scrobbleEnabled: Boolean? = null,
+    mergeDuplicateSongs: Boolean? = null,
+    preferredPlayPlatform: String? = null,
 ) {
     val prevMergeFav = isMergedPlatformFavorites()
     val prevMergeRec = isMergedPlatformRecent()
-    accountsStatus = PlatformAccountsService.updateSettings(accountVipPriority, mergeFavorites, mergeRecent)
+    accountsStatus = PlatformAccountsService.updateSettings(
+        accountVipPriority = accountVipPriority,
+        mergeFavorites = mergeFavorites,
+        mergeRecent = mergeRecent,
+        scrobbleEnabled = scrobbleEnabled,
+        mergeDuplicateSongs = mergeDuplicateSongs,
+        preferredPlayPlatform = preferredPlayPlatform,
+    )
     if (mergeFavorites != null || mergeRecent != null) {
         HuaweiMusicService.saveConfig(
             huaweiStatus.config.copy(
@@ -151,10 +167,22 @@ fun AppViewModel.updateAccountsSettings(
         reconcileHuaweiLibraryPlaylists()
         reconcileAllPlatformAccountFavorites()
     }
+    if (mergeDuplicateSongs != null || preferredPlayPlatform != null) {
+        openedPlaylist?.let { cur ->
+            when {
+                cur.isFavorite -> openedPlaylist = cur.copy(songs = displayFavoriteSongs())
+                cur.kind == "recent" -> openedPlaylist = cur.copy(songs = displayRecentSongs())
+            }
+        }
+    }
+    val prefLabels = mapOf("" to "自动", "hw" to "华为音乐", "tx" to "QQ 音乐", "wy" to "网易云音乐", "kg" to "酷狗音乐", "kw" to "酷我音乐")
     val msg = when {
         accountVipPriority != null -> if (accountVipPriority) "已开启会员账号优先并发竞速" else "已切换为第三方音源优先"
         mergeFavorites != null -> if (mergeFavorites) "已实时合并各平台收藏到「我的收藏」" else "已拆分为独立平台收藏歌单"
         mergeRecent != null -> if (mergeRecent) "已实时合并各平台最近播放" else "已拆分为独立平台最近播放歌单"
+        mergeDuplicateSongs != null -> if (mergeDuplicateSongs) "已开启多平台同名歌曲去重合并" else "已关闭同名歌曲去重合并"
+        preferredPlayPlatform != null -> "优先播放平台已设为：${prefLabels[preferredPlayPlatform] ?: "自动"}"
+        scrobbleEnabled != null -> if (scrobbleEnabled) "已开启听歌时长上报至原平台" else "已关闭听歌时长上报"
         else -> ""
     }
     if (msg.isNotBlank()) notify(msg, 1800)
@@ -263,6 +291,9 @@ fun AppViewModel.reconcileAllPlatformAccountFavorites(
 fun AppViewModel.openAccountWebLogin(platform: String, autofill: Pair<String, String>? = null) {
     if (platform == "hw") { notify("此版本未安装华为音乐接入模块", 2200); return }
     val alreadyLoggedIn = isPlatformLoggedIn(platform)
+    // 每次打开网页登录先清理该平台及第三方 SSO 的 WebView 残留 Cookie/Storage，
+    // 保证退出重登或切换账号时不会自动秒登回原账号。
+    PlatformAccountsService.clearPlatformWebSession(platform)
     accountWebLoginRelogin = alreadyLoggedIn
     accountWebLoginSessionId += 1
     accountWebLoginPlatform = platform
@@ -290,7 +321,10 @@ fun AppViewModel.refreshPlatformAccount(platform: String) {
         try {
             val rec = PlatformAccountsService.refreshAccount(platform)
             refreshAccountsStateFromService()
-            notify("${label}会员状态已刷新：${rec.vipLabel}", 2200)
+            val verified = accountsStatus.accounts[platform]
+            if (rec.lastError.isNotBlank() || verified?.membershipVerified != true) {
+                notify("会员权益未能核实，请检查登录状态和网络后重试")
+            } else notify("${label}会员状态已刷新：${verified.vipLabel}", 2200)
         } catch (e: Exception) {
             notify("刷新失败：${e.message}", 2400)
         }

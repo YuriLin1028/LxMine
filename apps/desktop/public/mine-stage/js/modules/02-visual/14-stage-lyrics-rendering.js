@@ -2868,6 +2868,17 @@ function stageLyricTrackKeyForMode(mode) {
   var last = lyricsLines && lyricsLines.length ? lyricsLines[lyricsLines.length - 1] : null;
   var song = Array.isArray(playQueue) && currentIdx >= 0 && playQueue[currentIdx] ? playQueue[currentIdx] : null;
   var songKey = song ? (typeof songProviderKey === 'function' ? songProviderKey(song) : String(song.id || song.mid || song.name || '')) : '';
+  var transHash = 2166136261;
+  if (Array.isArray(lyricsLines)) {
+    for (var ti = 0; ti < lyricsLines.length; ti++) {
+      var tt = normalizeLyricTranslationText(lyricsLines[ti] && lyricsLines[ti].translation);
+      if (!tt) continue;
+      transHash = Math.imul(transHash ^ ti, 16777619);
+      for (var tc = 0; tc < tt.length; tc++) {
+        transHash = Math.imul(transHash ^ tt.charCodeAt(tc), 16777619);
+      }
+    }
+  }
   return [
     'track',
     songKey,
@@ -2885,6 +2896,7 @@ function stageLyricTrackKeyForMode(mode) {
     first ? normalizeStageLyricText(first.text).slice(0, 16) : '',
     last ? normalizeStageLyricText(last.text).slice(0, 16) : '',
     lyricsTranslationLines ? lyricsTranslationLines.length : 0,
+    (transHash >>> 0).toString(36),
     first ? normalizeLyricTranslationText(first.translation) : '',
     last ? normalizeLyricTranslationText(last.translation) : ''
   ].join('|');

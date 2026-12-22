@@ -270,6 +270,8 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     var queue by mutableStateOf<List<Song>>(emptyList())
     var roamMode by mutableStateOf(false)
     var roamLoading by mutableStateOf(false)
+    var roamIpodMode by mutableStateOf(false)
+    var roamIpodLocked by mutableStateOf(false)
     internal val roamPool = mutableListOf<Song>()
     internal val roamHistory = mutableListOf<Song>()
     internal val roamSeenKeys = mutableListOf<String>()
@@ -443,13 +445,77 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     var qualityPrefs by mutableStateOf(com.lxlia.player.model.QualityCatalog.normalizePrefs(null, "128k"))
     var currentResolvedSourceId by mutableStateOf("")
     var currentResolvedSourceName by mutableStateOf("")
+    var currentActualQuality by mutableStateOf("")
+    internal var pendingQualitySwitchKey: String = ""
+    internal var pendingQualitySwitchTarget: String = ""
+    internal var desiredPlayDuringSwitch: Boolean = false
+    internal var autoMixPreloadedSourceId: String = ""
+    internal var autoMixPreloadedSourceName: String = ""
+    internal var autoMixPreloadedQuality: String = ""
+
+    internal val refreshingQuality = mutableSetOf<String>()
+
+    fun entitlementTierForBucket(bucket: String): Int {
+        val b = com.lxlia.player.model.QualityCatalog.normalizeBucket(bucket)
+        if (b == "lx") return 3
+        if (b == "hw") {
+            if (!huaweiStatus.loggedIn) return 0
+            val m = huaweiStatus.membership ?: return 0
+            if (!m.isVip || (m.expireMs > 0L && m.expireMs <= System.currentTimeMillis())) return 0
+            return when {
+                m.isSuperDiamond || m.tier >= 3 -> 3
+                m.isSvip || m.tier >= 2 -> 2
+                m.isVip || m.tier >= 1 -> 1
+                else -> 0
+            }
+        }
+        val rec = accountsStatus.accounts[b] ?: return 0
+        if (!com.lxlia.player.lx.PlatformAccountsService.isEntitledVip(rec)) return 0
+        return when {
+            rec.isSvip -> 2
+            rec.isVip -> 1
+            else -> 0
+        }
+    }
+
+    fun bucketQualityDetail(bucket: String): String {
+        val b = com.lxlia.player.model.QualityCatalog.normalizeBucket(bucket)
+        if (b == "lx") return "已导入第三方 LX 音源脚本播放与下载优先档位"
+        val tier = entitlementTierForBucket(b)
+        if (b == "hw") {
+            if (!huaweiStatus.loggedIn) return "未登录华为音乐账号，仅可选标准音质"
+            return when {
+                tier >= 3 -> "超钻会员 · Hi-Res、超高清与空间音频以实际返回为准"
+                tier >= 2 -> "超级音乐会员 · Hi-Res 以单曲授权为准"
+                tier >= 1 -> "音乐会员 · 高清 HQ、无损 SQ、Hi-Res 以单曲授权为准"
+                else -> "普通账号 · 仅可选标准音质"
+            }
+        }
+        val rec = accountsStatus.accounts[b]
+        if (rec == null || !rec.loggedIn) return "未登录官方账号，仅可选基础免费音质"
+        return when {
+            tier >= 2 -> "SVIP 会员 · 已解锁全部高阶无损与母带音质（超限时自动适配）"
+            tier >= 1 -> "VIP 会员 · 已解锁无损音质（更高母带档位需 SVIP）"
+            else -> "普通账号 · 仅可选免费音质（高音质需对应平台会员）"
+        }
+    }
 
     fun activeQualityChannelLabel(bucketOverride: String? = null): String {
         val b = com.lxlia.player.model.QualityCatalog.normalizeBucket(bucketOverride ?: activeQualityBucket())
         val bLabel = com.lxlia.player.model.QualityCatalog.bucketLabel(b)
-        if (b != "lx") return "${bLabel}官方源"
-        val sn = currentResolvedSourceName.trim()
-        return if (sn.isNotEmpty()) "第三方音源 · $sn" else "第三方音源"
+        val base = if (b != "lx") {
+            "${bLabel}官方源"
+        } else {
+            val sn = currentResolvedSourceName.trim()
+            if (sn.isNotEmpty()) "第三方音源 · $sn" else "第三方音源"
+        }
+        val act = currentActualQuality.trim()
+        if (act.isEmpty()) return base
+        val actNorm = com.lxlia.player.model.QualityCatalog.normalizeValue(b, act, "")
+        val selNorm = com.lxlia.player.model.QualityCatalog.normalizeValue(b, effectiveQualityForSong(), "")
+        if (actNorm.isEmpty()) return base
+        val actShort = com.lxlia.player.model.QualityCatalog.shortLabelFor(b, actNorm)
+        return if (selNorm.isNotEmpty() && actNorm != selNorm) "$base · 实际输出 $actShort" else "$base · 实际 $actShort"
     }
 
     fun activeQualityBucket(songOverride: Song? = null): String {
@@ -472,7 +538,8 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
 
     fun effectiveQualityForSong(songOverride: Song? = null): String {
         val b = activeQualityBucket(songOverride)
-        return com.lxlia.player.model.QualityCatalog.qualityFor(qualityPrefs, b, quality)
+        val raw = com.lxlia.player.model.QualityCatalog.qualityFor(qualityPrefs, b, quality)
+        return com.lxlia.player.model.QualityCatalog.clampForTier(b, raw, entitlementTierForBucket(b), "128k")
     }
     private var styleValue by mutableStateOf("mine-7")
     var resolvedStyleName by mutableStateOf("mine-7")
@@ -589,6 +656,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     var soundfieldCalStatus by mutableStateOf("")
     internal var pendingSoundfieldCalibration: Boolean = false
     internal var lastSoundfieldMetaAt: Long = 0L
+    internal var lastSoundfieldLyricsSig: String = ""
     internal var sfBarrierHoldActive: Boolean = false
     internal var sfBarrierCommitJob: kotlinx.coroutines.Job? = null
     internal var sfPeerSongKey: String = ""
@@ -715,6 +783,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     internal var listenTrackAccumMs: Long = 0L
     internal var listenTrackLastTickAt: Long = 0L
     internal var listenTrackCommitted: Boolean = false
+    internal var listenTrackScrobbled: Boolean = false
     var sleepMode by mutableStateOf("off")
     var sleepEndAt by mutableStateOf(0L)
     var sleepFinishSong by mutableStateOf(false)
@@ -739,12 +808,24 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     var sourcesClosing by mutableStateOf(false)
     var startupAnimation by mutableStateOf(false)
     var resumeOnStartup by mutableStateOf(false)
+    var downloadSyncLyrics by mutableStateOf(false)
+    var confirmClearLocalOpen by mutableStateOf(false)
     var allowLandscapeWhenLocked by mutableStateOf(true)
     var mixWithOthers by mutableStateOf(false)
     var refreshAlgoOnDoubleTap by mutableStateOf(true)
     var algoRefreshSeed by mutableStateOf(0)
     var lanAutoSync by mutableStateOf(false)
     var lanHandoffEnabled by mutableStateOf(true)
+    var systemHandoff by mutableStateOf(false)
+    var handoffNoticeBlocked by mutableStateOf(false)
+    var handoffPicking by mutableStateOf(false)
+    internal var handoffCandidates: List<com.lxlia.player.lx.LanDevice> = emptyList()
+    internal val handoffNotice = HandoffNotice(app, viewModelScope,
+        onIgnore = { dismissLanHandoff(handoffCandidates) },
+        onFailure = {
+            handoffNoticeBlocked = true
+            handoffNoticeFallback()
+        })
     var lanHandoffPeers by mutableStateOf<List<com.lxlia.player.lx.LanDevice>>(emptyList())
     var islandAlign by mutableStateOf("auto")
     var islandWidthDelta by mutableStateOf(0)
@@ -834,9 +915,32 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         PlaybackController.currentResolvedSourceIdProvider = {
             engine.lastWinnerSourceId.ifEmpty { activeId }
         }
-        engine.onResolvedSourceChanged = { resolvedId, resolvedName ->
-            currentResolvedSourceId = resolvedId
-            currentResolvedSourceName = resolvedName
+        engine.onResolvedSourceChanged = { songKey, resolvedId, resolvedName, resolvedQuality ->
+            val curKey = selected?.key ?: PlaybackController.current?.key
+            if (curKey.isNullOrEmpty() || songKey == curKey || songKey == matchedFromSongKey) {
+                currentResolvedSourceId = resolvedId
+                currentResolvedSourceName = resolvedName
+                currentActualQuality = resolvedQuality
+                if (pendingQualitySwitchKey == songKey && pendingQualitySwitchTarget.isNotEmpty()) {
+                    val req = pendingQualitySwitchTarget
+                    pendingQualitySwitchKey = ""
+                    pendingQualitySwitchTarget = ""
+                    val deliveredBucket = com.lxlia.player.model.QualityCatalog.normalizeBucket(
+                        if (resolvedId.startsWith("account:")) resolvedId else "lx"
+                    )
+                    val reqNorm = com.lxlia.player.model.QualityCatalog.normalizeValue(deliveredBucket, req, "128k")
+                    val actNorm = com.lxlia.player.model.QualityCatalog.normalizeValue(deliveredBucket, resolvedQuality.ifBlank { reqNorm }, reqNorm)
+                    val actLabel = com.lxlia.player.model.QualityCatalog.labelFor(deliveredBucket, actNorm)
+                    if (actNorm != reqNorm) {
+                        val message = if (deliveredBucket == "hw" && reqNorm == "ultrahd")
+                            "华为返回 $actLabel，未启用华为原版的 AI 超高清增强"
+                        else "本次实际播放 $actLabel"
+                        notify(message, 3200)
+                    } else {
+                        notify("已切换至 ${com.lxlia.player.model.QualityCatalog.bucketLabel(deliveredBucket)} · $actLabel", 1800)
+                    }
+                }
+            }
         }
         PlaybackController.hasOtherSourceChecker = { excluded ->
             engine.sources.any { it.id !in excluded }
@@ -856,6 +960,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
                 forceResolve = true,
                 preferCrossPlatform = preferCross,
                 excludeUrls = excludeUrls,
+                updateResolvedMeta = true,
             )
         }
         PlaybackController.onPreviewRecovered = { tip ->
@@ -872,6 +977,9 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         }
         PlaybackController.onError = { _ ->
             resolving = false
+            desiredPlayDuringSwitch = false
+            pendingQualitySwitchKey = ""
+            pendingQualitySwitchTarget = ""
         }
         PlaybackController.onSourceReady = { song, url ->
             val keyMatches = selected?.key == song.key ||
@@ -880,6 +988,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             if (keyMatches) {
                 playbackUrl = url
                 resolving = false
+                desiredPlayDuringSwitch = false
                 val targetSong = selected ?: song
                 if (lyrics.isEmpty() && lyricLoadingKey != targetSong.key && lyricLoadingKey != song.key) {
                     loadLyricsFor(targetSong)
@@ -896,11 +1005,29 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         PlaybackController.startSpatialMonitor(app) { st ->
             viewModelScope.launch(Dispatchers.Main.immediate) {
                 spatialHardwareStatus = st
+                checkHuaweiSpatialRoute()
             }
+        }
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(1200L)
+            val accSnap = com.lxlia.player.lx.PlatformAccountsService.status()
+            var anyRefreshed = false
+            for (provider in listOf("tx", "wy", "kg", "kw")) {
+                if (accSnap.accounts[provider]?.loggedIn == true) {
+                    runCatching {
+                        kotlinx.coroutines.withContext(Dispatchers.IO) {
+                            com.lxlia.player.lx.PlatformAccountsService.refreshAccount(provider)
+                        }
+                    }
+                    anyRefreshed = true
+                }
+            }
+            if (anyRefreshed) refreshAccountsStateFromService()
         }
         PlaybackController.onBluetoothAudioChanged = { connected ->
             viewModelScope.launch(Dispatchers.Main.immediate) {
                 bluetoothAudioConnected = connected
+                checkHuaweiSpatialRoute()
             }
         }
         PlaybackController.startBluetoothMonitor(app)
@@ -968,6 +1095,13 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             selected = nextSong
             playbackUrl = nextUrl
             resolving = false
+            desiredPlayDuringSwitch = false
+            currentResolvedSourceId = autoMixPreloadedSourceId
+            currentResolvedSourceName = autoMixPreloadedSourceName
+            currentActualQuality = autoMixPreloadedQuality
+            autoMixPreloadedSourceId = ""
+            autoMixPreloadedSourceName = ""
+            autoMixPreloadedQuality = ""
             positionMs = PlaybackController.positionMs
             livePositionMs = positionMs
             lastPositionUiAt = System.currentTimeMillis()
@@ -997,7 +1131,9 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
                 listenTrackAccumMs = 0L
                 listenTrackLastTickAt = 0L
                 listenTrackCommitted = false
+                listenTrackScrobbled = false
                 playbackUrl = ""
+                currentActualQuality = ""
                 resolving = true
                 // 切歌瞬间同步控制器当前起播位置并清空上一首歌词，同时并发拉取新歌词（#5）
                 val initPos = PlaybackController.positionMs.coerceAtLeast(0L)
@@ -1028,10 +1164,34 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             }
         }
         localMusic.onError = { error = sanitizeUiError(it) }
-        downloads.urlResolver = { song, _ ->
-            val info = engine.songInfo(engine.resolveIdentity(song))
-            val url = engine.resolveUrl(song)
-            url to info.type
+        downloads.urlResolver = { song, requestedQuality ->
+            val hit = engine.resolveUrlWithMeta(song, forceResolve = true, silent = true, qualityOverride = requestedQuality)
+            hit.url to hit.actualQuality.ifBlank { requestedQuality }
+        }
+        downloads.lyricResolver = { song ->
+            val media = runCatching { engine.lyricAndCoverBundle(song, needTranslation = true, needRomaji = false) }.getOrNull()
+            if (media == null || media.lines.isEmpty()) "" else buildString {
+                if (song.name.isNotBlank()) append("[ti:${song.name}]\n")
+                if (song.singer.isNotBlank()) append("[ar:${song.singer}]\n")
+                if (song.albumName.isNotBlank()) append("[al:${song.albumName}]\n")
+                fun fmtTag(ms: Long): String {
+                    val m = (ms.coerceAtLeast(0L) / 60000L).toString().padStart(2, '0')
+                    val s = ((ms.coerceAtLeast(0L) % 60000L) / 1000L).toString().padStart(2, '0')
+                    val cs = ((ms.coerceAtLeast(0L) % 1000L) / 10L).toString().padStart(2, '0')
+                    return "[$m:$s.$cs]"
+                }
+                val transMap = media.translation.associateBy { it.timeMs / 250L }
+                for (line in media.lines) {
+                    val txt = line.text.trim()
+                    if (txt.isEmpty()) continue
+                    val tag = fmtTag(line.timeMs)
+                    append(tag).append(txt).append('\n')
+                    val tr = (transMap[line.timeMs / 250L] ?: transMap[line.timeMs / 250L - 1L] ?: transMap[line.timeMs / 250L + 1L])?.text?.trim().orEmpty()
+                    if (tr.isNotEmpty() && tr != txt) {
+                        append(tag).append(tr).append('\n')
+                    }
+                }
+            }.trim()
         }
         downloads.onError = { detail ->
             val clean = sanitizeUiError(detail)
@@ -1048,6 +1208,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
                     stateChanged = true
                 }
                 if (item.state == "complete" && previous != null && previous.state != "complete") {
+                    localMusic.unmarkDismissedDownloads(listOf(item.song.key))
                     notify("下载完成：${item.song.name}", 2200)
                 }
             }
@@ -1057,8 +1218,10 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
                 downloadItems = items
             }
             if (stateChanged) {
-                val completed = items.filter { it.state == "complete" }.map { com.lxlia.player.lx.DownloadTrack(it.song, it.path) }
-                val signature = completed.map { it.path }
+                val completed = items.filter { it.state == "complete" }.map {
+                    com.lxlia.player.lx.DownloadTrack(it.song, it.path, downloads.readLyricText(it))
+                }
+                val signature = completed.map { "${it.path}|${it.lyric.length}" }
                 if (completed.isNotEmpty() && signature != adoptedDownloads) {
                     adoptedDownloads = signature
                     localMusic.adoptDownloads(completed)
@@ -1085,6 +1248,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
                     listenTrackSong = song
                     listenTrackAccumMs = 0L
                     listenTrackCommitted = false
+                    listenTrackScrobbled = false
                 }
                 val dislikedSet = dislikedKeys.toSet()
                 val blockedNorms = blockedArtists.map { com.lxlia.player.lx.HomeFeedApi.normArtistToken(it) }.filter { it.isNotEmpty() }.toSet()
@@ -1140,18 +1304,29 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         return out
     }
 
+    private fun reportListenTime(song: Song, dur: Long, completed: Boolean) {
+        val played = listenTrackAccumMs
+        if (listenTrackScrobbled || played < (if (completed) 15_000L else 30_000L)) return
+        listenTrackScrobbled = true
+        if (!accountsStatus.settings.scrobbleEnabled) return
+        viewModelScope.launch {
+            runCatching { com.lxlia.player.lx.PlatformAccountsService.reportPlayback(song, played, dur, completed) }
+        }
+    }
+
     internal fun flushListenHabit(completed: Boolean) {
         val song = listenTrackSong ?: return
-        if (listenTrackCommitted) return
         val now = System.currentTimeMillis()
         if (listenTrackLastTickAt > 0L) {
             listenTrackAccumMs += (now - listenTrackLastTickAt).coerceIn(0L, 10_000L)
             listenTrackLastTickAt = 0L
         }
         val dur = maxOf(duration, song.durationMs)
-        val listened = listenTrackAccumMs
+        val listened = if (completed) maxOf(listenTrackAccumMs, dur) else listenTrackAccumMs
         val ratio = if (dur > 0L) listened.toDouble() / dur.toDouble() else 0.0
         val isComplete = completed || ratio >= 0.65 || listened >= 90_000L
+        reportListenTime(song, dur, completed)
+        if (listenTrackCommitted) return
         val isEarlySkip = !isComplete && listened in 1_500L..19_999L && dur > 45_000L && ratio < 0.22
         val delta = when {
             isComplete -> 3.6
@@ -1195,11 +1370,12 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             }
             listenTrackLastTickAt = now
             val dur = maxOf(duration, selected?.durationMs ?: 0L)
+            listenTrackSong?.let { reportListenTime(it, dur, false) }
             if (!listenTrackCommitted && (listenTrackAccumMs >= 90_000L || (dur > 30_000L && listenTrackAccumMs >= (dur * 0.65).toLong()))) {
-                flushListenHabit(completed = true)
+                flushListenHabit(completed = false)
             }
         }
-        if (now - lastPositionUiAt >= if (showPlayer) 200 else 1000) {
+        if (now - lastPositionUiAt >= if (showPlayer || roamIpodMode) 200 else 1000) {
             lastPositionUiAt = now
             positionMs = time
         }
@@ -1288,12 +1464,14 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             deviceId = { deviceId },
             deviceName = { deviceName },
             devices = { devices },
+            httpPort = { lanPort },
             trustTokenFor = { peerId -> trustedMap[peerId]?.token ?: "" },
             verifyTrust = { peerId, token -> verifyTrustedPeer(peerId, token) },
             onState = { snap ->
                 viewModelScope.launch {
                     val prevMode = soundfieldState.mode
                     soundfieldState = snap
+                    if (prevMode != snap.mode) refreshLanHandoffCandidate()
                     if (snap.mode == "slave") {
                         if (prevMode != "slave") {
                             notify("已加入多设备声场 · 点击播放页右上角可随时调节", 2600)
@@ -1332,6 +1510,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
                         if (!PlaybackController.playing) {
                             PlaybackController.resume()
                         }
+                        playing = true
                         syncPlaybackState()
                         pushSoundfieldPlaybackMeta(force = true, fromBarrier = true)
                     }
@@ -1355,6 +1534,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
             },
         )
         lanSsid = lanDiscovery?.ssid ?: ""
+        lanSyncServer?.onSoundfieldLyrics = { com.lxlia.player.audio.SoundfieldEngine.getLeaderLyricsPayload() }
         lanSyncServer?.onIncomingChanged = {
             viewModelScope.launch {
                 if (!applying) {
@@ -1428,7 +1608,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
                 settings[com.lxlia.player.core.PrivateTestSources.SEEDED_SETTING] = privateHash
             }
         }
-        engine.restore(sources, restoredActiveId.ifEmpty { sources.firstOrNull()?.id.orEmpty() }, quality)
+        engine.restore(sources, restoredActiveId.ifEmpty { sources.firstOrNull()?.id.orEmpty() }, quality, qualityPrefs)
         engine.onSourcesChanged = {
             sources = engine.sources
             activeId = engine.activeId
@@ -1480,6 +1660,8 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         settings["lxmine_lyric_scale"] = Math.round(lyricPrefs.lyricScale * 100.0) / 100.0
         updateStageTranslations()
         resumeOnStartup = settings["lxmine_resume_on_startup"] == true
+        downloadSyncLyrics = settings["lxmine_download_sync_lyrics"] == true
+        downloads.syncLyricsEnabled = downloadSyncLyrics
         allowLandscapeWhenLocked = (settings["lxmine_allow_landscape_when_locked"] as? Boolean)
             ?: (settings["lxmine_allow_landscape_locked"] as? Boolean)
             ?: true
@@ -1488,6 +1670,8 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         refreshAlgoOnDoubleTap = (settings["lxmine_refresh_algo_double_tap"] as? Boolean) ?: true
         lanAutoSync = settings["lxmine_lan_auto_sync"] == true
         lanHandoffEnabled = (settings["lxmine_lan_handoff_island"] as? Boolean) ?: true
+        systemHandoff = settings["lxmine_handoff_presentation"] == "system"
+        handoffNoticeBlocked = systemHandoff && !handoffNotice.available()
         (settings["lxmine_island_prefs"] as? JSONObject)?.let { obj ->
             val rawAlign = obj.optString("align", "auto")
             islandAlign = if (rawAlign in listOf("left", "center", "right")) rawAlign else "auto"
@@ -1646,6 +1830,11 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
                     spatialMode = obj.optString("spatialMode", "system").takeIf { it in listOf("off", "system", "binaural") } ?: "system",
                 )
             }
+        }
+        if (qualityPrefs["hw"] == "spatial" && (audioFx.spatial || audioFx.spatialMode != "off" ||
+                !com.lxlia.player.audio.HuaweiSpatialOutput.ready(app))) {
+            qualityPrefs = qualityPrefs + ("hw" to "flac")
+            engine.setQualityPrefs(qualityPrefs)
         }
         PlaybackController.setAudioFx(audioFx)
         (settings["lxlia_play_mode"] as? String)?.takeIf { it in PlaybackController.modeValues }?.let {
@@ -1886,11 +2075,13 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         settings["lxmine_lyrics"] = lyricPrefs.toJson().toString()
         settings["lxmine_lyric_scale"] = Math.round(lyricPrefs.lyricScale * 100.0) / 100.0
         settings["lxmine_resume_on_startup"] = resumeOnStartup
+        settings["lxmine_download_sync_lyrics"] = downloadSyncLyrics
         settings["lxmine_allow_landscape_when_locked"] = allowLandscapeWhenLocked
         settings["lxmine_mix_with_others"] = mixWithOthers
         settings["lxmine_refresh_algo_double_tap"] = refreshAlgoOnDoubleTap
         settings["lxmine_lan_auto_sync"] = lanAutoSync
         settings["lxmine_lan_handoff_island"] = lanHandoffEnabled
+        settings["lxmine_handoff_presentation"] = if (systemHandoff) "system" else "simulated"
         settings["lxmine_island_prefs"] = JSONObject()
             .put("align", islandAlign)
             .put("widthDelta", islandWidthDelta)
@@ -2055,6 +2246,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         settingsPanel == "accounts" || settingsPanel == "huawei" -> "音乐平台账号"
         settingsPanel == "appearance" -> "外观与背景"
         settingsPanel == "lyrics" -> "歌词设置"
+        settingsPanel == "developer" -> "关于 LxMine"
         settingsPanel == "general" -> "通用与交互"
         settingsPanel == "sync" -> "局域网同步"
         tab == "发现" && searchOpen -> openedEntity?.name ?: "搜索"
@@ -2106,6 +2298,10 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
         searchAddedPlaylistMap.clear()
         settingsPanel = "main"
         tab = target
+        if (target != "随心听") {
+            roamIpodMode = false
+            roamIpodLocked = false
+        }
         openedPlaylist = null
         openedFeedSourceId = ""
         downloadsOpen = false
@@ -2300,6 +2496,7 @@ class AppViewModel(internal val app: LxMineApp) : ViewModel() {
     }
 
     fun onClearedApp() {
+        handoffNotice.clear()
         pollJob?.cancel()
         autoSyncJob?.cancel()
         batchDownloadJob?.cancel()

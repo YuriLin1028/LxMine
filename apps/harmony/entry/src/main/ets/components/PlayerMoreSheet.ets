@@ -1,13 +1,16 @@
 import { uiMaterial } from '@kit.ArkUI';
 import { Song } from '../model/Song';
-import { MaterialSelect, MaterialToggle, musicButtonPress, musicMenuMaterial } from './MaterialControls';
+import { MaterialIcon, MaterialSelect, MaterialToggle, musicButtonPress, musicMenuMaterial } from './MaterialControls';
 import { SmoothSlider } from './SmoothSlider';
 import { TEXT, MUTED, ACCENT, ON_ACCENT } from './Theme';
 import {
   QualityOptionItem,
+  clampQualityForTier,
+  normalizeQualityForBucket,
   qualityBucketLabel,
   qualityLabelForBucket,
   qualityOptionsForBucket,
+  qualityShortLabelForBucket,
 } from '../services/QualityCatalog';
 import {
   AUDIO_FX_BAND_LABELS,
@@ -18,6 +21,9 @@ import {
   defaultAudioFxConfig,
   effectiveAudioFxBands
 } from '../services/AudioFxPresets';
+
+const MORE_ROW_GAP: number = 14;
+const QUALITY_ACTION_GAP: number = 8;
 
 interface MoreRowOpts {
   icon: Resource;
@@ -63,7 +69,10 @@ export struct PlayerMoreSheet {
   @Prop song: Song;
   @Prop liked: boolean = false;
   @Prop quality: string = '128k';
+  @Prop hwQualityReset: number = 0;
   @Prop qualityBucket: string = 'lx';
+  @Prop qualityMaxTier: number = 99;
+  @Prop actualQuality: string = '';
   @Prop resolvedSourceName: string = '';
   @Prop audioFx: AudioFxConfig = defaultAudioFxConfig();
   @Prop autoMixEnabled: boolean = false;
@@ -88,6 +97,7 @@ export struct PlayerMoreSheet {
   onComments: () => void = () => {};
   onLike: () => void = () => {};
   onDownload: () => void = () => {};
+  onRefreshQuality: (bucket: string) => void = () => {};
   onSelectQuality: (value: string, bucket: string) => void = () => {};
   onOpenAudioFx: () => void = () => {};
   onOpenSoundfield: () => void = () => {};
@@ -117,24 +127,38 @@ export struct PlayerMoreSheet {
     } catch (_) {}
   }
 
+  private effectiveSelectedQuality(bucketOverride?: string): string {
+    const b = bucketOverride || this.qualityBucket || 'lx';
+    return clampQualityForTier(b, this.quality, this.qualityMaxTier, '128k');
+  }
+
   private qualityLabel(): string {
-    return qualityLabelForBucket(this.qualityBucket || 'lx', this.quality);
+    return qualityLabelForBucket(this.qualityBucket || 'lx', this.effectiveSelectedQuality());
   }
 
   private qualityChannelText(): string {
     const b = this.qualityBucket || 'lx';
     const bLabel = qualityBucketLabel(b);
-    if (b !== 'lx') return `${bLabel}官方源`;
-    const sn = (this.resolvedSourceName || '').trim();
-    return sn ? `第三方音源 · ${sn}` : '第三方音源';
+    const channel = b !== 'lx'
+      ? `${bLabel}官方源`
+      : ((this.resolvedSourceName || '').trim() ? `第三方音源 · ${(this.resolvedSourceName || '').trim()}` : '第三方音源');
+    const act = (this.actualQuality || '').trim();
+    if (!act) return channel;
+    const actNorm = normalizeQualityForBucket(b, act, '');
+    const selNorm = normalizeQualityForBucket(b, this.effectiveSelectedQuality(b), '');
+    const actShort = qualityShortLabelForBucket(b, actNorm);
+    if (actNorm && selNorm && actNorm !== selNorm) {
+      return `${channel} · 实际输出 ${actShort}`;
+    }
+    return actNorm ? `${channel} · 实际 ${actShort}` : channel;
   }
 
   private qualityOptionLabels(bucketOverride?: string): string[] {
-    return qualityOptionsForBucket(bucketOverride || this.qualityBucket || 'lx').map((o: QualityOptionItem) => o.label);
+    return qualityOptionsForBucket(bucketOverride || this.qualityBucket || 'lx', this.qualityMaxTier).map((o: QualityOptionItem) => o.label);
   }
 
   private qualityOptionValues(bucketOverride?: string): string[] {
-    return qualityOptionsForBucket(bucketOverride || this.qualityBucket || 'lx').map((o: QualityOptionItem) => o.value);
+    return qualityOptionsForBucket(bucketOverride || this.qualityBucket || 'lx', this.qualityMaxTier).map((o: QualityOptionItem) => o.value);
   }
 
   private sleepTrailing(): string {
@@ -154,7 +178,7 @@ export struct PlayerMoreSheet {
   }
 
   @Builder private itemRow($$: MoreRowOpts) {
-    Row({ space: 14 }) {
+    Row({ space: MORE_ROW_GAP }) {
       if ($$.tint === false) {
         Image($$.icon)
           .width(20)
@@ -271,10 +295,11 @@ export struct PlayerMoreSheet {
         })
 
         // 5. 音质（按当前实际播放的官方平台或第三方音源独立挂载 Select，杜绝跨源音质串项）
-        Row({ space: 14 }) {
+        Row({ space: QUALITY_ACTION_GAP }) {
           Image($r('app.media.ic_music'))
             .width(20)
             .height(20)
+            .margin({ right: MORE_ROW_GAP - QUALITY_ACTION_GAP })
             .fillColor(TEXT)
           Column({ space: 3 }) {
             Text('音质')
@@ -283,25 +308,31 @@ export struct PlayerMoreSheet {
               .fontColor(TEXT)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(`当前通道：${this.qualityChannelText()}`)
+            Text(this.qualityChannelText())
               .fontSize(11)
               .fontColor(MUTED)
-              .maxLines(1)
+              .maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          MaterialIcon({
+            icon: $r('app.media.refresh'), label: '刷新音质', diameter: 38,
+            action: () => this.onRefreshQuality(this.qualityBucket)
+          })
           if (this.qualityBucket === 'hw') {
-            MaterialSelect({
-              labels: this.qualityOptionLabels('hw'),
-              values: this.qualityOptionValues('hw'),
-              value: this.quality,
-              label: '音质（华为音乐官方源）',
-              onChange: (val: string) => this.onSelectQuality(val, 'hw')
-            })
+            ForEach([this.hwQualityReset], (revision: number) => {
+              MaterialSelect({
+                labels: this.qualityOptionLabels('hw'),
+                values: this.qualityOptionValues('hw'),
+                value: this.effectiveSelectedQuality('hw'),
+                label: '音质（华为音乐官方源）',
+                onChange: (val: string) => this.onSelectQuality(val, 'hw')
+              })
+            }, (revision: number) => revision.toString())
           } else if (this.qualityBucket === 'tx') {
             MaterialSelect({
               labels: this.qualityOptionLabels('tx'),
               values: this.qualityOptionValues('tx'),
-              value: this.quality,
+              value: this.effectiveSelectedQuality('tx'),
               label: '音质（QQ 音乐官方源）',
               onChange: (val: string) => this.onSelectQuality(val, 'tx')
             })
@@ -309,7 +340,7 @@ export struct PlayerMoreSheet {
             MaterialSelect({
               labels: this.qualityOptionLabels('wy'),
               values: this.qualityOptionValues('wy'),
-              value: this.quality,
+              value: this.effectiveSelectedQuality('wy'),
               label: '音质（网易云音乐官方源）',
               onChange: (val: string) => this.onSelectQuality(val, 'wy')
             })
@@ -317,7 +348,7 @@ export struct PlayerMoreSheet {
             MaterialSelect({
               labels: this.qualityOptionLabels('kg'),
               values: this.qualityOptionValues('kg'),
-              value: this.quality,
+              value: this.effectiveSelectedQuality('kg'),
               label: '音质（酷狗音乐官方源）',
               onChange: (val: string) => this.onSelectQuality(val, 'kg')
             })
@@ -325,7 +356,7 @@ export struct PlayerMoreSheet {
             MaterialSelect({
               labels: this.qualityOptionLabels('kw'),
               values: this.qualityOptionValues('kw'),
-              value: this.quality,
+              value: this.effectiveSelectedQuality('kw'),
               label: '音质（酷我音乐官方源）',
               onChange: (val: string) => this.onSelectQuality(val, 'kw')
             })
@@ -333,7 +364,7 @@ export struct PlayerMoreSheet {
             MaterialSelect({
               labels: this.qualityOptionLabels('lx'),
               values: this.qualityOptionValues('lx'),
-              value: this.quality,
+              value: this.effectiveSelectedQuality('lx'),
               label: '音质（第三方音源）',
               onChange: (val: string) => this.onSelectQuality(val, 'lx')
             })
@@ -674,7 +705,7 @@ export struct PlayerAudioFxSheet {
               Column({ space: 2 }) {
                 Text('空间音频（Spatial Audio）').fontSize(14).fontWeight(FontWeight.Medium).fontColor(TEXT)
                 Text(this.spatialSystemActive
-                  ? '已检测到系统空间音频设备并启用头部追踪/沉浸渲染'
+                  ? '当前输出已启用系统空间音频'
                   : '适配 FreeBuds 等支持空间音频的耳机与外放设备')
                   .fontSize(11).fontColor(this.spatialSystemActive ? ACCENT : MUTED)
               }.alignItems(HorizontalAlign.Start).layoutWeight(1)

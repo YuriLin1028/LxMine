@@ -19,6 +19,7 @@ data class Song(
     val strMediaMid: String = "",
     val songId: String = "",
     val mixSongId: String = "",
+    val altSongs: List<Song> = emptyList(),
 ) {
     val key: String get() = "${source}:$id"
 
@@ -42,6 +43,11 @@ data class Song(
         if (strMediaMid.isNotEmpty()) json.put("strMediaMid", strMediaMid)
         if (songId.isNotEmpty()) json.put("songId", songId)
         if (mixSongId.isNotEmpty()) json.put("mixSongId", mixSongId)
+        if (altSongs.isNotEmpty()) {
+            val alts = JSONArray()
+            altSongs.forEach { alt -> alts.put(alt.copy(altSongs = emptyList()).toJson()) }
+            json.put("altSongs", alts)
+        }
         return json
     }
 
@@ -60,6 +66,12 @@ data class Song(
             json.optJSONArray("qualitys")?.let { array ->
                 for (index in 0 until array.length()) array.optString(index).takeIf { it.isNotEmpty() }?.let(qualitys::add)
             }
+            val altSongs = mutableListOf<Song>()
+            json.optJSONArray("altSongs")?.let { array ->
+                for (index in 0 until array.length()) {
+                    fromJson(array.optJSONObject(index))?.let { alt -> altSongs.add(alt.copy(altSongs = emptyList())) }
+                }
+            }
             return Song(
                 source = json.optString("source").ifEmpty { "kw" },
                 hash = json.optString("hash").ifEmpty { null },
@@ -75,6 +87,7 @@ data class Song(
                 strMediaMid = json.optString("strMediaMid"),
                 songId = json.optString("songId"),
                 mixSongId = json.optString("mixSongId").ifEmpty { json.optString("albumAudioId") },
+                altSongs = altSongs,
             )
         }
 

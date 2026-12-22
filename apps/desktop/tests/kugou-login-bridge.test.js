@@ -114,43 +114,44 @@ test('Kugou cancelled re-login never returns the discarded session', async () =>
   assert.equal(harness.state.intervals.size, 0);
 });
 
-test('Kugou renderer re-login options reach the main handler and retain the login gate', async () => {
-  let desktopApi;
-  let handler;
-  let unlocked = true;
-  const owner = {};
+test('current platform login and membership refresh both require a trusted renderer', async () => {
+  const source = fs.readFileSync(path.join(root, 'desktop/lxmine-ipc.cjs'), 'utf8');
+  const handlers = new Map();
   const calls = [];
-  const handlerSource = main.slice(
-    main.indexOf("ipcMain.handle('kugou-music-open-login'"),
-    main.indexOf("ipcMain.handle('kugou-music-clear-login'"),
-  );
-  vm.runInNewContext(handlerSource, {
-    ipcMain: { handle: (_channel, callback) => { handler = callback; } },
-    loginEasterEggGate: { isUnlocked: () => unlocked },
-    loginEasterEggLockedResult: () => ({ ok: false, error: 'LOCKED' }),
-    getSenderWindow: () => owner,
-    openKugouMusicLoginWindow: async (receivedOwner, options) => {
-      assert.equal(receivedOwner, owner);
-      calls.push(options);
-      return { ok: true };
+  const owner = {};
+  const event = {};
+  const section = (start, end) => {
+    const from = source.indexOf(start);
+    const to = source.indexOf(end, from);
+    assert.ok(from > 0 && to > from);
+    return source.slice(from, to);
+  };
+  vm.runInNewContext(section('  function handle(name, fn)', "  handle('sources'") +
+    section("  handle('accounts-browser-login'", "  handle('accounts-cookie-login'") +
+    section("  handle('accounts-refresh'", "  handle('accounts-sync'"), {
+    ipcMain: { handle: (name, fn) => handlers.set(name, fn) },
+    trusted: sender => sender === event,
+    ownerWindow: () => owner,
+    platformAccounts: {
+      startBrowserLogin: (provider, win) => { assert.equal(win, owner); calls.push('login:' + provider); },
+      refreshAccount: provider => calls.push('refresh:' + provider),
     },
+    huaweiMusic: { refreshMembership: () => calls.push('refresh:hw') },
   });
+  let api;
+  let sender = event;
   vm.runInNewContext(fs.readFileSync(path.join(root, 'desktop/preload.js'), 'utf8'), {
     require: () => ({
-      contextBridge: { exposeInMainWorld: (_name, value) => { desktopApi = value; } },
-      ipcRenderer: { invoke: (channel, options) => {
-        assert.equal(channel, 'kugou-music-open-login');
-        return handler({}, options);
-      } },
+      contextBridge: { exposeInMainWorld: (name, value) => { if (name === 'lxMusic') api = value; } },
+      ipcRenderer: { invoke: (name, ...args) => handlers.get(name)(sender, ...args) },
     }),
     window: { addEventListener() {} },
   });
-  await desktopApi.openKugouMusicLogin({ forceReauth: true });
-  assert.equal(calls[0].forceReauth, true);
-  await desktopApi.openKugouMusicLogin();
-  assert.equal(calls[1].forceReauth, undefined);
-  unlocked = false;
-  const result = await desktopApi.openKugouMusicLogin({ forceReauth: true });
-  assert.equal(result.error, 'LOCKED');
-  assert.equal(calls.length, 2);
+  await api.accountsBrowserLogin('kg');
+  for (const p of ['kg', 'kw', 'tx', 'wy', 'hw']) await api.accountsRefresh(p);
+  assert.deepEqual(calls, ['login:kg', 'refresh:kg', 'refresh:kw', 'refresh:tx', 'refresh:wy', 'refresh:hw']);
+  sender = {};
+  assert.throws(() => api.accountsBrowserLogin('kg'), /不受信任/);
+  assert.throws(() => api.accountsRefresh('kg'), /不受信任/);
+  assert.equal(calls.length, 6);
 });

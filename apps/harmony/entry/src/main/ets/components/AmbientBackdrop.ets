@@ -397,14 +397,25 @@ export struct AmbientBackdrop {
           bgOpacity: this.bgOpacity
         })
       } else if (this.coverUrl) {
-        Image(this.coverUrl).sourceSize({ width: 128, height: 128 }).autoResize(true).width('100%').height('100%').objectFit(ImageFit.Cover).blur(24)
+        Image(this.coverUrl)
+          .sourceSize({ width: 128, height: 128 })
+          .autoResize(true)
+          .width('100%')
+          .height('100%')
+          .objectFit(ImageFit.Cover)
+          .blur(24)
           .opacity(Math.max(0, Math.min(1, this.bgOpacity)))
       }
       Column().width('100%').height('100%').backgroundColor(
         this.bgImage.length > 0
           ? (this.light ? '#38EBF0F6' : '#420C0E12')
-          : (this.light ? '#59C8CDD4' : '#9E151619')
+          : (this.light ? '#4CC8CDD4' : '#5C101216')
       )
-    }.width('100%').height('100%').backgroundColor(this.light ? '#D0D4DB' : INK).hitTestBehavior(HitTestMode.None).renderGroup(true)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(this.light ? '#D0D4DB' : INK)
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+    .hitTestBehavior(HitTestMode.None)
   }
 }

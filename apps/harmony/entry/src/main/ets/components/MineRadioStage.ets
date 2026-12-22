@@ -433,7 +433,15 @@ export struct MineRadioStage {
     const response = new WebResourceResponse();
     response.setResponseIsReady(false);
     const client = http.createHttp();
-    client.request(remote, { method: http.RequestMethod.GET, expectDataType: http.HttpDataType.ARRAY_BUFFER, readTimeout: 10000, connectTimeout: 8000 })
+    const coverHeaders: Record<string, string> = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+    };
+    const lowRemote = remote.toLowerCase();
+    if (lowRemote.includes('gtimg.cn') || lowRemote.includes('qq.com')) coverHeaders['Referer'] = 'https://y.qq.com/';
+    else if (lowRemote.includes('music.126.net') || lowRemote.includes('163.com')) coverHeaders['Referer'] = 'https://music.163.com/';
+    else if (lowRemote.includes('kugou.com')) coverHeaders['Referer'] = 'https://www.kugou.com/';
+    else if (lowRemote.includes('kuwo.cn')) coverHeaders['Referer'] = 'https://www.kuwo.cn/';
+    client.request(remote, { method: http.RequestMethod.GET, header: coverHeaders, expectDataType: http.HttpDataType.ARRAY_BUFFER, readTimeout: 10000, connectTimeout: 8000 })
       .then((result: http.HttpResponse) => {
         const bytes = result.result as ArrayBuffer;
         if (result.responseCode !== 200 || bytes.byteLength > 4 * 1024 * 1024) throw new Error('封面不可用');

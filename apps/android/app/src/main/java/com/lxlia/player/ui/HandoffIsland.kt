@@ -268,7 +268,7 @@ fun HandoffIslandOverlay(
                 delay(28)
                 if (activePeers.isNotEmpty() && !closing && stage == 0) {
                     isFolding = false
-                    stage = 1
+                    stage = if (vm.handoffPicking) 2 else 1
                 }
             }
         } else if (!closing && (stage != 0 || activePeers.isNotEmpty())) {
@@ -410,7 +410,7 @@ fun HandoffIslandOverlay(
     val targetY = topAnchorY + expandLift + dragOffsetY.coerceIn(-24f, 10f)
     val targetRadius = if (stage == 2) 26f else targetH / 2f
 
-    val isLiveTuning = (vm.islandPreviewActive || vm.settingsPanel == "appearance") && stage == 1 && !closing
+    val isLiveTuning = (vm.islandPreviewActive || vm.settingsPanel == "sync") && stage == 1 && !closing
     val geomDpSpec = if (isLiveTuning) {
         tween<androidx.compose.ui.unit.Dp>(durationMillis = 70)
     } else {

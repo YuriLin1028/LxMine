@@ -412,7 +412,7 @@ class PlaybackService : MediaLibraryService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = session
 
     override fun isPlaybackOngoing(): Boolean {
-        if (PlaybackController.playing || PlaybackController.isSeamlessTransition) {
+        if (PlaybackController.playing || PlaybackController.isSeamlessTransition || SoundfieldEngine.isActive()) {
             return true
         }
         val exo = player
@@ -438,6 +438,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        if (SoundfieldEngine.isActive()) return
         val exoPlayer = player ?: return
         if (!exoPlayer.playWhenReady || (!PlaybackController.playing && !PlaybackController.isSeamlessTransition)) {
             stopSelf()

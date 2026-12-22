@@ -22,8 +22,8 @@ android {
         applicationId = "com.lxlia.player"
         minSdk = 26
         targetSdk = 35
-        versionCode = 26
-        versionName = "1.4.1"
+        versionCode = 28
+        versionName = "1.4.3"
         buildConfigField("long", "BUILD_TIME_MS", "${System.currentTimeMillis()}L")
         vectorDrawables { useSupportLibrary = true }
         buildConfigField("String", "PRIVATE_TEST_SOURCES_SHA256", "\"$privateTestSourcesHash\"")

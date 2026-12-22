@@ -1,6 +1,10 @@
 package com.lxlia.player.ui
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -16,6 +20,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -488,9 +496,7 @@ private fun LibraryMosaicPage(vm: AppViewModel, horizontalPadding: Dp = if (vm.w
                 }
             }
             if (matchedSongs.isNotEmpty()) {
-                val likedKeys = remember(vm.playlists, vm.huaweiFavoriteTracks, vm.accountFavoriteTracks, vm.huaweiStatus, vm.accountsStatus) {
-                    vm.displayFavoriteSongs().map { it.key }.toSet()
-                }
+                val likedKeys = vm.likedKeys
                 Text("匹配歌曲（${matchedSongs.size}）", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = MUTED, modifier = Modifier.padding(start = 4.dp, top = 8.dp))
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     matchedSongs.forEach { song ->
@@ -1317,7 +1323,12 @@ private fun LazySongsPage(
             kotlinx.coroutines.yield()
             val viewport = (state.layoutInfo.viewportEndOffset - state.layoutInfo.viewportStartOffset).coerceAtLeast(0)
             val centerOffset = if (viewport > 220) -(viewport / 3) else -110
-            runCatching { state.animateScrollToItem((songIndex + 1).coerceAtLeast(0), centerOffset) }
+            val targetIdx = (songIndex + 1).coerceAtLeast(0)
+            if (songIndex <= 20) {
+                runCatching { state.animateScrollToItem(targetIdx, centerOffset) }
+            } else {
+                runCatching { state.scrollToItem(targetIdx, centerOffset) }
+            }
         }
     }
     val density = LocalDensity.current.density.coerceAtLeast(1f)
@@ -1485,23 +1496,72 @@ private fun SearchInListBar(vm: AppViewModel) {
 private fun LocalMusicPage(vm: AppViewModel) {
     val fullSongs = remember(vm.localTracks, vm.listSortMode, vm.manualOrder) { vm.arrangedSongs(vm.localTracks, applyQuery = false) }
     val songs = remember(vm.localTracks, vm.listSortMode, vm.manualOrder, vm.listQuery) { vm.arrangedSongs(vm.localTracks) }
-    LazySongsPage(vm, songs, playQueue = fullSongs, showDownload = false, autoScrollKey = "local-android", header = {
-        SongListTools(countText = "${songs.size} 首本地歌曲", disabled = songs.isEmpty(),
-            onPlayAll = { if (fullSongs.isNotEmpty()) vm.playSong(fullSongs.first(), fullSongs) },
-            onBatchCollect = if (songs.isNotEmpty()) ({ vm.openBatchCollectPicker(songs, "批量收藏 · 本地音乐") }) else null,
-            wide = vm.wide,
-            onSort = { vm.setListSort(it) }, onManual = { vm.openManualOrder() })
-    }, empty = {
-        Column(Modifier.padding(top = 44.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (vm.listQuery.isNotBlank()) {
-                Text("没有匹配的本地歌曲", fontSize = 14.sp, color = MUTED)
-                Text("换个歌名、歌手或专辑试试", fontSize = 12.sp, color = MUTED)
-            } else {
-                Text("还没有本地音乐", fontSize = 14.sp, color = MUTED)
-                Text("点击右上角「智能识别」或「导入」添加手机里的音频", fontSize = 12.sp, color = MUTED)
+    LazySongsPage(
+        vm,
+        songs,
+        playQueue = fullSongs,
+        showDownload = false,
+        autoScrollKey = "local-android",
+        onRemoveSong = { vm.removeLocalSong(it) },
+        removeLabel = "从本地音乐移除",
+        header = {
+            SongListTools(
+                countText = "${songs.size} 首本地歌曲",
+                disabled = songs.isEmpty(),
+                showDelete = vm.localTracks.isNotEmpty(),
+                deleteLabel = "清空",
+                onDelete = { vm.confirmClearLocalOpen = true },
+                onPlayAll = { if (fullSongs.isNotEmpty()) vm.playSong(fullSongs.first(), fullSongs) },
+                onBatchCollect = if (songs.isNotEmpty()) ({ vm.openBatchCollectPicker(songs, "批量收藏 · 本地音乐") }) else null,
+                wide = vm.wide,
+                onSort = { vm.setListSort(it) },
+                onManual = { vm.openManualOrder() },
+            )
+        },
+        empty = {
+            Column(Modifier.padding(top = 44.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (vm.listQuery.isNotBlank()) {
+                    Text("没有匹配的本地歌曲", fontSize = 14.sp, color = MUTED)
+                    Text("换个歌名、歌手或专辑试试", fontSize = 12.sp, color = MUTED)
+                } else {
+                    Text("还没有本地音乐", fontSize = 14.sp, color = MUTED)
+                    Text("点击右上角「智能识别」或「导入」添加手机里的音频", fontSize = 12.sp, color = MUTED)
+                }
+            }
+        },
+    )
+    if (vm.confirmClearLocalOpen) {
+        GlassDialog(onDismiss = { vm.confirmClearLocalOpen = false }) {
+            Text("清空本地音乐列表？", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TEXT)
+            Text(
+                "将移除列表中的全部 ${vm.localTracks.size} 首本地歌曲，不会删除手机相册/系统目录里的原始音频文件。",
+                fontSize = 14.sp,
+                color = MUTED,
+                lineHeight = 20.sp,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+            ) {
+                Text(
+                    "取消",
+                    fontSize = 14.sp,
+                    color = MUTED,
+                    modifier = Modifier.tapNoRipple { vm.confirmClearLocalOpen = false }.padding(horizontal = 10.dp, vertical = 8.dp),
+                )
+                Text(
+                    "清空",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFFFF6B76),
+                    modifier = Modifier.tapNoRipple {
+                        vm.confirmClearLocalOpen = false
+                        vm.clearLocalMusic()
+                    }.padding(horizontal = 10.dp, vertical = 8.dp),
+                )
             }
         }
-    })
+    }
 }
 
 // ---- 下载页 ----
@@ -1741,6 +1801,26 @@ private fun DownloadsPage(vm: AppViewModel) {
                                 }
                             }
                             Spacer(Modifier.weight(1f))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(15.dp))
+                                    .background(if (vm.downloadSyncLyrics) ACCENT.copy(alpha = 0.2f) else pillBg)
+                                    .clickable {
+                                        val next = !vm.downloadSyncLyrics
+                                        vm.setDownloadSyncLyrics(next)
+                                        vm.notify(if (next) "已开启：下载音乐同步保存 .lrc 歌词" else "已关闭：下载音乐不同步下歌词", 1800)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    if (vm.downloadSyncLyrics) "同步歌词开" else "同步歌词关",
+                                    fontSize = 12.sp,
+                                    fontWeight = if (vm.downloadSyncLyrics) FontWeight.Medium else FontWeight.Normal,
+                                    color = if (vm.downloadSyncLyrics) ACCENT else MUTED,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(15.dp))
@@ -2188,20 +2268,118 @@ internal fun SearchLanding(vm: AppViewModel) {
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         if (vm.searchHistory.isNotEmpty()) {
-            Text("搜索历史", fontSize = 14.sp, color = TEXT, fontWeight = FontWeight.Medium)
+            var manage by remember { mutableStateOf(false) }
+            var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+            val history = vm.searchHistory
+            val liveSelected = selected.filter { it in history }.toSet()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text("搜索历史", fontSize = 14.sp, color = TEXT, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                @Composable
+                fun Action(label: String, color: Color, enabled: Boolean = true, onClick: () -> Unit) {
+                    Text(
+                        label,
+                        fontSize = 12.sp,
+                        color = color.copy(alpha = if (enabled) 1f else 0.4f),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .pressDeform()
+                            .tapNoRipple { if (enabled) onClick() }
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                    )
+                }
+                if (manage) {
+                    val allSel = liveSelected.size == history.size
+                    Action(if (allSel) "取消全选" else "全选", MUTED) {
+                        selected = if (allSel) emptySet() else history.toSet()
+                    }
+                    Action(
+                        if (liveSelected.isNotEmpty()) "删除所选（${liveSelected.size}）" else "删除所选",
+                        Color(0xFFFF6B7A),
+                        enabled = liveSelected.isNotEmpty(),
+                    ) {
+                        val n = liveSelected.size
+                        vm.removeSearchHistory(liveSelected.toList())
+                        selected = emptySet()
+                        if (vm.searchHistory.isEmpty()) manage = false
+                        vm.notify("已删除 $n 条搜索记录", 1400)
+                    }
+                    Action("清空", Color(0xFFFF6B7A)) {
+                        vm.removeSearchHistory(history)
+                        selected = emptySet()
+                        manage = false
+                        vm.notify("已清空搜索记录", 1400)
+                    }
+                    Action("完成", ACCENT) { manage = false; selected = emptySet() }
+                } else {
+                    Action("管理", MUTED) { manage = true; selected = emptySet() }
+                }
+            }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                vm.searchHistory.forEach { word ->
+                history.forEach { word ->
+                    val isSel = manage && word in liveSelected
                     GlassSurface(
-                        modifier = Modifier.tapNoRipple { vm.suggestSearch(word) },
+                        modifier = Modifier
+                            .pressDeform()
+                            .combinedClickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {
+                                    if (manage) {
+                                        selected = if (word in liveSelected) liveSelected - word else liveSelected + word
+                                    } else {
+                                        vm.suggestSearch(word)
+                                    }
+                                },
+                                onLongClick = {
+                                    if (!manage) {
+                                        manage = true
+                                        selected = setOf(word)
+                                    }
+                                },
+                            ),
                         shape = RoundedCornerShape(18.dp),
                         tone = GlassTone.UltraThin,
                     ) {
-                        Text(
-                            word,
-                            fontSize = 13.sp,
-                            color = LocalGlassInk.current.copy(alpha = 0.65f),
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        )
+                        Row(
+                            modifier = Modifier
+                                .background(if (isSel) ACCENT else Color.Transparent)
+                                .animateContentSize(spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow))
+                                .padding(start = 14.dp, end = if (manage) 8.dp else 14.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                word,
+                                fontSize = 13.sp,
+                                color = if (isSel) ON_ACCENT else LocalGlassInk.current.copy(alpha = 0.65f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            AnimatedVisibility(
+                                visible = manage,
+                                enter = fadeIn(spring(stiffness = Spring.StiffnessMedium)) + scaleIn(spring(dampingRatio = 0.6f), initialScale = 0.4f),
+                                exit = fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.4f),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .clip(CircleShape)
+                                        .background(LocalGlassInk.current.copy(alpha = 0.12f))
+                                        .tapNoRipple {
+                                            vm.removeSearchHistory(listOf(word))
+                                            selected = selected - word
+                                            if (vm.searchHistory.isEmpty()) manage = false
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text("×", fontSize = 13.sp, color = if (isSel) ON_ACCENT else LocalGlassInk.current.copy(alpha = 0.75f))
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2485,6 +2663,16 @@ fun RoamTab(vm: AppViewModel) {
                 ) {
                     vm.startRoamMode(true)
                 }
+                MaterialIconButton(
+                    icon = "ic_ipod.svg",
+                    label = "iPod 转盘",
+                    diameter = btnSizeDp,
+                    systemSymbol = false,
+                ) {
+                    vm.roamIpodMode = true
+                    vm.roamIpodLocked = false
+                    if (!vm.roamMode || vm.selected == null) vm.startRoamMode(false)
+                }
                 if (song != null) {
                     val liked = song.key in vm.likedKeys
                     MaterialIconButton(
@@ -2553,6 +2741,336 @@ fun RoamTab(vm: AppViewModel) {
             ) {
                 artwork()
                 meta(Modifier.fillMaxWidth())
+            }
+        }
+    }
+}
+
+@Composable
+fun RoamIpodOverlay(
+    vm: AppViewModel,
+    statusInset: Int,
+    bottomInset: Int,
+) {
+    val light = AppAppearance.light
+    val song = vm.selected
+    val locked = vm.roamIpodLocked
+    val liked = song != null && song.key in vm.likedKeys
+    val dur = vm.duration.coerceAtLeast(0L)
+    val view = androidx.compose.ui.platform.LocalView.current
+    val dial = remember { IpodDial(view, vm) }
+    var sliderPreview by remember(song?.key, locked, dur) { mutableStateOf<Long?>(null) }
+    val pos = (sliderPreview ?: dial.preview ?: vm.positionMs).coerceIn(0L, dur)
+    val reasonText = if (locked) "已锁定" else dial.hint
+    val landscapeSide = vm.viewportWidth >= 700 && vm.viewportWidth > vm.viewportHeight
+
+    fun guardAction(block: () -> Unit) {
+        if (!vm.roamIpodLocked) {
+            block()
+        }
+    }
+
+    val bgBrush = if (light) {
+        Brush.verticalGradient(listOf(Color(0xFFF4F6FA), Color(0xFFE4E9F2), Color(0xFFD5DCE8)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0xFF202634), Color(0xFF0E1118), Color(0xFF07090E)))
+    }
+    val chassisBg = if (light) {
+        Brush.verticalGradient(listOf(Color(0xFFF9FBFE), Color(0xFFE4E9F2)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0xFF2C3240), Color(0xFF181C26)))
+    }
+    val chassisBorder = if (light) Color(0x200F172A) else Color(0x24FFFFFF)
+    val screenBg = if (light) Color(0xFFFCFDFF) else Color(0xFF0D111A)
+    val screenBorder = if (light) Color(0x240F172A) else Color(0x22FFFFFF)
+    val wheelBg = if (light) {
+        Brush.verticalGradient(listOf(Color(0xFFFFFFFF), Color(0xFFE9EEF6)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0xFF2E3545), Color(0xFF1B202B)))
+    }
+
+    val lcdScreen: @Composable (Modifier) -> Unit = { mod ->
+        Column(
+            modifier = mod
+                .clip(RoundedCornerShape(20.dp))
+                .background(screenBg)
+                .border(1.5.dp, screenBorder, RoundedCornerShape(20.dp))
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "转盘 · " + dial.modeName,
+                    modifier = Modifier.pressDeform().tapNoRipple { guardAction { dial.cycle() } }.padding(vertical = 5.dp),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = ACCENT,
+                    maxLines = 1,
+                )
+                Text(
+                    when {
+                        vm.resolving -> "缓冲中…"
+                        vm.playing -> "正在播放"
+                        else -> "已暂停"
+                    },
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MUTED,
+                    maxLines = 1,
+                )
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(BORDER_SUBTLE))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(84.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Brush.linearGradient(gradFor(song?.name ?: "随心听"))),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AssetIcon("ic_roam.svg", size = 30.dp, tint = Color(0xD8FFFFFF))
+                    if (song != null && song.coverUrl.isNotEmpty()) {
+                        RemoteImage(song.coverUrl, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                    }
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        song?.name ?: "随心听无线电台",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TEXT,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        song?.singer?.ifEmpty { "未知歌手" } ?: "无限随机发现合拍好歌",
+                        fontSize = 13.sp,
+                        color = MUTED,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        reasonText,
+                        fontSize = 11.sp,
+                        color = ACCENT,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Column {
+                TimelineSlider(
+                    modifier = Modifier.fillMaxWidth().height(28.dp),
+                    songKey = song?.key, valueProvider = { pos }, duration = dur,
+                    enabled = !locked && dur > 0, colorFirst = ACCENT, colorLast = Color(0xFFA5B4FC),
+                    stageDark = !light, scrubbing = sliderPreview != null,
+                    onTapSeek = { guardAction { vm.seek(it) } },
+                    onScrubStart = { sliderPreview = pos }, onScrub = { sliderPreview = it },
+                    onScrubCancel = { sliderPreview = null },
+                    onScrubEnd = {
+                        sliderPreview?.let { if (!vm.roamIpodLocked && vm.selected?.key == song?.key) vm.seek(it) }
+                        sliderPreview = null
+                    },
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(formatTime(pos), fontSize = 11.sp, color = MUTED)
+                    Text(formatTime(dur), fontSize = 11.sp, color = MUTED)
+                }
+            }
+        }
+    }
+
+    val clickWheel: @Composable () -> Unit = {
+        val wheelSize = if (landscapeSide) 216.dp else 234.dp
+        val centerSize = if (landscapeSide) 78.dp else 84.dp
+        Box(
+            modifier = Modifier
+                .size(wheelSize)
+                .ipodRing(dial, locked, song?.key, centerSize / 2)
+                .graphicsLayer { alpha = if (locked) 0.56f else 1f }
+                .clip(CircleShape)
+                .background(wheelBg)
+                .border(1.dp, chassisBorder, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 10.dp)
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .pressDeform()
+                    .tapNoRipple { guardAction { song?.let { vm.like(it) } } },
+                contentAlignment = Alignment.Center,
+            ) {
+                AssetIcon(
+                    if (liked) "ic_heart_fill.svg" else "ic_heart.svg",
+                    size = 22.dp,
+                    tint = if (liked) Color.Unspecified else TEXT,
+                    systemSymbol = false,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 10.dp)
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .pressDeform()
+                    .tapNoRipple {
+                        guardAction {
+                            if (song != null) vm.dislikeSong(song) else vm.startRoamMode(true)
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                AssetIcon("ic_dislike.svg", size = 22.dp, tint = TEXT, systemSymbol = false)
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 10.dp)
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .pressDeform()
+                    .tapNoRipple { guardAction { vm.advanceRoam(-1) } },
+                contentAlignment = Alignment.Center,
+            ) {
+                AssetIcon("ic_previous.svg", size = 22.dp, tint = TEXT, systemSymbol = false)
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 10.dp)
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .pressDeform()
+                    .tapNoRipple { guardAction { vm.startRoamMode(true) } },
+                contentAlignment = Alignment.Center,
+            ) {
+                AssetIcon("ic_next.svg", size = 22.dp, tint = TEXT, systemSymbol = false)
+            }
+            Box(
+                modifier = Modifier
+                    .size(centerSize)
+                    .clip(CircleShape)
+                    .background(Brush.linearGradient(listOf(ACCENT, Color(0xFF52B8F5))))
+                    .border(1.dp, Color(0x40FFFFFF), CircleShape)
+                    .pressDeform()
+                    .semantics {
+                        onClick("播放或暂停") { dial.toggle(); true }
+                        onLongClick("切换转盘功能") { dial.cycle(); true }
+                    }
+                    .pointerInput(dial, locked) {
+                        if (!locked) detectTapGestures(onLongPress = { dial.cycle() }, onTap = { dial.toggle() })
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                AssetIcon(
+                    if (vm.playing) "ic_pause.svg" else "ic_play.svg",
+                    size = 28.dp,
+                    tint = ON_ACCENT,
+                    systemSymbol = false,
+                )
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(bgBrush)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {},
+            )
+            .padding(top = (statusInset + 6).dp, bottom = (bottomInset + 18).dp)
+            .padding(
+                start = maxOf(if (vm.wide) 32f else 20f, vm.leftInset + 10f).dp,
+                end = maxOf(if (vm.wide) 32f else 20f, vm.rightInset + 10f).dp,
+            ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.TopCenter),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.graphicsLayer { alpha = if (locked) 0.42f else 1f }) {
+                MaterialIconButton(
+                    icon = "ic_back.svg",
+                    label = "退出极简模式",
+                    diameter = 38.dp,
+                ) {
+                    guardAction {
+                        vm.roamIpodMode = false
+                        vm.roamIpodLocked = false
+                    }
+                }
+            }
+            MaterialIconButton(
+                icon = if (locked) "ic_lock.svg" else "ic_unlock.svg",
+                label = if (locked) "解除锁屏" else "锁屏",
+                diameter = 38.dp,
+                selected = locked,
+                systemSymbol = false,
+            ) {
+                vm.roamIpodLocked = !vm.roamIpodLocked
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = 52.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (landscapeSide) {
+                Row(
+                    modifier = Modifier
+                        .widthIn(max = 760.dp)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(34.dp))
+                        .background(chassisBg)
+                        .border(1.dp, chassisBorder, RoundedCornerShape(34.dp))
+                        .padding(horizontal = 26.dp, vertical = 22.dp),
+                    horizontalArrangement = Arrangement.spacedBy(28.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    lcdScreen(Modifier.weight(1f))
+                    clickWheel()
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 400.dp)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(34.dp))
+                        .background(chassisBg)
+                        .border(1.dp, chassisBorder, RoundedCornerShape(34.dp))
+                        .padding(horizontal = 22.dp, vertical = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(26.dp),
+                ) {
+                    lcdScreen(Modifier.fillMaxWidth())
+                    clickWheel()
+                }
             }
         }
     }

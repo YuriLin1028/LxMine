@@ -111,13 +111,25 @@ export struct NativePlayer {
     }.constraintSize({ maxHeight: 360 }).scrollBar(BarState.Off)
   }
   private headerSwipeDismissed: boolean = false;
+  private headerRoom(): number {
+    return this.availableWidth - Math.max(this.wide ? 32 : 20, this.leftInset + 10)
+      - Math.max(this.wide ? 32 : 20, this.rightInset + 10);
+  }
+  private headerGap(): number {
+    if (!this.roamMode) return this.wide ? 8 : 5;
+    return Math.min(this.wide ? 8 : 5, Math.max(1, Math.floor((this.headerRoom() - 356) / 8)));
+  }
   @LocalBuilder private roamBadgePill(compact: boolean) {
     Row({ space: 6 }) {
       Row().width(7).height(7).borderRadius(4).backgroundColor(ACCENT)
-      Text('随心听模式').fontSize(compact ? 11.5 : 12).fontWeight(FontWeight.Medium).fontColor(TEXT).maxLines(1)
+      if (this.headerRoom() >= 332) {
+        Text(this.headerRoom() < 364 ? '随心听' : '随心听模式').fontSize(compact ? 11.5 : 12)
+          .fontWeight(FontWeight.Medium).fontColor(TEXT).maxLines(1).minFontSize(10).maxFontSize(compact ? 11.5 : 12)
+      }
     }
     .height(compact ? 30 : 34)
-    .padding({ left: compact ? 10 : 12, right: compact ? 11 : 12 })
+    .padding({ left: compact ? 7 : 12, right: compact ? 7 : 12 })
+    .accessibilityText('随心听模式').id('player-roam-badge')
     .borderRadius(compact ? 15 : 17)
     .backgroundColor(Color.Transparent)
     .systemMaterial(musicMaterial())
@@ -128,12 +140,12 @@ export struct NativePlayer {
     //    （透明控件+静态覆盖层的结构会导致 logo 不跟手，投播球连形变都没有）；
     // ② 标题内容下移 16vp 给材质层留上伸空间（宿主已在 Index 侧补偿），否则球顶被
     //    标题区上边界切成直线。
-    // ③ 窄屏竖屏下随心听胶囊落在第二行左对齐，避免挤出右侧「动效/沉浸」按钮。
+    // 随心听标识紧跟返回键，按可用宽度收紧间距与文案，保留右侧全部按钮。
     Column({ space: 8 }) {
-      Row({ space: this.wide ? 8 : 5 }) {
+      Row({ space: this.headerGap() }) {
         MaterialIcon({ icon: $r('app.media.ic_back'), label: '返回', diameter: 38, action: () => this.onClose() }).id('player-close')
-        if (this.roamMode && this.wide) {
-          this.roamBadgePill(false)
+        if (this.roamMode) {
+          this.roamBadgePill(!this.wide)
         }
         Blank()
         Stack() {
@@ -196,14 +208,9 @@ export struct NativePlayer {
         // 沉浸模式入口：横屏与竖屏统一显示；进入后连本按钮一起隐藏，双指上滑或返回键退出。
         MaterialIcon({ icon: $r('app.media.fullscreen'), label: '沉浸模式', diameter: 38, raw: true, action: () => this.onImmersive() }).id('player-immersive')
       }.width('100%')
-      if (this.roamMode && !this.wide) {
-        Row() {
-          this.roamBadgePill(true)
-        }.width('100%').justifyContent(FlexAlign.Start).hitTestBehavior(HitTestMode.None)
-      }
     }.width('100%').alignItems(HorizontalAlign.Start).padding({
-      left: Math.max(this.wide ? 32 : 14, this.leftInset + 10),
-      right: Math.max(this.wide ? 32 : 14, this.rightInset + 10)
+      left: Math.max(this.wide ? 32 : 20, this.leftInset + 10),
+      right: Math.max(this.wide ? 32 : 20, this.rightInset + 10)
     }).margin({ top: 16 })
       .hitTestBehavior(HitTestMode.Default).onClick(() => {})
       .gesture(
@@ -233,12 +240,12 @@ export struct NativePlayer {
       if (this.boostImmersive) {
         Column() {
           this.header()
-        }.width('100%').height((this.roamMode && !this.wide) ? 108 : 96).clip(false).backgroundColor(Color.Transparent)
+        }.width('100%').height(96).clip(false).backgroundColor(Color.Transparent)
           .position({ top: this.statusInset - 10, left: 0 })
       } else {
         Navigation() { Column() {} }
-          .title({ builder: this.header, height: (this.roamMode && !this.wide) ? 108 : 96 }, { barStyle: BarStyle.STACK, backgroundColor: Color.Transparent, backgroundBlurStyle: BlurStyle.NONE }).titleMode(NavigationTitleMode.Mini)
-          .hideBackButton(true).hideToolBar(true).mode(NavigationMode.Stack).width('100%').height((this.roamMode && !this.wide) ? 108 : 96).clip(false)
+          .title({ builder: this.header, height: 96 }, { barStyle: BarStyle.STACK, backgroundColor: Color.Transparent, backgroundBlurStyle: BlurStyle.NONE }).titleMode(NavigationTitleMode.Mini)
+          .hideBackButton(true).hideToolBar(true).mode(NavigationMode.Stack).width('100%').height(96).clip(false)
           // 视觉球顶必须与二级页一致（statusInset + 6）；子按钮正常响应点击，空白顶栏由 header Row 吞掉点击防止穿透歌词。
           .backgroundColor(Color.Transparent).position({ top: this.statusInset - 10, left: 0 })
       }

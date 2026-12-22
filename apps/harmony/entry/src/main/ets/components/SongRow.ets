@@ -1,6 +1,6 @@
 import { musicButtonPress } from './MaterialControls';
 import { Song } from '../model/Song';
-import { songKey } from '../services/MusicLibrary';
+import { songKey, isGlobalLikedKey } from '../services/MusicLibrary';
 import { isHarmonyPc } from '../services/HarmonyPcWindowService';
 import { ACCENT, TEXT, MUTED, formatTime, sourceBadge } from './Theme';
 import { MaterialIcon } from './MaterialControls';
@@ -8,7 +8,7 @@ import { MaterialIcon } from './MaterialControls';
 // 搜索、歌单、播放队列共用的歌曲行；点击整行播放，收藏/切换平台动作独立。
 @Component
 export struct SongRow {
-  @Prop song: Song;
+  song: Song = { id: '', name: '', singer: '', albumName: '', albumId: '', durationMs: 0, qualitys: [], coverUrl: '' };
   @Prop active: boolean = false;
   @Prop liked: boolean = false;
   @Prop index: number = 0;
@@ -20,7 +20,7 @@ export struct SongRow {
   @Prop showPlayNext: boolean = false;
   @Prop showDislike: boolean = false;
   @Prop removeLabel: string = '从歌单移除';
-  @StorageProp('lxmine_liked_keys') private likedKeysBlob: string = '';
+  @StorageProp('lxmine_liked_rev') private likedRev: number = 0;
   @State private expanded: boolean = false;
   onPlay: () => void = () => {};
   onPlayNext: () => void = () => {};
@@ -33,8 +33,8 @@ export struct SongRow {
   onBlockArtist: () => void = () => {};
 
   private isRowLiked(): boolean {
-    if (this.likedKeysBlob.length > 0) {
-      return this.likedKeysBlob.includes('|' + songKey(this.song) + '|');
+    if (this.likedRev > 0) {
+      return isGlobalLikedKey(songKey(this.song));
     }
     return this.liked;
   }

@@ -1045,7 +1045,13 @@ async function kugouPlayViaMobile(hash, albumId, cookie, membership, timeoutMs) 
   });
   const url = pickKugouPlayUrl(json);
   if (json && Number(json.status) === 1 && url) {
-    return { url, level: 'standard', quality: '标准', trial: kugouPlaybackTrial(json), source: 'mobile' };
+    const ext = String(json.extName || '').toLowerCase();
+    const br = Number(json.bitRate || json.bitrate || 0) || 0;
+    const kbps = br >= 10000 ? br / 1000 : br;
+    const inferred = (ext === 'flac' || /\.flac(?:$|\?)/i.test(url) || kbps >= 700)
+      ? (kbps >= 1400 ? 'hires' : 'lossless')
+      : (kbps >= 256 ? 'exhigh' : 'standard');
+    return { url, level: inferred, quality: inferred, trial: kugouPlaybackTrial(json), source: 'mobile' };
   }
   return kugouPlaybackRestriction(json, auth);
 }
@@ -1114,7 +1120,13 @@ async function kugouPlayViaH5(hash, albumId, albumAudioId, cookie, requestedQual
   });
   const url = pickKugouPlayUrl(json);
   if (json && Number(json.status) === 1 && url) {
-    const level = kugouQualityFromParam(quality, requestedQuality);
+    const ext = String(json.extName || '').toLowerCase();
+    const br = Number(json.bitRate || json.bitrate || 0) || 0;
+    const kbps = br >= 10000 ? br / 1000 : br;
+    const reqLvl = kugouQualityFromParam(quality, requestedQuality);
+    const level = (ext === 'flac' || /\.flac(?:$|\?)/i.test(url) || kbps >= 700)
+      ? ((reqLvl === 'hires' || reqLvl === 'jymaster' || kbps >= 1400) ? reqLvl : 'lossless')
+      : (kbps >= 256 ? 'exhigh' : (kbps > 0 ? 'standard' : (/\.mp3(?:$|\?)/i.test(url) && reqLvl !== 'exhigh' ? 'standard' : reqLvl)));
     return { url, level, quality: level, trial: kugouPlaybackTrial(json), source: 'h5' };
   }
   return kugouPlaybackRestriction(json, auth);
@@ -1151,6 +1163,7 @@ async function kugouPlayViaGateway(hash, albumId, albumAudioId, cookie, requeste
     module: '',
   };
   params.key = signKey(params.hash, auth.mid, auth.userid, KUGOU_APPID);
+  params.signature = signatureAndroidParams(params, '');
   const u = new URL('/v5/url', KUGOU_GATEWAY);
   Object.keys(params).forEach(key => u.searchParams.set(key, String(params[key])));
   const json = await requestJson(u.toString(), {
@@ -1167,7 +1180,13 @@ async function kugouPlayViaGateway(hash, albumId, albumAudioId, cookie, requeste
   });
   const url = pickKugouPlayUrl(json);
   if (json && Number(json.status) === 1 && url) {
-    const level = kugouQualityFromParam(quality, requestedQuality);
+    const ext = String(json.extName || '').toLowerCase();
+    const br = Number(json.bitRate || json.bitrate || 0) || 0;
+    const kbps = br >= 10000 ? br / 1000 : br;
+    const reqLvl = kugouQualityFromParam(quality, requestedQuality);
+    const level = (ext === 'flac' || /\.flac(?:$|\?)/i.test(url) || kbps >= 700)
+      ? ((reqLvl === 'hires' || reqLvl === 'jymaster' || kbps >= 1400) ? reqLvl : 'lossless')
+      : (kbps >= 256 ? 'exhigh' : (kbps > 0 ? 'standard' : (/\.mp3(?:$|\?)/i.test(url) && reqLvl !== 'exhigh' ? 'standard' : reqLvl)));
     return { url, level, quality: level, trial: kugouPlaybackTrial(json), source: 'gateway' };
   }
   return kugouPlaybackRestriction(json, auth);
@@ -1277,6 +1296,7 @@ async function handleKugouSongUrl(params, cookie) {
     }, cookie, auth, membership);
   }
   const effectiveQuality = kugouEffectiveQuality(requestedQuality, rightsMembership);
+  const excludeUrlSet = new Set(Array.isArray(params.excludeUrls) ? params.excludeUrls.filter(Boolean) : []);
   const cacheKey = [
     kugouPlaybackCacheScope(auth, rightsMembership),
     hash.toLowerCase(),
@@ -1284,17 +1304,40 @@ async function handleKugouSongUrl(params, cookie) {
     albumAudioId,
     effectiveQuality,
   ].join(':');
-  const cached = kugouSongUrlCache.get(cacheKey);
-  if (cached) {
+  const cached = (!params.forceResolve && excludeUrlSet.size === 0) ? kugouSongUrlCache.get(cacheKey) : null;
+  if (cached && !excludeUrlSet.has(cached.url)) {
     return attachKugouPlaybackStatus(cached, cookie, auth, membership);
   }
   console.log('[KugouSongUrl] hash:', hash, 'album:', albumId, 'mix:', albumAudioId, 'auth:', auth.playbackReady ? 'ready' : 'guest', 'tier:', membership.vipLevel);
 
+  let hqHash = String(params.hqHash || params.hq_hash || '').trim();
+  let sqHash = String(params.sqHash || params.sq_hash || '').trim();
+  let resHash = String(params.resHash || params.res_hash || '').trim();
+  if (effectiveQuality !== 'standard' && (!hqHash || !sqHash || !resHash)) {
+    try {
+      const infoU = new URL(KUGOU_PLAY_MOBILE);
+      infoU.searchParams.set('cmd', 'playInfo');
+      infoU.searchParams.set('hash', hash);
+      infoU.searchParams.set('key', kugouCloudKey(hash));
+      infoU.searchParams.set('album_id', albumId || '0');
+      const infoJson = await requestJson(infoU.toString(), {
+        timeoutMs: 2200,
+        headers: { ...KUGOU_HEADERS, Referer: 'https://m.kugou.com/', Cookie: buildKugouRequestCookie(cookie) },
+      });
+      const extra = infoJson && infoJson.extra && typeof infoJson.extra === 'object' ? infoJson.extra : null;
+      if (extra) {
+        if (!hqHash && extra['320hash']) hqHash = String(extra['320hash']).trim();
+        if (!sqHash && extra.sqhash) sqHash = String(extra.sqhash).trim();
+        if (!resHash && extra.highhash) resHash = String(extra.highhash).trim();
+      }
+    } catch (_) {}
+  }
+
   const candidates = hashCandidatesFromSong({
     FileHash: hash,
-    HQFileHash: params.hqHash || params.hq_hash || '',
-    SQFileHash: params.sqHash || params.sq_hash || '',
-    ResFileHash: params.resHash || params.res_hash || '',
+    HQFileHash: hqHash,
+    SQFileHash: sqHash,
+    ResFileHash: resHash,
   }, effectiveQuality);
   if (!candidates.length) candidates.push({ hash, level: 'standard', label: '标准' });
 

@@ -131,7 +131,7 @@ test('fuzzy cross-platform candidates resolve covers and lyrics across artist al
   assert.equal(instrumental.lyric, '[00:00.00]纯音乐，请欣赏');
 });
 
-test('foreign songs request rv=-1 romaji, cross-enrich missing tlyric/romalrc, and synthesize Hangul/Kana romaji fallback', async () => {
+test('foreign songs request rv=-1 romaji, cross-enrich missing tlyric/romalrc, and leave missing upstream romanization empty', async () => {
   const seenUrls = [];
   const jpOnKw = { source: 'kw', id: 'kw-jp-1', name: 'Lemon', singer: '米津玄师', durationMs: 255000 };
   const enriched = await assets.get(jpOnKw, {
@@ -162,5 +162,5 @@ test('foreign songs request rv=-1 romaji, cross-enrich missing tlyric/romalrc, a
     json: async () => ({ lrc: { lyric: '[00:05.00]사랑해요 내 마음속에' }, tlyric: { lyric: '[00:05.00]我爱你 在我心中' } })
   }, core);
   assert.match(krRes.tlyric, /我爱你/);
-  assert.match(krRes.romalrc, /\[00:05\.00\].*sa rang hae yo/i);
+  assert.equal(krRes.romalrc, '', '没有上游音译时不得生成假音译');
 });

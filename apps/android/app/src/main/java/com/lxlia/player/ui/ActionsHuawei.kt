@@ -48,13 +48,27 @@ fun AppViewModel.isMergedPlatformRecent(): Boolean =
 fun AppViewModel.isHuaweiMergeRecent(): Boolean =
     isMergedPlatformRecent()
 
+private fun AppViewModel.allVipAccountPlatforms(): List<String> {
+    val out = ArrayList<String>(5)
+    if (huaweiStatus.loggedIn && huaweiStatus.membership?.isVip == true) out.add("hw")
+    out.addAll(accountsStatus.vipPlatforms)
+    return out
+}
+
 fun AppViewModel.displayFavoriteSongs(): List<Song> {
     val localFav = playlists.firstOrNull { it.isFavorite }?.songs.orEmpty()
     if (!isMergedPlatformFavorites()) return localFav
     val extra = ArrayList<Song>()
     if (huaweiStatus.loggedIn) extra.addAll(huaweiFavoriteTracks)
     extra.addAll(accountFavoriteTracks)
-    return mergeSongsDistinct(localFav, extra)
+    val merged = mergeSongsDistinct(localFav, extra)
+    if (!accountsStatus.settings.mergeDuplicateSongs) return merged
+    return com.lxlia.player.lx.SongDedupe.dedupeMergedSongs(
+        songs = merged,
+        preferredPlatform = accountsStatus.settings.preferredPlayPlatform,
+        loggedInPlatforms = loggedInAccountPlatforms(),
+        vipPlatforms = allVipAccountPlatforms(),
+    )
 }
 
 fun AppViewModel.displayRecentSongs(): List<Song> {
@@ -62,7 +76,14 @@ fun AppViewModel.displayRecentSongs(): List<Song> {
     val extra = ArrayList<Song>()
     if (huaweiStatus.loggedIn) extra.addAll(huaweiRecentTracks)
     extra.addAll(accountRecentTracks)
-    return mergeSongsDistinct(recentSongs, extra)
+    val merged = mergeSongsDistinct(recentSongs, extra)
+    if (!accountsStatus.settings.mergeDuplicateSongs) return merged
+    return com.lxlia.player.lx.SongDedupe.dedupeMergedSongs(
+        songs = merged,
+        preferredPlatform = accountsStatus.settings.preferredPlayPlatform,
+        loggedInPlatforms = loggedInAccountPlatforms(),
+        vipPlatforms = allVipAccountPlatforms(),
+    )
 }
 
 fun mergeSongsDistinct(primary: List<Song>, secondary: List<Song>): List<Song> {
@@ -182,7 +203,7 @@ fun AppViewModel.refreshHuaweiMembership() {
             refreshHuaweiStateFromService()
             notify("会员信息已刷新：${m.summaryText}", 2200)
         } catch (e: Exception) {
-            notify("刷新会员失败：${e.message}", 2400)
+            notify("会员刷新失败，请检查登录状态和网络后重试", 2400)
         }
     }
 }

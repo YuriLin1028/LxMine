@@ -179,6 +179,13 @@ export class LanDiscovery {
     this.listener = callback;
   }
 
+  recentPeer(id: string): LanDevice | undefined {
+    const peer = this.devices.get(id);
+    if (!peer) return undefined;
+    const age = Date.now() - peer.lastSeen;
+    return age >= 0 && age <= STALE_MS ? peer : undefined;
+  }
+
   /** 当前 Wi-Fi 名称，用于向用户解释设备不在同一网络的情况。 */
   getSsid(): string { return this.ssid; }
   getLocalIp(): string { return this.localIp; }

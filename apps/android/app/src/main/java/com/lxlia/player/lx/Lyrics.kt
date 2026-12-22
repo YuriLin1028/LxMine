@@ -182,29 +182,7 @@ object LyricService {
                 PublicLyricBundle(LyricParser.parse(lyric), LyricParser.parse(trans))
             }
             "kg" -> {
-                val search = runCatching {
-                    JSONObject(
-                        Http.get(
-                            "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=" +
-                                java.net.URLEncoder.encode(song.name, "UTF-8") +
-                                "&duration=${song.durationMs}&hash=" + java.net.URLEncoder.encode(song.hash ?: song.id, "UTF-8")
-                        )
-                    )
-                }.getOrNull() ?: return PublicLyricBundle()
-                val candidate = search.optJSONArray("candidates")?.optJSONObject(0) ?: return PublicLyricBundle()
-                val data = runCatching {
-                    JSONObject(
-                        Http.get(
-                            "https://lyrics.kugou.com/download?ver=1&client=pc&id=" +
-                                java.net.URLEncoder.encode(candidate.optString("id"), "UTF-8") +
-                                "&accesskey=" + java.net.URLEncoder.encode(candidate.optString("accesskey"), "UTF-8") +
-                                "&fmt=lrc&charset=utf8"
-                        )
-                    )
-                }.getOrNull() ?: return PublicLyricBundle()
-                val content = data.optString("content")
-                val decoded = if (content.isEmpty()) "" else String(android.util.Base64.decode(content, android.util.Base64.DEFAULT))
-                PublicLyricBundle(LyricParser.parse(decoded))
+                fetchValidatedKugouLyric(song, includeHash = true)
             }
             "kw" -> {
                 val data = runCatching {
@@ -220,35 +198,94 @@ object LyricService {
                 PublicLyricBundle(lines = lines)
             }
             else -> {
-                // 华为音乐（hw）及其他平台：直查酷狗公开歌词作首屏秒出通道，精准逐字与封面由 song-assets 并发补齐。
-                val primaryArtist = song.singer.split('、', ',', '&', '/', ';', '，').firstOrNull()?.trim().orEmpty()
-                val kw = listOf(song.name.trim(), primaryArtist).filter { it.isNotEmpty() }.joinToString(" ").trim()
-                if (kw.isEmpty()) return PublicLyricBundle()
-                val search = runCatching {
-                    JSONObject(
-                        Http.get(
-                            "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=" +
-                                java.net.URLEncoder.encode(kw, "UTF-8") +
-                                "&duration=${song.durationMs}"
-                        )
-                    )
-                }.getOrNull() ?: return PublicLyricBundle()
-                val candidate = search.optJSONArray("candidates")?.optJSONObject(0) ?: return PublicLyricBundle()
-                val data = runCatching {
-                    JSONObject(
-                        Http.get(
-                            "https://lyrics.kugou.com/download?ver=1&client=pc&id=" +
-                                java.net.URLEncoder.encode(candidate.optString("id"), "UTF-8") +
-                                "&accesskey=" + java.net.URLEncoder.encode(candidate.optString("accesskey"), "UTF-8") +
-                                "&fmt=lrc&charset=utf8"
-                        )
-                    )
-                }.getOrNull() ?: return PublicLyricBundle()
-                val content = data.optString("content")
-                val decoded = if (content.isEmpty()) "" else String(android.util.Base64.decode(content, android.util.Base64.DEFAULT))
-                PublicLyricBundle(LyricParser.parse(decoded))
+                // 华为音乐（hw）及其他平台：按歌名/歌手/时长校验后查酷狗公开歌词作首屏秒出通道，精准逐字与封面由 song-assets 并发补齐。
+                fetchValidatedKugouLyric(song, includeHash = false)
             }
         }
+    }
+
+    private fun normCore(text: String): String = text
+        .replace(Regex("\\([^)]*\\)|（[^）]*）|\\[[^\\]]*\\]|【[^】]*】"), "")
+        .replace(Regex("[^\\p{L}\\p{N}]"), "")
+        .lowercase()
+
+    private fun artistTokens(text: String): List<String> = text
+        .split('、', ',', '&', '/', ';', '，', '+', '×')
+        .map { it.replace(Regex("[^\\p{L}\\p{N}]"), "").lowercase() }
+        .filter { it.isNotEmpty() }
+
+    private fun fetchValidatedKugouLyric(song: Song, includeHash: Boolean): PublicLyricBundle {
+        val primaryArtist = song.singer.split('、', ',', '&', '/', ';', '，').firstOrNull()?.trim().orEmpty()
+        val kw = listOf(song.name.trim(), primaryArtist).filter { it.isNotEmpty() }.joinToString(" ").trim()
+        val rawHash = (song.hash ?: if (song.source == "kg") song.id else "").trim()
+        val validHash = if (Regex("^[0-9a-fA-F]{32}$").matches(rawHash)) rawHash else ""
+        if (kw.isEmpty() && !(includeHash && validHash.isNotEmpty())) return PublicLyricBundle()
+        val hashParam = if (includeHash && validHash.isNotEmpty()) "&hash=${java.net.URLEncoder.encode(validHash, "UTF-8")}" else ""
+        val search = runCatching {
+            JSONObject(
+                Http.get(
+                    "https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=" +
+                        java.net.URLEncoder.encode(kw.ifEmpty { song.name }, "UTF-8") +
+                        "&duration=${song.durationMs}$hashParam"
+                )
+            )
+        }.getOrNull() ?: return PublicLyricBundle()
+        val list = search.optJSONArray("candidates") ?: return PublicLyricBundle()
+        val origCore = normCore(song.name)
+        val origArtists = artistTokens(song.singer)
+        val origDur = song.durationMs
+        val origHasInst = Regex("伴奏|inst\\.?\\b|instrumental|karaoke|纯音乐", RegexOption.IGNORE_CASE).containsMatchIn(song.name)
+        val instRe = Regex("伴奏|inst\\.?\\b|instrumental|karaoke|卡拉ok", RegexOption.IGNORE_CASE)
+        var best: JSONObject? = null
+        var bestScore = -1
+        for (i in 0 until list.length()) {
+            val item = list.optJSONObject(i) ?: continue
+            if (item.optString("id").isEmpty() || item.optString("accesskey").isEmpty()) continue
+            val cSong = htmlDecode(item.optString("song"))
+            val cSinger = htmlDecode(item.optString("singer"))
+            if (!origHasInst && instRe.containsMatchIn(cSong)) continue
+            val cCore = normCore(cSong)
+            if (origCore.isNotEmpty() && cCore.isNotEmpty()) {
+                val ok = cCore == origCore || (minOf(origCore.length, cCore.length) >= 4 && (cCore.startsWith(origCore) || origCore.startsWith(cCore)))
+                if (!ok) continue
+            } else if (origCore.isNotEmpty() && cCore.isEmpty() && !(includeHash && validHash.isNotEmpty())) {
+                continue
+            }
+            val cArtists = artistTokens(cSinger)
+            val artistHit = origArtists.isNotEmpty() && cArtists.isNotEmpty() && origArtists.any { a -> cArtists.any { b -> a == b || (minOf(a.length, b.length) >= 2 && (a.contains(b) || b.contains(a))) } }
+            if (origArtists.isNotEmpty()) {
+                if (cArtists.isEmpty() && !(includeHash && validHash.isNotEmpty())) continue
+                if (cArtists.isNotEmpty() && !artistHit) continue
+            }
+            val cDur = item.optLong("duration", 0L)
+            if (origDur > 0L && cDur > 0L && kotlin.math.abs(origDur - cDur) > 10_000L) continue
+            var score = 50
+            if (origCore.isNotEmpty() && cCore == origCore) score += 30
+            if (artistHit) score += 35
+            if (origDur > 0L && cDur > 0L) {
+                val diff = kotlin.math.abs(origDur - cDur)
+                if (diff <= 2500L) score += 20 else if (diff <= 6000L) score += 10
+            }
+            score += minOf(12, item.optInt("score", 0) / 10)
+            if (score > bestScore) {
+                bestScore = score
+                best = item
+            }
+        }
+        val candidate = best ?: return PublicLyricBundle()
+        val data = runCatching {
+            JSONObject(
+                Http.get(
+                    "https://lyrics.kugou.com/download?ver=1&client=pc&id=" +
+                        java.net.URLEncoder.encode(candidate.optString("id"), "UTF-8") +
+                        "&accesskey=" + java.net.URLEncoder.encode(candidate.optString("accesskey"), "UTF-8") +
+                        "&fmt=lrc&charset=utf8"
+                )
+            )
+        }.getOrNull() ?: return PublicLyricBundle()
+        val content = data.optString("content")
+        val decoded = if (content.isEmpty()) "" else String(android.util.Base64.decode(content, android.util.Base64.DEFAULT))
+        return PublicLyricBundle(LyricParser.parse(decoded))
     }
 
     private fun text(json: JSONObject, key: String): String? =

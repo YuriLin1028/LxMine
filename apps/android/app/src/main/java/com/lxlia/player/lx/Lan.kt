@@ -518,6 +518,7 @@ class LanSyncServer(private val confirmationTimeoutMs: Long = 120000) {
     var onUnpair: ((peerId: String) -> Unit)? = null
     var onPeerAnnounce: ((JSONObject, String) -> Unit)? = null
     var onHandoffClaim: ((LanHandoffClaimRequest) -> JSONObject?)? = null
+    var onSoundfieldLyrics: (() -> JSONObject?)? = null
     var onAutoPlaylists: ((peerId: String, peerName: String, peerDigest: String, playlists: List<MusicPlaylist>) -> AutoSyncExchangeResult)? = null
 
     private fun isTrusted(peerId: String, token: String): Boolean =
@@ -845,6 +846,12 @@ class LanSyncServer(private val confirmationTimeoutMs: Long = 120000) {
                     .put("autoSyncPlaylists", autoSyncEnabled())
                     .toString(),
             )
+            return
+        }
+        if (method == "GET" && path == "/soundfield/lyrics") {
+            val payload = runCatching { onSoundfieldLyrics?.invoke() }.getOrNull()
+                ?: JSONObject().put("ok", false).put("lines", JSONArray()).put("translation", JSONArray()).put("romaji", JSONArray())
+            reply(socket, 200, payload.toString())
             return
         }
         if (method == "POST" && path == "/lxlia-sync/announce") {
@@ -1393,6 +1400,8 @@ class LanDiscovery(private val deviceId: String, private val deviceName: String)
     private var socket: DatagramSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private val devices = ConcurrentHashMap<String, LanDevice>()
+    // Device-list callbacks intentionally skip unchanged heartbeats.
+    fun recentPeer(id: String): LanDevice? = devices[id]?.takeIf { System.currentTimeMillis() - it.lastSeen in 0L..10_000L }
     private val lastReplyAt = ConcurrentHashMap<String, Long>()
     private var timer: java.util.Timer? = null
     var port: Int = 0

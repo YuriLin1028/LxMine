@@ -204,9 +204,15 @@ class LocalServer(private val context: Context, private val http: OkHttpClient) 
         val query = target.substringAfter("/api/cover?", "")
         val encoded = query.split('&').firstOrNull { it.startsWith("url=") }?.removePrefix("url=") ?: ""
         val remote = runCatching { URLDecoder.decode(encoded, "UTF-8") }.getOrNull() ?: ""
-        if (remote.startsWith("file://")) {
-            val file = File(android.net.Uri.parse(remote).path.orEmpty()).canonicalFile
-            if (!file.path.startsWith(context.filesDir.canonicalPath + File.separator) || !file.isFile || file.length() > 6 * 1024 * 1024) {
+        if (remote.startsWith("file://") || remote.startsWith("/")) {
+            val rawPath = if (remote.startsWith("file://")) android.net.Uri.parse(remote).path.orEmpty() else remote
+            val file = File(rawPath).canonicalFile
+            val allowedRoots = listOfNotNull(
+                context.filesDir.canonicalPath,
+                context.cacheDir.canonicalPath,
+                context.getExternalFilesDir(null)?.canonicalPath,
+            )
+            if (allowedRoots.none { file.path.startsWith(it + File.separator) } || !file.isFile || file.length() > 6 * 1024 * 1024) {
                 writeEmpty(output, 404, "Cover unavailable")
                 return
             }
@@ -234,7 +240,17 @@ class LocalServer(private val context: Context, private val http: OkHttpClient) 
             output.write(bytes)
             return
         }
-        val request = Request.Builder().url(remote).header("User-Agent", "Mozilla/5.0 LxMine/1.0").build()
+        val reqBuilder = Request.Builder()
+            .url(remote)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+        val lowRemote = remote.lowercase()
+        when {
+            lowRemote.contains("gtimg.cn") || lowRemote.contains("qq.com") -> reqBuilder.header("Referer", "https://y.qq.com/")
+            lowRemote.contains("music.126.net") || lowRemote.contains("163.com") -> reqBuilder.header("Referer", "https://music.163.com/")
+            lowRemote.contains("kugou.com") -> reqBuilder.header("Referer", "https://www.kugou.com/")
+            lowRemote.contains("kuwo.cn") -> reqBuilder.header("Referer", "https://www.kuwo.cn/")
+        }
+        val request = reqBuilder.build()
         runCatching { http.newCall(request).execute() }.onSuccess { response ->
             response.use { result ->
                 val body = result.body

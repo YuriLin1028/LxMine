@@ -16,6 +16,7 @@ data class ResolvedPlaybackHit(
     val switched: Boolean = false,
     val matchedSong: Song? = null,
     val trial: Boolean = false,
+    val actualQuality: String = "",
 )
 
 interface AccountPlaybackResolver {
@@ -96,6 +97,7 @@ object PlaybackRacer {
         lxResolver: LxPlaybackResolver? = null,
         qualityPrefs: Map<String, String>? = null,
         preferredBucket: String = "",
+        preferredPlatform: String = "",
     ): ResolvedPlaybackHit = coroutineScope {
         val excludeSet = excludeSourceIds.toSet()
         val nativePlatform = normalizeAccountPlatform(song.source)
@@ -103,14 +105,25 @@ object PlaybackRacer {
         fun qFor(bucket: String): String = qualityPrefs?.get(bucket)?.takeIf { it.isNotBlank() } ?: quality
         val rawPreferred = preferredBucket.trim().lowercase()
         val pinnedBucket = if (rawPreferred == "lx") "lx" else normalizeAccountPlatform(rawPreferred)
+        val prefPlat = normalizeAccountPlatform(preferredPlatform)
 
-        val nativeLoggedIn = accountResolver != null &&
-            nativePlatform.isNotEmpty() &&
-            !preferCrossPlatform &&
-            nativeAccountId !in excludeSet &&
-            accountResolver.isLoggedIn(nativePlatform)
-        val nativeHasVip = nativeLoggedIn && accountVipPriority && accountResolver!!.isVip(nativePlatform)
-        val otherVipPlatforms = if (accountResolver != null && accountVipPriority) {
+        val altByPlatform = LinkedHashMap<String, Song>()
+        if (nativePlatform.isNotEmpty() && !preferCrossPlatform) altByPlatform[nativePlatform] = song
+        for (alt in song.altSongs) {
+            val ap = normalizeAccountPlatform(alt.source)
+            if (ap.isNotEmpty() && ap !in altByPlatform) altByPlatform[ap] = alt
+        }
+
+        fun isPlatEligible(p: String): Boolean =
+            accountResolver != null && p.isNotEmpty() && accountIdFor(p) !in excludeSet && accountResolver.isLoggedIn(p)
+        fun isPlatVip(p: String): Boolean =
+            isPlatEligible(p) && accountVipPriority && accountResolver!!.isVip(p)
+
+        val prefPlatEligible = prefPlat.isNotEmpty() && isPlatEligible(prefPlat)
+        val prefPlatVip = prefPlat.isNotEmpty() && isPlatVip(prefPlat)
+        val nativeLoggedIn = nativePlatform.isNotEmpty() && !preferCrossPlatform && isPlatEligible(nativePlatform)
+        val nativeHasVip = nativeLoggedIn && isPlatVip(nativePlatform)
+        val rawOtherVips = if (accountResolver != null && accountVipPriority) {
             accountResolver.vipPlatforms().mapNotNull { raw ->
                 val norm = normalizeAccountPlatform(raw)
                 if (norm.isEmpty()) return@mapNotNull null
@@ -121,9 +134,15 @@ object PlaybackRacer {
         } else {
             emptyList()
         }
+        val otherVipPlatforms = if (prefPlat.isNotEmpty()) {
+            rawOtherVips.filter { it == prefPlat } + rawOtherVips.filter { it != prefPlat }
+        } else {
+            rawOtherVips
+        }
+        val altLoggedInPlatforms = altByPlatform.keys.filter { it != nativePlatform && isPlatEligible(it) }
 
-        val hasVipLane = nativeHasVip || otherVipPlatforms.isNotEmpty()
-        val hasAnyAccountLane = hasVipLane || nativeLoggedIn
+        val hasVipLane = nativeHasVip || prefPlatVip || otherVipPlatforms.isNotEmpty()
+        val hasAnyAccountLane = hasVipLane || nativeLoggedIn || prefPlatEligible || altLoggedInPlatforms.isNotEmpty()
         val hasLxSources = lxResolver?.hasSources() == true
 
         // 切音质等场景显式锁定当前播放通道，严禁跨平台乱跳
@@ -137,6 +156,7 @@ object PlaybackRacer {
                 null
             }
             if (pinnedLx != null) return@coroutineScope pinnedLx
+            throw IllegalStateException("第三方音源暂不支持该音质或暂不可播放")
         } else if (
             pinnedBucket.isNotEmpty() &&
             pinnedBucket != "lx" &&
@@ -149,7 +169,11 @@ object PlaybackRacer {
                 if (pinnedBucket == nativePlatform && !preferCrossPlatform) {
                     accountResolver.resolveNative(pinnedBucket, song, pinnedQ, excludeUrls, forceResolve)
                 } else {
-                    accountResolver.resolveCrossPlatform(listOf(pinnedBucket), song, pinnedQ, excludeUrls, forceResolve)
+                    val altTarget = altByPlatform[pinnedBucket]
+                    val directHit = if (altTarget != null) {
+                        accountResolver.resolveNative(pinnedBucket, altTarget, pinnedQ, excludeUrls, forceResolve)?.takeIf { isValidHit(it) }
+                    } else null
+                    directHit ?: accountResolver.resolveCrossPlatform(listOf(pinnedBucket), song, pinnedQ, excludeUrls, forceResolve)
                 }?.takeIf { isValidHit(it) }
             } catch (c: CancellationException) {
                 throw c
@@ -173,6 +197,38 @@ object PlaybackRacer {
 
         suspend fun runAccountLane(): ResolvedPlaybackHit? {
             if (!hasAnyAccountLane || accountResolver == null) return null
+
+            suspend fun runDirectFor(plat: String): ResolvedPlaybackHit? {
+                if (!isPlatEligible(plat)) return null
+                val target = altByPlatform[plat] ?: return null
+                val raw = try {
+                    accountResolver.resolveNative(plat, target, qFor(plat), excludeUrls, forceResolve)
+                        ?.takeIf { isValidHit(it) }
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: Throwable) {
+                    null
+                } ?: return null
+                return if (plat != nativePlatform && !raw.switched) {
+                    raw.copy(switched = true, matchedSong = raw.matchedSong ?: target)
+                } else {
+                    raw
+                }
+            }
+
+            suspend fun runPlatformPreferDirect(plat: String): ResolvedPlaybackHit? {
+                if (!isPlatEligible(plat)) return null
+                if (plat in altByPlatform) return runDirectFor(plat)
+                return try {
+                    accountResolver.resolveCrossPlatform(listOf(plat), song, qFor(plat), excludeUrls, forceResolve)
+                        ?.takeIf { isValidHit(it) }
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+
             suspend fun runNative(): ResolvedPlaybackHit? = if (nativeLoggedIn) {
                 try {
                     accountResolver.resolveNative(nativePlatform, song, qFor(nativePlatform), excludeUrls, forceResolve)
@@ -184,25 +240,61 @@ object PlaybackRacer {
                 }
             } else null
 
-            suspend fun runCross(): ResolvedPlaybackHit? = if (otherVipPlatforms.isNotEmpty()) {
-                try {
-                    accountResolver.resolveCrossPlatform(otherVipPlatforms, song, quality, excludeUrls, forceResolve)
+            suspend fun runCrossList(platforms: List<String>): ResolvedPlaybackHit? {
+                if (platforms.isEmpty()) return null
+                for (p in platforms) {
+                    if (p in altByPlatform) {
+                        val hit = runDirectFor(p)
+                        if (isValidHit(hit)) return hit
+                    }
+                }
+                val searchPlats = platforms.filter { it !in altByPlatform }
+                if (searchPlats.isEmpty()) return null
+                return try {
+                    accountResolver.resolveCrossPlatform(searchPlats, song, qFor(searchPlats.first()), excludeUrls, forceResolve)
                         ?.takeIf { isValidHit(it) }
                 } catch (c: CancellationException) {
                     throw c
                 } catch (_: Throwable) {
                     null
                 }
-            } else null
+            }
+
+            suspend fun runAltLoggedIn(skipPlat: String): ResolvedPlaybackHit? {
+                for (p in altLoggedInPlatforms) {
+                    if (p == skipPlat) continue
+                    val hit = runDirectFor(p)
+                    if (isValidHit(hit)) return hit
+                }
+                return null
+            }
+
+            if (prefPlatEligible && prefPlat != nativePlatform) {
+                runPlatformPreferDirect(prefPlat)?.let { return it }
+                val remainingVips = otherVipPlatforms.filter { it != prefPlat }
+                if (nativeHasVip) {
+                    runNative()?.let { return it }
+                    if (remainingVips.isNotEmpty()) runCrossList(remainingVips)?.let { return it }
+                    return runAltLoggedIn(prefPlat)
+                }
+                if (remainingVips.isNotEmpty() && nativeLoggedIn) {
+                    firstValidOf({ runNative() }, { runCrossList(remainingVips) })?.let { return it }
+                    return runAltLoggedIn(prefPlat)
+                }
+                if (remainingVips.isNotEmpty()) runCrossList(remainingVips)?.let { return it }
+                if (nativeLoggedIn) runNative()?.let { return it }
+                return runAltLoggedIn(prefPlat)
+            }
 
             return when {
-                nativeHasVip -> runNative() ?: runCross()
+                nativeHasVip -> runNative() ?: runCrossList(otherVipPlatforms) ?: runAltLoggedIn(nativePlatform)
                 otherVipPlatforms.isNotEmpty() && nativeLoggedIn -> firstValidOf(
                     { runNative() },
-                    { runCross() },
-                )
-                otherVipPlatforms.isNotEmpty() -> runCross()
-                else -> runNative()
+                    { runCrossList(otherVipPlatforms) },
+                ) ?: runAltLoggedIn(nativePlatform)
+                otherVipPlatforms.isNotEmpty() -> runCrossList(otherVipPlatforms) ?: runAltLoggedIn(nativePlatform)
+                nativeLoggedIn -> runNative() ?: runAltLoggedIn(nativePlatform)
+                else -> runAltLoggedIn("")
             }
         }
 
@@ -226,7 +318,7 @@ object PlaybackRacer {
                 ?: throw IllegalStateException("当前账号暂无法播放此曲目，请检查会员权限或导入更多音源")
         }
 
-        val useOfficialPriority = accountVipPriority && (hasVipLane || (nativeLoggedIn && vipGraceMs == null))
+        val useOfficialPriority = accountVipPriority && (hasVipLane || ((nativeLoggedIn || prefPlatEligible || altLoggedInPlatforms.isNotEmpty()) && vipGraceMs == null))
 
         // Third-party priority or explicit non-VIP head-to-head race (0ms grace delay)
         if (!useOfficialPriority) {

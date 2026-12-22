@@ -195,6 +195,7 @@ object SoundfieldEngine {
         var masterName: String,
         val masterPlatform: String,
         val masterAddr: String,
+        var masterHttpPort: Int = 0,
         var role: String,
         var x: Float,
         var y: Float,
@@ -224,6 +225,7 @@ object SoundfieldEngine {
         val masterName: String,
         val masterPlatform: String,
         val masterAddr: String,
+        val httpPort: Int = 0,
         val role: String,
         val x: Float,
         val y: Float,
@@ -326,6 +328,16 @@ object SoundfieldEngine {
     @Volatile private var urlIsHeartbeat: Boolean = false
     private var activeBarrier: ActiveBarrier? = null
     private var dragDebounceRunnable: Runnable? = null
+    private var lightAlignRunnable: Runnable? = null
+    @Volatile private var barrierGraceUntil: Long = 0L
+    @Volatile private var urlCommitGraceUntil: Long = 0L
+    @Volatile private var urlLastSeekAt: Long = 0L
+    @Volatile private var urlSmoothedSpeed: Float = 1.0f
+    private var httpPortProvider: () -> Int = { 0 }
+    @Volatile private var leaderLyricsCache: JSONObject? = null
+    @Volatile private var lastBgGuardActive: Boolean = false
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
+    private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
 
     // Leader local state (read lock-free by SoftwareAudioFxProcessor)
     private var masterX: Float = -0.56f
@@ -379,15 +391,86 @@ object SoundfieldEngine {
 
     // --- Fast lock-free getters for SoftwareAudioFxProcessor ---
     fun isMasterActive(): Boolean = mode == "master" && hasConnectedSlaves
+    fun isActive(): Boolean = (mode == "master" && hasConnectedSlaves) || (mode == "slave" && slaveSession != null)
     fun masterWeights(): SoundfieldMath.SpatialWeights = cachedMasterWeights
     fun masterGain(): Float = masterGainVal
     fun masterTargetDelayMs(): Float = cachedMasterDelayMs
+
+    fun getLeaderLyricsPayload(): JSONObject {
+        val cached = leaderLyricsCache
+        if (mode != "master" || cached == null) {
+            return JSONObject().put("ok", false).put("sid", sessionId).put("songKey", "").put("lines", JSONArray()).put("translation", JSONArray()).put("romaji", JSONArray())
+        }
+        return JSONObject(cached.toString()).put("ok", true).put("sid", sessionId)
+    }
+
+    fun fetchLeaderLyrics(): JSONObject? {
+        val sl = slaveSession ?: return null
+        if (mode != "slave" || sl.masterAddr.isEmpty()) return null
+        val online = devicesProvider().firstOrNull { it.id == sl.masterId }
+        val port = if (sl.masterHttpPort > 0) sl.masterHttpPort else (online?.port ?: 0)
+        if (port <= 0) return null
+        return runCatching {
+            val url = "http://${sl.masterAddr}:$port/soundfield/lyrics?sid=${java.net.URLEncoder.encode(sl.sid, "UTF-8")}"
+            val req = okhttp3.Request.Builder().url(url).get().build()
+            val client = com.lxlia.player.lx.Http.client.newBuilder()
+                .connectTimeout(1800, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .readTimeout(2200, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string().orEmpty()
+                if (body.isBlank()) null else JSONObject(body)
+            }
+        }.getOrNull()
+    }
+
+    private fun updateBackgroundPowerLocks(active: Boolean) {
+        if (active == lastBgGuardActive) return
+        lastBgGuardActive = active
+        val ctx = appContext ?: return
+        if (active) {
+            runCatching {
+                val pm = ctx.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                if (wakeLock == null && pm != null) {
+                    wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "LxMine:Soundfield").apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (wakeLock?.isHeld == false) wakeLock?.acquire(6L * 60L * 60L * 1000L)
+            }
+            runCatching {
+                val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+                if (wifiLock == null && wm != null) {
+                    val modeFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiLock = wm.createWifiLock(modeFlag, "LxMine:SoundfieldWifi").apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (wifiLock?.isHeld == false) wifiLock?.acquire()
+            }
+            runCatching {
+                ctx.startService(android.content.Intent(ctx, PlaybackService::class.java))
+            }
+            mainHandler.post { runCatching { PlaybackController.onSessionStateRefresh?.invoke() } }
+        } else {
+            runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+            runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+            mainHandler.post { runCatching { PlaybackController.onSessionStateRefresh?.invoke() } }
+        }
+    }
 
     fun init(
         context: Context,
         deviceId: () -> String,
         deviceName: () -> String,
         devices: () -> List<LanDevice>,
+        httpPort: () -> Int = { 0 },
         trustTokenFor: (String) -> String,
         verifyTrust: (String, String) -> Boolean,
         onState: (SoundfieldSnapshot) -> Unit,
@@ -400,6 +483,7 @@ object SoundfieldEngine {
         deviceIdProvider = deviceId
         deviceNameProvider = deviceName
         devicesProvider = devices
+        httpPortProvider = httpPort
         trustTokenProvider = trustTokenFor
         verifyTrustProvider = verifyTrust
         onStateChanged = onState
@@ -444,6 +528,7 @@ object SoundfieldEngine {
 
     private fun canonicalSourceCode(raw: String?): String {
         return when (raw?.trim()?.lowercase()) {
+            "hw", "huawei" -> "hw"
             "wy", "netease" -> "wy"
             "tx", "qq" -> "tx"
             "kw", "kuwo" -> "kw"
@@ -801,6 +886,7 @@ object SoundfieldEngine {
     }
 
     private fun emitState(force: Boolean = false) {
+        updateBackgroundPowerLocks(isActive())
         val now = System.currentTimeMillis()
         if (!force && now - lastEmitAt < 110L) return
         lastEmitAt = now
@@ -866,6 +952,7 @@ object SoundfieldEngine {
             .put("masterId", deviceIdProvider())
             .put("masterName", deviceNameProvider())
             .put("masterPlatform", "android")
+            .put("httpPort", httpPortProvider())
             .put("trustToken", trustTokenProvider(rec.id))
             .put("reconnect", isReconnect || rec.wasConnected)
             .put("role", rec.role)
@@ -1114,12 +1201,63 @@ object SoundfieldEngine {
         emitState(force = true)
     }
 
-    private fun scheduleDebouncedBarrier(reason: String, delayMs: Long = 300L) {
+    fun triggerLightAlign(reason: String = "manual") {
+        if (mode == "slave") {
+            sendPeerCmd(JSONObject().put("action", "recheck").put("reason", reason))
+            return
+        }
+        if (mode == "idle" && lastJoinedSession != null) {
+            sendRejoinProbe(force = true)
+            return
+        }
+        val targets: List<SlaveRecord>
+        synchronized(lock) {
+            if (mode != "master" || activeBarrier != null) return
+            for (s in slaves.values) {
+                val online = devicesProvider().firstOrNull { it.id == s.id }
+                if (online != null && online.address.isNotEmpty()) s.address = online.address
+            }
+            targets = slaves.values.filter { it.status == "connected" && it.address.isNotEmpty() }
+            if (targets.isEmpty()) {
+                syncState = if (slaves.isNotEmpty()) "checking" else "idle"
+                syncText = if (slaves.isNotEmpty()) "正在自动重连设备…" else ""
+                emitState(force = true)
+                return
+            }
+            lightAlignRunnable?.let { mainHandler.removeCallbacks(it) }
+            syncState = "checking"
+            syncText = "无感校准延迟中 (${targets.size + 1} 台设备)…"
+        }
+        thread(name = "SoundfieldLightAlign", isDaemon = true) {
+            broadcastStateToAllSlavesSync()
+            for (s in targets) {
+                sendPingBurst(s, 8, 36L, 1, 0)
+            }
+        }
+        emitState(force = true)
+        val finish = Runnable {
+            synchronized(lock) {
+                lightAlignRunnable = null
+                if (mode != "master" || activeBarrier != null) return@Runnable
+                val alive = slaves.values.filter { it.status == "connected" }
+                val avgRtt = if (alive.isNotEmpty()) ((alive.sumOf { it.rttMs } / alive.size) * 10.0).roundToInt() / 10.0 else 0.0
+                recomputeMasterLatencyBudgetLocked()
+                syncState = "synced"
+                syncText = "平滑对齐完成 · ${alive.size + 1} 台在线${if (avgRtt > 0.0) " (RTT ${avgRtt}ms)" else ""}"
+            }
+            thread(name = "SoundfieldLightAlignDone", isDaemon = true) { broadcastStateToAllSlavesSync() }
+            emitState(force = true)
+        }
+        lightAlignRunnable = finish
+        mainHandler.postDelayed(finish, 460L)
+    }
+
+    private fun scheduleDebouncedBarrier(reason: String, delayMs: Long = 280L) {
         dragDebounceRunnable?.let { mainHandler.removeCallbacks(it) }
         val r = Runnable {
             dragDebounceRunnable = null
-            if (mode == "master" && slaves.isNotEmpty()) {
-                triggerSyncBarrier(reason)
+            if (mode == "master" && slaves.isNotEmpty() && activeBarrier == null) {
+                triggerLightAlign(reason)
             }
         }
         dragDebounceRunnable = r
@@ -1161,6 +1299,7 @@ object SoundfieldEngine {
             refreshMasterDspCacheLocked()
             syncState = "synced"
             syncText = "${if (allAudioOk) "音质与延迟自检通过" else "延迟自检完成"} · ${targets.size + 1} 台已对齐${if (avgRtt > 0.0) " (RTT ${avgRtt}ms)" else ""}"
+            barrierGraceUntil = System.currentTimeMillis() + 2800L
             pcmBarrierHeld = false
             metaPosMs = b.targetPosMs
             metaPosAtMasterMs = startAt
@@ -1203,6 +1342,7 @@ object SoundfieldEngine {
         audioUrl: String,
         forcePush: Boolean = false,
         fromBarrier: Boolean = false,
+        lyricsBundle: JSONObject? = null,
     ) {
         val now = System.currentTimeMillis()
         val prevPlaying = metaPlaying
@@ -1220,15 +1360,21 @@ object SoundfieldEngine {
         metaLyricNext = lyricNext
         metaLyricTrans = lyricTrans
         metaAudioUrl = audioUrl
+        if (lyricsBundle != null) {
+            leaderLyricsCache = lyricsBundle
+        } else if (nextSongKey.isNotEmpty() && nextSongKey != leaderLyricsCache?.optString("songKey")) {
+            leaderLyricsCache = null
+        }
 
         if (mode != "master") return
         if (changed || forcePush) {
             thread(name = "SoundfieldMetaPush", isDaemon = true) { broadcastStateToAllSlavesSync() }
         }
         if (slaves.isNotEmpty() && !fromBarrier && activeBarrier == null) {
+            val inGrace = now < barrierGraceUntil
             val elapsed = if (prevPlaying) (now - prevAt).coerceAtLeast(0L) else 0L
-            val seekJumped = prevPlaying && playing && abs(posMs - (prevPos + elapsed)) > 1200L
-            val startedPlaying = !prevPlaying && playing
+            val seekJumped = !inGrace && prevPlaying && playing && abs(posMs - (prevPos + elapsed)) > 1800L
+            val startedPlaying = !inGrace && !prevPlaying && playing
             val trackChanged = nextSongKey.isNotEmpty() && nextSongKey != prevSongKey
             when {
                 trackChanged && playing -> triggerSyncBarrier("track", true, posMs)
@@ -1490,7 +1636,7 @@ object SoundfieldEngine {
         }
         thread(name = "SoundfieldPresetPush", isDaemon = true) { broadcastStateToAllSlavesSync() }
         if (mode == "master" && slaves.isNotEmpty()) {
-            triggerSyncBarrier("mode")
+            triggerLightAlign("mode")
         } else {
             emitState(force = true)
         }
@@ -1670,6 +1816,7 @@ object SoundfieldEngine {
                 masterName = inv.masterName,
                 masterPlatform = inv.masterPlatform,
                 masterAddr = inv.masterAddr,
+                masterHttpPort = inv.httpPort,
                 role = inv.role,
                 x = inv.x,
                 y = inv.y,
@@ -1773,6 +1920,7 @@ object SoundfieldEngine {
                     .put("masterId", selfId)
                     .put("masterName", selfName)
                     .put("masterPlatform", "android")
+                    .put("httpPort", httpPortProvider())
                     .put("modeKind", "pcm")
                     .put("syncState", syncSt)
                     .put("syncText", syncTxt)
@@ -1892,7 +2040,7 @@ object SoundfieldEngine {
             "remove" -> removeDevice(msg.optString("targetId"))
             "dissolve" -> dissolve()
             "chime" -> triggerChime(msg.optString("targetId"), msg.optString("kind", "locate"), msg.optInt("leadMs", 160))
-            "recheck" -> triggerSyncBarrier(msg.optString("reason", "manual"))
+            "recheck" -> triggerLightAlign(msg.optString("reason", "manual"))
             "playback" -> {
                 val op = msg.optString("op", "toggle")
                 val pos = msg.optLong("posMs", 0L)
@@ -2037,6 +2185,7 @@ object SoundfieldEngine {
                     masterName = msg.optString("masterName").ifEmpty { "LxMine 设备" },
                     masterPlatform = msg.optString("masterPlatform").ifEmpty { "unknown" },
                     masterAddr = remoteAddr,
+                    httpPort = msg.optInt("httpPort", 0),
                     role = msg.optString("role").takeIf { it in SoundfieldMath.ROLES } ?: "auto",
                     x = msg.optDouble("x", 0.0).toFloat(),
                     y = msg.optDouble("y", 0.0).toFloat(),
@@ -2078,8 +2227,8 @@ object SoundfieldEngine {
                 if (baseLat > 0.0) s.outputLatencyMs = baseLat.coerceIn(15.0, 260.0)
                 synchronized(lock) { recomputeMasterLatencyBudgetLocked() }
                 broadcastStateToAllSlavesSync()
-                if (!wasAlreadyConnected || activeBarrier == null) {
-                    triggerSyncBarrier(if (wasAlreadyConnected) "reconnect" else "topology")
+                if (!wasAlreadyConnected) {
+                    triggerSyncBarrier("topology")
                 }
             }
             "reject" -> {
@@ -2234,6 +2383,8 @@ object SoundfieldEngine {
                 sl.lastMasterAt = now
                 synchronized(lock) {
                     if (msg.has("playing")) sl.playing = msg.optBoolean("playing", sl.playing)
+                    val hp = msg.optInt("httpPort", 0)
+                    if (hp > 0) sl.masterHttpPort = hp
                     msg.optString("role").takeIf { it in SoundfieldMath.ROLES }?.let { sl.role = it }
                     if (msg.has("x")) sl.x = msg.optDouble("x", sl.x.toDouble()).toFloat()
                     if (msg.has("y")) sl.y = msg.optDouble("y", sl.y.toDouble()).toFloat()
@@ -2393,6 +2544,8 @@ object SoundfieldEngine {
             runCatching {
                 val mp = urlPlayer ?: return@Runnable
                 if (!urlPrepared) return@Runnable
+                urlCommitGraceUntil = System.currentTimeMillis() + 1500L
+                urlSmoothedSpeed = 1.0f
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     mp.playbackParams = mp.playbackParams.setSpeed(1.0f)
                 }
@@ -2873,24 +3026,35 @@ object SoundfieldEngine {
                 if (mp.isPlaying) mp.pause()
                 return
             }
+            val now = System.currentTimeMillis()
             val compMs = if (urlIsHeartbeat) 0.0 else (urlMaxOutputLatencyMs - ANDROID_URL_LATENCY_MS)
             val targetWall = urlLastPlayAtMaster + urlLastClockOffset + compMs + urlLastDelayMs
-            val elapsed = System.currentTimeMillis() - targetWall
+            val elapsed = now - targetWall
             if (elapsed < 0.0) {
                 if (mp.isPlaying) mp.pause()
                 return
             }
             val expectedMs = (urlLastPosMs + elapsed).toLong().coerceAtLeast(0L)
-            val diff = expectedMs - mp.currentPosition
-            if (abs(diff) > 120L) {
-                mp.seekTo(expectedMs.toInt())
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    mp.playbackParams = mp.playbackParams.setSpeed(1.0f)
+            if (now >= urlCommitGraceUntil) {
+                val diff = expectedMs - mp.currentPosition
+                if (abs(diff) > 250L && now - urlLastSeekAt >= 2500L) {
+                    urlLastSeekAt = now
+                    mp.seekTo(expectedMs.toInt())
+                    urlSmoothedSpeed = 1.0f
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        mp.playbackParams = mp.playbackParams.setSpeed(1.0f)
+                    }
+                } else if (abs(diff) > 35L && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    val desired = (1.0f + diff * 0.00014f).coerceIn(0.985f, 1.015f)
+                    urlSmoothedSpeed += (desired - urlSmoothedSpeed) * 0.25f
+                    mp.playbackParams = mp.playbackParams.setSpeed(urlSmoothedSpeed)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    urlSmoothedSpeed += (1.0f - urlSmoothedSpeed) * 0.35f
+                    val finalSpd = if (abs(urlSmoothedSpeed - 1.0f) < 0.001f) 1.0f else urlSmoothedSpeed
+                    mp.playbackParams = mp.playbackParams.setSpeed(finalSpd)
                 }
-            } else if (abs(diff) > 12L && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                val spd = (1.0f + diff * 0.0014f).coerceIn(0.95f, 1.05f)
-                mp.playbackParams = mp.playbackParams.setSpeed(spd)
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                urlSmoothedSpeed = 1.0f
                 mp.playbackParams = mp.playbackParams.setSpeed(1.0f)
             }
             if (!mp.isPlaying) mp.start()

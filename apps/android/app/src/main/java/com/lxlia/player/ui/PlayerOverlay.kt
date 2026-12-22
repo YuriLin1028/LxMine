@@ -7,6 +7,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -94,8 +95,11 @@ fun PlayerOverlay(vm: AppViewModel, controlsReveal: androidx.compose.runtime.Sta
                 .height((vm.statusInset + 86).dp)
                 .background(Brush.verticalGradient(listOf(topWash, Color.Transparent)))
         )
-        val sideStart = maxOf(if (vm.wide) 32f else 14f, vm.leftInset + 10f).dp
-        val sideEnd = maxOf(if (vm.wide) 32f else 14f, vm.rightInset + 10f).dp
+        val sideStart = maxOf(if (vm.wide) 32f else 20f, vm.leftInset + 10f).dp
+        val sideEnd = maxOf(if (vm.wide) 32f else 20f, vm.rightInset + 10f).dp
+        val room = vm.viewportWidth - sideStart.value - sideEnd.value
+        val usualGap = if (vm.wide) 8 else 5
+        val headerGap = if (vm.roamMode) ((room - 356) / 8).toInt().coerceIn(1, usualGap) else usualGap
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -123,22 +127,24 @@ fun PlayerOverlay(vm: AppViewModel, controlsReveal: androidx.compose.runtime.Sta
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(if (vm.wide) 8.dp else 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(headerGap.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 MaterialIconButton("ic_back.svg", "返回", diameter = 38.dp, onClick = { vm.showPlayer = false })
-                if (vm.roamMode && vm.wide) {
+                if (vm.roamMode) {
                     GlassSurface(
                         shape = RoundedCornerShape(18.dp),
                         interactive = false,
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = if (vm.wide) 12.dp else 7.dp, vertical = if (vm.wide) 8.dp else 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Box(Modifier.size(7.dp).clip(CircleShape).background(ACCENT))
-                            Text("随心听模式", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TEXT, maxLines = 1)
+                            if (room >= 332) Text(if (room < 364) "随心听" else "随心听模式",
+                                fontSize = if (vm.wide) 12.sp else 11.5.sp, fontWeight = FontWeight.SemiBold,
+                                color = TEXT, maxLines = 1, modifier = Modifier.widthIn(max = (room - 266 - 8 * headerGap - 28).coerceAtLeast(1f).dp))
                         }
                     }
                 }
@@ -171,21 +177,6 @@ fun PlayerOverlay(vm: AppViewModel, controlsReveal: androidx.compose.runtime.Sta
                 StyleBall(vm)
                 // 横屏与竖屏统一显示沉浸模式入口；双指上滑或返回键退出沉浸。
                 MaterialIconButton("fullscreen.svg", "沉浸模式", diameter = 38.dp, onClick = { vm.toggleStageControls(false) })
-            }
-            if (vm.roamMode && !vm.wide) {
-                GlassSurface(
-                    shape = RoundedCornerShape(15.dp),
-                    interactive = false,
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Box(Modifier.size(7.dp).clip(CircleShape).background(ACCENT))
-                        Text("随心听模式", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = TEXT, maxLines = 1)
-                    }
-                }
             }
         }
     }

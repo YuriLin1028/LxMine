@@ -10,6 +10,7 @@ test('the workshop follows unbounded native orbits while retaining idle auto-rot
   let now = 10000;
   const context = {
     global: { __LXMINE_NATIVE_STAGE: true, orbit: { userTheta: 7 * Math.PI, userPhi: .3, baselinePhi: .08 } },
+    defaultWorkshopDistance: () => 1,
     state: { cameraStartedAt: 0, cameraAngleX: 150, nativeTheta: null, nativePhi: null }, nowMs: () => now,
     WORKSHOP_DEFAULT_PROPERTIES: { cameraAngleX: 150, cameraAngleY: 30, autoRotateSpeed: 7, autoRotateEnabled: true },
     workshopPaletteHexesFromCover: () => [], normalizeWorkshopTheme: () => 'custom',
@@ -19,6 +20,10 @@ test('the workshop follows unbounded native orbits while retaining idle auto-rot
   };
   vm.createContext(context);
   vm.runInContext(source.slice(source.indexOf('function deriveProperties('), source.indexOf('function pushProperties(')), context);
+  // 首帧建立基准朝向。后续手势才应用用户角度与经过的时间。
+  context.global.orbit.userTheta = 0;
+  assert.equal(context.deriveProperties({}).cameraAngleX, 150);
+  context.global.orbit.userTheta = 7 * Math.PI;
   const first = context.deriveProperties({});
   assert.equal(first.cameraAngleX, 1480);
   assert.equal(first.autoRotateEnabled, true);
@@ -35,7 +40,7 @@ test('startup starts asynchronous scene assets even when the player is already v
   const workshop = { prewarm() { workshopLoads++; return Promise.resolve(); } };
   const context = { loadSkullParticleAsset() { skullLoads++; return Promise.resolve(null); },
     window: { MineradioSonicWorkshop: workshop }, MineradioSonicWorkshop: workshop,
-    presentation: { visible: true }, console, Promise };
+    isNativeMobileStage: false, presentation: { visible: true }, console, Promise };
   vm.runInNewContext(source.slice(source.indexOf('var skullWarmup ='), source.indexOf('var warmTasks =')), context);
   await Promise.resolve();
   assert.equal(skullLoads, 1);
@@ -96,7 +101,7 @@ test('native PCM presentation changes never start a second audio stream', () => 
   const bridge = fs.readFileSync(path.join(__dirname, '../public/mine-stage/mine-stage-bridge.js'), 'utf8');
   const context = {
     nativeAnalysis: { enabled: true, active: false, frequency: new Uint8Array([255]), waveform: new Uint8Array([255]) },
-    presentation: { visible: true, detail: true }, nativeClock: { playing: true },
+    vocalCancelState: { enabled: false }, presentation: { visible: true, detail: true }, nativeClock: { playing: true },
     audio: new Proxy({}, { get() { throw new Error('Unexpected WebView audio access'); } }),
   };
   vm.createContext(context);
@@ -148,9 +153,10 @@ test('the cached workshop suspends animation and shrinks buffers while hidden', 
     cancelAnimationFrame(id) { scheduled.delete(id); },
     addEventListener(type, callback) { if (type === 'load') loaded = callback; }, dispatchEvent() {},
   };
-  const document = { querySelectorAll: () => [canvas], addEventListener() {} };
+  window.innerWidth = 1200; window.innerHeight = 800;
+  const document = { getElementById: () => null, querySelectorAll: () => [canvas], addEventListener() {} };
   const source = fs.readFileSync(path.join(__dirname, '../public/mine-stage/vendor/sonic-workshop/mineradio-power.js'), 'utf8');
-  vm.runInNewContext(source, { window, document, Map, Event: class Event {} });
+  vm.runInNewContext(source, { window, document, Map, HTMLCanvasElement: class {}, Event: class Event {} });
   window.requestAnimationFrame(() => frames++);
   window.__mineradioSetPresentation(false);
   loaded();

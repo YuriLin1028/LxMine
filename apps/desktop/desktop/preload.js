@@ -24,6 +24,7 @@ contextBridge.exposeInMainWorld('lxMusic', {
   syncClaimHandoff: (id, songKey) => ipcRenderer.invoke('lansync-claim-handoff', String(id || ''), String(songKey || '')),
   onSyncEvent: (name, callback) => { if (!['devices-changed','incoming','applied','trusted-changed','handoff-claimed'].includes(name)) throw Error('Invalid sync event'); const channel='lansync-'+name; const listener=(_event,data)=>callback(data); ipcRenderer.on(channel,listener); return ()=>ipcRenderer.removeListener(channel,listener); },
   downloads: () => ipcRenderer.invoke('lxmine-downloads'),
+  setDownloadSyncLyrics: enabled => ipcRenderer.invoke('lxmine-download-sync-lyrics-set', Boolean(enabled)),
   download: (song, quality, options) => ipcRenderer.invoke('lxmine-download', song, quality, options),
   downloadBatch: (songs, quality, options) => ipcRenderer.invoke('lxmine-download-batch', songs, quality, options),
   cancelDownload: id => ipcRenderer.invoke('lxmine-cancel-download', id),
@@ -89,6 +90,7 @@ contextBridge.exposeInMainWorld('lxMusic', {
   accountsRefresh: platform => ipcRenderer.invoke('lxmine-accounts-refresh', platform ? String(platform) : ''),
   accountsSync: platform => ipcRenderer.invoke('lxmine-accounts-sync', String(platform || '')),
   accountsLogout: platform => ipcRenderer.invoke('lxmine-accounts-logout', String(platform || '')),
+  accountsReportPlayback: payload => ipcRenderer.invoke('lxmine-accounts-report-playback', payload || {}),
   accountsToggleFavorite: payload => ipcRenderer.invoke('lxmine-accounts-toggle-favorite', payload || {}),
   accountsPlaylistCreate: payload => ipcRenderer.invoke('lxmine-accounts-playlist-create', payload || {}),
   accountsPlaylistDelete: payload => ipcRenderer.invoke('lxmine-accounts-playlist-delete', payload || {}),
@@ -145,6 +147,8 @@ contextBridge.exposeInMainWorld('desktopWindow', {
     return () => ipcRenderer.removeListener('mineradio-wallpaper-engine-host-bounds-changed', listener);
   },
   listLocalMusicLibrary: () => ipcRenderer.invoke('mineradio-local-library-list'),
+  removeLocalMusicTracks: (ids) => ipcRenderer.invoke('mineradio-local-library-remove', Array.isArray(ids) ? ids : [ids]),
+  clearLocalMusicLibrary: () => ipcRenderer.invoke('mineradio-local-library-clear'),
   scanLocalMusic: () => ipcRenderer.invoke('mineradio-local-library-scan'),
   importLocalMusicPaths: async (paths) => {
     const entries = Array.from(paths || []).map((value) => {
@@ -278,6 +282,7 @@ contextBridge.exposeInMainWorld('soundfield', {
   leaveSlave: () => ipcRenderer.invoke('soundfield-leave-slave'),
   setSlaveGain: (gain) => ipcRenderer.invoke('soundfield-set-slave-gain', Number(gain)),
   recheckSync: (reason) => ipcRenderer.invoke('soundfield-recheck', String(reason || 'manual')),
+  fetchLeaderLyrics: () => ipcRenderer.invoke('soundfield-fetch-leader-lyrics'),
   remotePlayback: (op, posMs) => ipcRenderer.invoke('soundfield-remote-playback', String(op || 'toggle'), Number(posMs) || 0),
   remotePlaySong: (song) => ipcRenderer.invoke('soundfield-remote-play-song', song || null),
   reportBarrierReady: (payload) => ipcRenderer.send('soundfield-barrier-ready-local', payload || {}),

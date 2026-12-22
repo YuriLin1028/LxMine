@@ -1,10 +1,33 @@
 package com.lxlia.player.audio
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.Spatializer
 import android.os.Build
 import java.util.concurrent.Executors
+
+// Never infer the current route from the list of paired Bluetooth devices.
+internal object HuaweiSpatialOutput {
+    private val supported = Regex("""\b(?:FreeBuds\s*(?:Pro\s*(?:[2-5]|2\s*\+)|[56]|7i?|Lipstick\s*2|Neo)|FreeClip(?:\s*2)?)(?![a-z0-9]|\s+(?:i\b|lite\b))""", RegexOption.IGNORE_CASE)
+
+    fun accepts(name: String, bluetooth: Boolean, available: Boolean): Boolean =
+        bluetooth && available && supported.containsMatchIn(name)
+
+    fun ready(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        return runCatching {
+            val am = context.getSystemService(AudioManager::class.java) ?: return false
+            val music = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
+            val output = am.getAudioDevicesForAttributes(music).singleOrNull() ?: return false
+            val headset = output.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                output.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            accepts(output.productName.toString(), headset, am.spatializer.isAvailable && am.spatializer.isEnabled)
+        }.getOrDefault(false)
+    }
+}
 
 data class SpatialHardwareStatus(
     val supported: Boolean = false,

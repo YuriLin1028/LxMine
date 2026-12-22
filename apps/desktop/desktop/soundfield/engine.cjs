@@ -9,6 +9,7 @@
 //    triggered automatically on play/resume, track change, seek, device join/leave, drag end, or mode/preset change.
 
 const dgram = require('node:dgram');
+const http = require('node:http');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -26,6 +27,7 @@ const BARRIER_SPREAD_LIMIT_MS = 14;
 const LAST_SESSION_TTL_MS = 30 * 60 * 1000;
 
 const CANONICAL_SOURCE_MAP = {
+  huawei: 'hw', hw: 'hw',
   netease: 'wy', wy: 'wy',
   qq: 'tx', tx: 'tx',
   kuwo: 'kw', kw: 'kw',
@@ -98,9 +100,10 @@ function songKeyOf(song) {
   return `${song.source || ''}:${song.id || ''}:${song.name || ''}`;
 }
 
-function createSoundfieldManager({ userDataPath, lanSync }) {
+function createSoundfieldManager({ userDataPath, lanSync, onActiveChanged }) {
   let udp = null;
   let started = false;
+  let lastNotifiedActive = false;
 
   // Internal role: 'idle' | 'master' (clock/audio leader) | 'slave' (peer synced to leader)
   // UI treats all devices equally; 'isSelf' marks this device (blue highlight).
@@ -116,10 +119,15 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
   let syncText = '';
   let barrierId = 0;
   let activeBarrier = null; // { id, reason, wantPlaying, targetPosMs, readyIds: Set, latencies: Map, startedAt, timer }
+  let barrierGraceUntil = 0;
+  let lightAlignTimer = null;
   let pcmBarrierHeld = false;
   let dragSyncDebounceTimer = null;
   let localOutputLatencyMs = DEFAULT_WIN_OUTPUT_LATENCY_MS;
   let masterMaxOutLatMs = DEFAULT_WIN_OUTPUT_LATENCY_MS;
+  let slavePcmBatch = [];
+  let slavePcmBatchTimer = null;
+  let leaderLyricsCache = { songKey: '', lines: [], translation: [], romaji: [] };
 
   function recomputeMasterLatencyBudget(broadcastComp = true) {
     let maxLat = localOutputLatencyMs;
@@ -401,10 +409,87 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
   }
 
   function emitState(force = false) {
+    const snap = getSnapshot();
+    const isNowActive = Boolean(snap.active);
+    if (isNowActive !== lastNotifiedActive) {
+      lastNotifiedActive = isNowActive;
+      if (typeof onActiveChanged === 'function') {
+        try { onActiveChanged(isNowActive, snap.mode); } catch (_) {}
+      }
+    }
     const now = nowMs();
     if (!force && now - lastEmitAt < 110) return;
     lastEmitAt = now;
-    broadcastAll('soundfield-state-changed', getSnapshot());
+    broadcastAll('soundfield-state-changed', snap);
+  }
+
+  function flushSlavePcmBatch() {
+    if (slavePcmBatchTimer) {
+      clearTimeout(slavePcmBatchTimer);
+      slavePcmBatchTimer = null;
+    }
+    if (!slavePcmBatch.length) return;
+    const batch = slavePcmBatch;
+    slavePcmBatch = [];
+    broadcastAll('soundfield-slave-pcm', { batch });
+  }
+
+  function clearSlavePcmBatch() {
+    if (slavePcmBatchTimer) {
+      clearTimeout(slavePcmBatchTimer);
+      slavePcmBatchTimer = null;
+    }
+    slavePcmBatch = [];
+  }
+
+  function getLeaderLyricsPayload() {
+    if (mode !== 'master' || !leaderLyricsCache || !leaderLyricsCache.songKey) {
+      return { ok: false, sid: sessionId, songKey: '', lines: [], translation: [], romaji: [] };
+    }
+    return {
+      ok: true,
+      sid: sessionId,
+      songKey: leaderLyricsCache.songKey,
+      lines: leaderLyricsCache.lines,
+      translation: leaderLyricsCache.translation,
+      romaji: leaderLyricsCache.romaji,
+    };
+  }
+
+  function fetchLeaderLyrics() {
+    return new Promise((resolve) => {
+      if (mode !== 'slave' || !slaveSession || !slaveSession.masterAddr) {
+        resolve({ ok: false, lines: [], translation: [], romaji: [] });
+        return;
+      }
+      const online = findLanDevice(slaveSession.masterId);
+      const port = Number(slaveSession.masterHttpPort || (online && online.port) || 0);
+      if (!port) {
+        resolve({ ok: false, lines: [], translation: [], romaji: [] });
+        return;
+      }
+      const req = http.request({
+        host: slaveSession.masterAddr,
+        port,
+        path: `/soundfield/lyrics?sid=${encodeURIComponent(slaveSession.sid || '')}`,
+        method: 'GET',
+        timeout: 2200,
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            resolve(parsed && typeof parsed === 'object' ? parsed : { ok: false, lines: [], translation: [], romaji: [] });
+          } catch (_) {
+            resolve({ ok: false, lines: [], translation: [], romaji: [] });
+          }
+        });
+      });
+      req.on('timeout', () => { try { req.destroy(); } catch (_) {} resolve({ ok: false, lines: [], translation: [], romaji: [] }); });
+      req.on('error', () => resolve({ ok: false, lines: [], translation: [], romaji: [] }));
+      req.end();
+    });
   }
 
   function sendCtrl(address, payload) {
@@ -428,6 +513,7 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
       masterId: idObj.id,
       masterName: idObj.name,
       masterPlatform: 'win32',
+      httpPort: Number(lanSync?.getPort?.() || 0),
       modeKind: 'pcm',
       syncState,
       syncText,
@@ -510,6 +596,7 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
       masterId: idObj.id,
       masterName: idObj.name,
       masterPlatform: 'win32',
+      httpPort: Number(lanSync?.getPort?.() || 0),
       trustToken,
       reconnect: Boolean(isReconnect || node.wasConnected),
       role: node.role,
@@ -719,12 +806,64 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
     emitState(true);
   }
 
-  function scheduleDebouncedSyncBarrier(reason = 'position', delayMs = 300) {
+  // Non-disruptive live alignment: refreshes RTT/clockOffset via out-of-band PTP pings and broadcasts topology
+  // WITHOUT pausing playback or resetting audio buffers! Used for manual「自检对齐」, node drag/delay/role & preset changes.
+  function triggerLightAlign(reason = 'manual') {
+    if (mode !== 'master') {
+      if (mode === 'slave' && slaveSession) {
+        sendPeerCmd({ action: 'recheck', reason });
+      } else if (mode === 'idle' && lastJoinedSession) {
+        sendRejoinProbe(true);
+      }
+      return;
+    }
+    if (activeBarrier) return;
+    for (const s of slaves.values()) {
+      const online = findLanDevice(s.id);
+      if (online && online.address) s.address = online.address;
+      if (s.status === 'reconnecting' || s.status === 'inviting') {
+        sendInviteToSlave(s, Boolean(s.wasConnected));
+      }
+    }
+    const connected = Array.from(slaves.values()).filter(s => s.status === 'connected' && s.address);
+    if (connected.length === 0) {
+      syncState = slaves.size > 0 ? 'checking' : 'idle';
+      syncText = slaves.size > 0 ? '正在自动重连设备…' : '';
+      emitState(true);
+      return;
+    }
+    if (lightAlignTimer) {
+      clearTimeout(lightAlignTimer);
+      lightAlignTimer = null;
+    }
+    syncState = 'checking';
+    syncText = `无感校准延迟中 (${connected.length + 1} 台设备)…`;
+    broadcastStateToAllSlaves();
+    emitState(true);
+    for (const s of connected) {
+      sendPingBurst(s, 8, 36, 1);
+    }
+    lightAlignTimer = setTimeout(() => {
+      lightAlignTimer = null;
+      if (mode !== 'master' || activeBarrier) return;
+      const alive = Array.from(slaves.values()).filter(s => s.status === 'connected');
+      const avgRtt = alive.length > 0
+        ? Math.round((alive.reduce((acc, s) => acc + (s.rttMs || 0), 0) / alive.length) * 10) / 10
+        : 0;
+      recomputeMasterLatencyBudget(true);
+      syncState = 'synced';
+      syncText = `平滑对齐完成 · ${alive.length + 1} 台在线${avgRtt > 0 ? ` (RTT ${avgRtt}ms)` : ''}`;
+      broadcastStateToAllSlaves();
+      emitState(true);
+    }, 460);
+  }
+
+  function scheduleDebouncedSyncBarrier(reason = 'position', delayMs = 260) {
     if (dragSyncDebounceTimer) clearTimeout(dragSyncDebounceTimer);
     dragSyncDebounceTimer = setTimeout(() => {
       dragSyncDebounceTimer = null;
-      if (mode === 'master' && slaves.size > 0) {
-        triggerSyncBarrier(reason);
+      if (mode === 'master' && slaves.size > 0 && !activeBarrier) {
+        triggerLightAlign(reason);
       }
     }, delayMs);
   }
@@ -759,6 +898,7 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
 
     syncState = 'synced';
     syncText = `${allAudioOk ? '音质与延迟自检通过' : '延迟自检完成'} · ${connected.length + 1} 台已对齐${avgRtt > 0 ? ` (RTT ${avgRtt}ms)` : ''}`;
+    barrierGraceUntil = nowMs() + 2800;
     pcmBarrierHeld = false;
     resetMasterPcmClock();
     playbackMeta.posMs = b.targetPosMs;
@@ -890,6 +1030,8 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
     if (stateTimer) { clearInterval(stateTimer); stateTimer = null; }
     if (slaveReportTimer) { clearInterval(slaveReportTimer); slaveReportTimer = null; }
     if (dragSyncDebounceTimer) { clearTimeout(dragSyncDebounceTimer); dragSyncDebounceTimer = null; }
+    if (lightAlignTimer) { clearTimeout(lightAlignTimer); lightAlignTimer = null; }
+    clearSlavePcmBatch();
     stopSlaveReconnectTimer();
   }
 
@@ -1033,6 +1175,7 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
       clearTimeout(slavePendingBarrier.timer);
     }
     slavePendingBarrier = null;
+    clearSlavePcmBatch();
     if (!preserveReconnect) {
       lastJoinedSession = null;
       stopSlaveReconnectTimer();
@@ -1127,7 +1270,7 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
     }
     broadcastStateToAllSlaves();
     if (mode === 'master' && slaves.size > 0) {
-      triggerSyncBarrier('mode');
+      triggerLightAlign('mode');
     } else {
       emitState(true);
     }
@@ -1175,14 +1318,24 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
     if (typeof meta.lyricNext === 'string') playbackMeta.lyricNext = meta.lyricNext;
     if (typeof meta.lyricTrans === 'string') playbackMeta.lyricTrans = meta.lyricTrans;
     if (typeof meta.audioUrl === 'string') playbackMeta.audioUrl = meta.audioUrl;
+    if (meta.lyricsBundle && typeof meta.lyricsBundle === 'object') {
+      const bKey = String(meta.lyricsBundle.songKey || songKeyOf(playbackMeta.song) || '');
+      const bLines = Array.isArray(meta.lyricsBundle.lines) ? meta.lyricsBundle.lines.slice(0, 1000) : [];
+      const bTrans = Array.isArray(meta.lyricsBundle.translation) ? meta.lyricsBundle.translation.slice(0, 1000) : [];
+      const bRoma = Array.isArray(meta.lyricsBundle.romaji) ? meta.lyricsBundle.romaji.slice(0, 1000) : [];
+      leaderLyricsCache = { songKey: bKey, lines: bLines, translation: bTrans, romaji: bRoma };
+    } else if (songKeyOf(playbackMeta.song) && songKeyOf(playbackMeta.song) !== leaderLyricsCache.songKey) {
+      leaderLyricsCache = { songKey: songKeyOf(playbackMeta.song), lines: [], translation: [], romaji: [] };
+    }
 
     if (mode !== 'master') return;
 
     const nextSongKey = songKeyOf(playbackMeta.song);
     const elapsedSincePrev = prevPlaying ? Math.max(0, nowMs() - prevAt) : 0;
     const expectedPos = prevPosMs + elapsedSincePrev;
-    const seekJumped = prevPlaying && playbackMeta.playing && Math.abs(playbackMeta.posMs - expectedPos) > 1200;
-    const startedPlaying = !prevPlaying && playbackMeta.playing;
+    const inGrace = nowMs() < barrierGraceUntil;
+    const seekJumped = !inGrace && prevPlaying && playbackMeta.playing && Math.abs(playbackMeta.posMs - expectedPos) > 1800;
+    const startedPlaying = !inGrace && !prevPlaying && playbackMeta.playing;
     const trackChanged = nextSongKey && nextSongKey !== prevSongKey;
 
     broadcastStateToAllSlaves();
@@ -1360,6 +1513,7 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
       masterName: inv.masterName || 'LxMine 设备',
       masterPlatform: inv.masterPlatform || 'unknown',
       masterAddr: inv.masterAddr,
+      masterHttpPort: Number(inv.httpPort) || 0,
       at: nowMs(),
     };
     slaveSession = {
@@ -1369,6 +1523,7 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
       masterName: inv.masterName || 'LxMine 设备',
       masterPlatform: inv.masterPlatform || 'unknown',
       masterAddr: inv.masterAddr,
+      masterHttpPort: Number(inv.httpPort) || 0,
       role: inv.role || 'auto',
       x: inv.x || 0,
       y: inv.y || 0,
@@ -1473,7 +1628,7 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
     } else if (action === 'chime') {
       triggerChime(String(msg.targetId || ''), String(msg.kind || 'locate'), Number(msg.leadMs) || 160);
     } else if (action === 'recheck') {
-      triggerSyncBarrier(String(msg.reason || 'manual'));
+      triggerLightAlign(String(msg.reason || 'manual'));
     } else if (action === 'playback' || action === 'play-song') {
       broadcastAll('soundfield-remote-playback-cmd', msg);
     }
@@ -1624,6 +1779,7 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
         masterName: String(msg.masterName || 'LxMine 设备'),
         masterPlatform: String(msg.masterPlatform || 'unknown'),
         masterAddr: remoteAddr,
+        httpPort: Number(msg.httpPort) || 0,
         role: sf.ROLES.includes(msg.role) ? msg.role : 'auto',
         x: Number(msg.x) || 0,
         y: Number(msg.y) || 0,
@@ -1670,8 +1826,8 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
         s.outputLatencyMs = sf.clamp(msg.baseLatencyMs, 15, 220);
       }
       broadcastStateToAllSlaves();
-      if (!wasAlreadyConnected || !activeBarrier) {
-        triggerSyncBarrier(wasAlreadyConnected ? 'reconnect' : 'topology');
+      if (!wasAlreadyConnected) {
+        triggerSyncBarrier('topology');
       }
       return;
     }
@@ -1829,6 +1985,7 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
     if (msg.t === 'state' && mode === 'slave' && slaveSession && msg.sid === slaveSession.sid) {
       slaveSession.lastMasterAt = now;
       if (typeof msg.playing === 'boolean') slaveSession.playing = msg.playing;
+      if (typeof msg.httpPort === 'number' && msg.httpPort > 0) slaveSession.masterHttpPort = msg.httpPort;
       if (typeof msg.role === 'string') slaveSession.role = msg.role;
       if (typeof msg.x === 'number') slaveSession.x = msg.x;
       if (typeof msg.y === 'number') slaveSession.y = msg.y;
@@ -1858,6 +2015,7 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
       if (typeof msg.clockOffsetMs === 'number') slaveSession.clockOffsetMs = msg.clockOffsetMs;
       if (msg.song) slaveSession.song = normalizeSongObj(msg.song);
       if (typeof msg.playing === 'boolean') slaveSession.playing = msg.playing;
+      if (typeof msg.httpPort === 'number' && msg.httpPort > 0) slaveSession.masterHttpPort = msg.httpPort;
       if (typeof msg.posMs === 'number') slaveSession.posMs = msg.posMs;
       if (typeof msg.playAtMasterMs === 'number') slaveSession.posAtMasterMs = msg.playAtMasterMs;
       broadcastAll('soundfield-slave-sync-url', {
@@ -1932,7 +2090,7 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
         return;
       }
       const targetLocalMs = pkt.playAtMasterMs + (slaveSession.clockOffsetMs || 0);
-      broadcastAll('soundfield-slave-pcm', {
+      slavePcmBatch.push({
         seq: pkt.seq,
         targetLocalMs,
         sampleRate: pkt.sampleRate,
@@ -1940,6 +2098,11 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
         flags: pkt.flags,
         pcm: Uint8Array.from(pkt.pcm),
       });
+      if (slavePcmBatch.length >= 4) {
+        flushSlavePcmBatch();
+      } else if (!slavePcmBatchTimer) {
+        slavePcmBatchTimer = setTimeout(flushSlavePcmBatch, 18);
+      }
     }
   }
 
@@ -2059,9 +2222,10 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
       return getSnapshot();
     });
     handle('recheck', (reason) => {
-      triggerSyncBarrier(String(reason || 'manual'));
+      triggerLightAlign(String(reason || 'manual'));
       return getSnapshot();
     });
+    handle('fetch-leader-lyrics', () => fetchLeaderLyrics());
     handle('remote-playback', (op, posMs) => {
       if (mode === 'slave' && slaveSession) {
         sendPeerCmd({ action: 'playback', op: String(op || 'toggle'), posMs: Number(posMs) || 0 });
@@ -2140,6 +2304,7 @@ function createSoundfieldManager({ userDataPath, lanSync }) {
     stop,
     registerIpc,
     getSnapshot,
+    getLeaderLyricsPayload,
     dissolve,
   };
 }

@@ -69,6 +69,8 @@ struct DownloadDeleteDialog {
 export struct DownloadsView {
   @Prop @Watch('syncSelection') items: MusicDownload[] = [];
   @Prop contentTop: number = 82;
+  @Prop syncLyricsEnabled: boolean = false;
+  onToggleSyncLyrics: (value: boolean) => void = () => {};
   @State private filterTab: string = 'all'; // 'all' | 'active' | 'complete'
   @State private batchMode: boolean = false;
   @State private selectedIds: string[] = [];
@@ -382,6 +384,12 @@ export struct DownloadsView {
               this.filterChip('active', `进行中 ${this.items.length - this.completedCount()}`)
               this.filterChip('complete', `已完成 ${this.completedCount()}`)
               Blank()
+              Button(this.syncLyricsEnabled ? '同步歌词开' : '同步歌词关')
+                .attributeModifier(musicButtonPress)
+                .height(30).fontSize(12).padding({ left: 10, right: 10 })
+                .backgroundColor(this.syncLyricsEnabled ? '#2838BDF8' : $r('app.color.card_surface'))
+                .fontColor(this.syncLyricsEnabled ? ACCENT : MUTED).borderRadius(15)
+                .onClick(() => this.onToggleSyncLyrics(!this.syncLyricsEnabled))
               Button('批量管理')
                 .attributeModifier(musicButtonPress)
                 .height(30).fontSize(12).padding({ left: 12, right: 12 })

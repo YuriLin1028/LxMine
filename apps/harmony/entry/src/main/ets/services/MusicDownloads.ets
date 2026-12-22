@@ -3,6 +3,7 @@ import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { Song } from '../model/Song';
 import { songKey } from './MusicLibrary';
+import { isLosslessQualityValue, readFlacInfo } from './QualityCatalog';
 
 export interface MusicDownload {
   id: string;
@@ -21,6 +22,7 @@ export interface MusicDownload {
   exportedPaths?: string[];
   exported?: boolean;
   exportError?: string;
+  lyricPath?: string;
 }
 
 export interface DownloadResolvedUrl {
@@ -73,6 +75,8 @@ export class MusicDownloads {
   onChange: (items: MusicDownload[]) => void = () => {};
   onError: (message: string) => void = () => {};
   urlResolver: ((song: Song, quality: string) => Promise<DownloadResolvedUrl>) | null = null;
+  lyricResolver: ((song: Song) => Promise<string>) | null = null;
+  syncLyricsEnabled: boolean = false;
 
   initialize(context: common.UIAbilityContext): void {
     this.context = context;
@@ -115,7 +119,8 @@ export class MusicDownloads {
       exportFileName: item.exportFileName,
       exportedPaths: item.exportedPaths ? item.exportedPaths.slice() : undefined,
       exported: item.exported,
-      exportError: item.exportError
+      exportError: item.exportError,
+      lyricPath: item.lyricPath
     }));
   }
 
@@ -180,7 +185,8 @@ export class MusicDownloads {
         exportFileName: item.exportFileName,
         exportedPaths: item.exportedPaths,
         exported: item.exported,
-        exportError: item.exportError
+        exportError: item.exportError,
+        lyricPath: item.lyricPath
       }));
       const file = fileIo.openSync(`${manifest}.tmp`, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
       try {
@@ -264,7 +270,7 @@ export class MusicDownloads {
         continue;
       }
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-      const extension = (spec.quality || '128k').includes('flac') ? 'flac' : 'mp3';
+      const extension = isLosslessQualityValue(spec.quality || '128k') ? 'flac' : 'mp3';
       toInsert.push({
         id,
         song: spec.song,
@@ -326,7 +332,7 @@ export class MusicDownloads {
         item.sourceUrl = url;
         if (resolved.quality) {
           item.quality = resolved.quality;
-          const nextExt = resolved.quality.includes('flac') ? 'flac' : 'mp3';
+          const nextExt = isLosslessQualityValue(resolved.quality) ? 'flac' : 'mp3';
           if (this.context && !item.path.endsWith(`.${nextExt}`)) {
             item.path = `${this.context.filesDir}/Downloads/${item.id}.${nextExt}`;
           }
@@ -499,6 +505,11 @@ export class MusicDownloads {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
       'Accept-Encoding': 'identity'
     };
+    const lowUrl = url.toLowerCase();
+    if (lowUrl.indexOf('163.com') >= 0 || lowUrl.indexOf('126.net') >= 0) reqHeaders['Referer'] = 'https://music.163.com/';
+    else if (lowUrl.indexOf('qq.com') >= 0 || lowUrl.indexOf('qqmusic') >= 0) reqHeaders['Referer'] = 'https://y.qq.com/';
+    else if (lowUrl.indexOf('kugou.com') >= 0) reqHeaders['Referer'] = 'https://www.kugou.com/';
+    else if (lowUrl.indexOf('kuwo.cn') >= 0 || lowUrl.indexOf('kwcdn') >= 0) reqHeaders['Referer'] = 'https://www.kuwo.cn/';
     if (resumeOffset > 0) {
       reqHeaders['Range'] = `bytes=${resumeOffset}-`;
     }
@@ -549,12 +560,63 @@ export class MusicDownloads {
     } finally {
       try { await fileIo.close(probe); } catch (_) {}
     }
-    const prefix = Array.from(new Uint8Array(bytes)).map((b: number) => String.fromCharCode(b)).join('').trim().toLowerCase();
+    const rawArr = new Uint8Array(bytes);
+    const prefixRaw = Array.from(rawArr).map((b: number) => String.fromCharCode(b)).join('');
+    const prefix = prefixRaw.trim().toLowerCase();
     if (prefix.startsWith('<!doctype') || prefix.startsWith('<html') || prefix.startsWith('{') || prefix.startsWith('[')) {
       this.cleanTemp(temp);
       throw new Error('音源返回了错误页面，未保存为歌曲');
     }
+    let realExt = 'mp3';
+    if (prefixRaw.startsWith('fLaC')) realExt = 'flac';
+    else if (prefixRaw.startsWith('OggS')) realExt = 'ogg';
+    else if (prefixRaw.startsWith('RIFF') && prefixRaw.slice(8, 12) === 'WAVE') realExt = 'wav';
+    else if (prefixRaw.length >= 8 && prefixRaw.slice(4, 8) === 'ftyp') realExt = 'm4a';
+    else if (prefixRaw.startsWith('ID3') || (rawArr.length >= 2 && rawArr[0] === 0xff && (rawArr[1] & 0xe0) === 0xe0)) realExt = 'mp3';
+    else {
+      this.cleanTemp(temp);
+      throw new Error('无法验证音频格式，请切换音质或平台重试');
+    }
+    const flac = readFlacInfo(rawArr);
+    if (realExt === 'flac' && !flac) {
+      this.cleanTemp(temp);
+      throw new Error('无损音频文件头损坏，请切换音质或平台重试');
+    }
+    const durMs = item.song.durationMs;
+    if (received < 16384 || (durMs >= 45000 && (flac && flac.durationMs > 0
+      ? flac.durationMs < durMs * 0.85 : received < Math.floor(durMs * 8)))) {
+      this.cleanTemp(temp);
+      throw new Error('下载到的音频疑似试听片段或已损坏，请切换音质或平台重试');
+    }
+    if (flac) {
+      item.quality = flac.bits >= 24 && flac.sampleRate >= 44100 ? 'flac24bit' : 'flac';
+    } else if (realExt === 'wav') {
+      item.quality = 'flac';
+    } else if (isLosslessQualityValue(item.quality)) {
+      item.quality = durMs > 0 && Math.round(received * 8 / durMs) >= 230 ? '320k' : '128k';
+    }
+    if (this.context) {
+      const finalPath = `${this.context.filesDir}/Downloads/${item.id}.${realExt}`;
+      if (finalPath !== item.path) {
+        item.path = finalPath;
+      }
+    }
     fileIo.renameSync(temp, item.path);
+    if (this.syncLyricsEnabled && this.lyricResolver && this.context) {
+      try {
+        const lrcText = (await this.lyricResolver(item.song) || '').trim();
+        if (lrcText.length > 0) {
+          const lrcPath = `${this.context.filesDir}/Downloads/${item.id}.lrc`;
+          const lf = fileIo.openSync(lrcPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+          try {
+            fileIo.writeSync(lf.fd, lrcText);
+          } finally {
+            fileIo.closeSync(lf);
+          }
+          item.lyricPath = lrcPath;
+        }
+      } catch (_) {}
+    }
     item.received = received;
     item.total = received;
     item.speedBytesPerSec = 0;
@@ -710,10 +772,11 @@ export class MusicDownloads {
     let source: fileIo.File | null = null;
     let destination: fileIo.File | null = null;
     try {
-      const ext = item.path.toLowerCase().endsWith('.flac') ? 'flac' : 'mp3';
+      const dotIdx = item.path.lastIndexOf('.');
+      const ext = dotIdx > 0 ? item.path.slice(dotIdx + 1).toLowerCase() : 'mp3';
       const rawBase = (fileName || `${item.song.singer} - ${item.song.name}`)
         .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\s*-\s*/, '').trim().slice(0, 120) || item.id;
-      const baseNoExt = rawBase.toLowerCase().endsWith(`.${ext}`) ? rawBase.slice(0, -(ext.length + 1)) : rawBase;
+      const baseNoExt = rawBase.replace(/\.(?:flac|mp3|m4a|ogg|wav)$/i, '');
       const cleanDir = dirPath.endsWith('/') ? dirPath.slice(0, -1) : dirPath;
       let finalName = `${baseNoExt}.${ext}`;
       let targetPath = `${cleanDir}/${finalName}`;
@@ -733,6 +796,22 @@ export class MusicDownloads {
       item.exported = true;
       item.exportError = '';
       this.recordExportedPath(item, targetPath);
+      const sandboxLrc = this.resolveSandboxLyricPath(item);
+      if (sandboxLrc) {
+        try {
+          const lrcTarget = `${cleanDir}/${finalName.replace(/\.(?:flac|mp3|m4a|ogg|wav)$/i, '')}.lrc`;
+          const lrcSrc = fileIo.openSync(sandboxLrc, fileIo.OpenMode.READ_ONLY);
+          const lrcDst = fileIo.openSync(lrcTarget, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+          try {
+            await fileIo.copyFile(lrcSrc.fd, lrcDst.fd);
+            await fileIo.fsync(lrcDst.fd);
+            this.recordExportedPath(item, lrcTarget);
+          } finally {
+            try { fileIo.closeSync(lrcSrc.fd); } catch (_) {}
+            try { fileIo.closeSync(lrcDst.fd); } catch (_) {}
+          }
+        } catch (_) {}
+      }
     } catch (error) {
       item.exportError = `导出到系统目录失败：${(error as Error).message}`;
       throw new Error(item.exportError);
@@ -786,6 +865,21 @@ export class MusicDownloads {
       }
     }
     if (changed) this.publish(true, false);
+  }
+
+  private resolveSandboxLyricPath(item: MusicDownload): string {
+    if (item.lyricPath && this.pathExists(item.lyricPath)) return item.lyricPath;
+    if (this.context) {
+      const fallback = `${this.context.filesDir}/Downloads/${item.id}.lrc`;
+      if (this.pathExists(fallback)) return fallback;
+    }
+    return '';
+  }
+
+  readLyricText(item: MusicDownload): string {
+    const p = this.resolveSandboxLyricPath(item);
+    if (!p) return '';
+    try { return fileIo.readTextSync(p); } catch (_) { return ''; }
   }
 
   findByIds(ids: string[]): MusicDownload[] {
@@ -847,6 +941,10 @@ export class MusicDownloads {
           const sandboxOutcome = this.deleteFileVerified(item.path);
           if (sandboxOutcome === 'deleted') deletedSourceCount += 1;
           if (sandboxOutcome !== 'failed') removedPaths.push(item.path);
+        }
+        const sandboxLrc = this.resolveSandboxLyricPath(item);
+        if (sandboxLrc && this.context && sandboxLrc.startsWith(this.context.filesDir + '/Downloads/')) {
+          this.deleteFileVerified(sandboxLrc);
         }
         const candidates = new Set<string>();
         if (item.exportDirPath && item.exportFileName) {

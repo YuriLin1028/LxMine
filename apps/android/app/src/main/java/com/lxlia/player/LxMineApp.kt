@@ -89,6 +89,7 @@ class LxMineApp : Application(), ImageLoaderFactory {
                 forceResolve = true,
                 preferCrossPlatform = preferCross,
                 excludeUrls = excludeUrls,
+                updateResolvedMeta = true,
             )
         }
         PlaybackController.localResolver = { song ->

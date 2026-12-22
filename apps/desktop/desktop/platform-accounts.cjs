@@ -44,15 +44,15 @@ const KUWO_HEADERS = {
   'User-Agent': CHROME_UA,
 };
 
-const { qualityForBucket } = require('../shared/quality-catalog.cjs');
+const { qualityForBucket, inferActualQualityFromStream } = require('../shared/quality-catalog.cjs');
 
 const QQ_QUALITY_TEMPLATES = [
-  { key: 'master', level: 'master', label: '臻品母带', prefix: 'AI00', ext: '.flac', vipOnly: true },
-  { key: 'flac24bit', level: 'flac24bit', label: 'Hi-Res', prefix: 'RS01', ext: '.flac', vipOnly: true },
-  { key: 'flac', level: 'flac', label: 'SQ 无损', prefix: 'F000', ext: '.flac', vipOnly: true },
-  { key: '320k', level: '320k', label: 'HQ 高品质', prefix: 'M800', ext: '.mp3', vipOnly: true },
-  { key: '128k', level: '128k', label: '标准品质', prefix: 'M500', ext: '.mp3', vipOnly: false },
-  { key: '128k', level: '128k', label: '标准品质', prefix: 'C400', ext: '.m4a', vipOnly: false },
+  { key: 'master', level: 'master', label: '臻品母带', prefix: 'AI00', ext: '.flac', vipOnly: true, svipOnly: true },
+  { key: 'flac24bit', level: 'flac24bit', label: 'Hi-Res', prefix: 'RS01', ext: '.flac', vipOnly: true, svipOnly: true },
+  { key: 'flac', level: 'flac', label: 'SQ 无损', prefix: 'F000', ext: '.flac', vipOnly: true, svipOnly: false },
+  { key: '320k', level: '320k', label: 'HQ 高品质', prefix: 'M800', ext: '.mp3', vipOnly: true, svipOnly: false },
+  { key: '128k', level: '128k', label: '标准品质', prefix: 'M500', ext: '.mp3', vipOnly: false, svipOnly: false },
+  { key: '128k', level: '128k', label: '标准品质', prefix: 'C400', ext: '.m4a', vipOnly: false, svipOnly: false },
 ];
 
 const NETEASE_EAPI_KEY = Buffer.from('e82ckenh8dichen8', 'utf8');
@@ -95,7 +95,7 @@ function computeKuwoSecret(cookieVal, keyName = 'Hm_Iuvt_cdb524f42f23cer9b268564
 const NETEASE_QUALITY_CHAIN = [
   { key: 'jymaster', level: 'jymaster', br: 999000, svipOnly: true },
   { key: 'sky', level: 'sky', br: 999000, svipOnly: true },
-  { key: 'jyeffect', level: 'jyeffect', br: 999000, vipOnly: true },
+  { key: 'jyeffect', level: 'jyeffect', br: 999000, svipOnly: true },
   { key: 'flac24bit', level: 'hires', br: 999000, vipOnly: true },
   { key: 'flac', level: 'lossless', br: 999000, vipOnly: true },
   { key: '320k', level: 'exhigh', br: 320000, vipOnly: false },
@@ -283,11 +283,13 @@ async function probePlayableAudioUrl(url, expectedDurationMs = 0, excludeUrlSet 
     if (durMs >= 45000 && totalBytes > 0) {
       const lowerUrl = url.toLowerCase();
       const isLossless = /\.flac(?:$|\?)|\.ape(?:$|\?)|\.wav(?:$|\?)/.test(lowerUrl) || ct.includes('flac') || ct.includes('wav');
-      const bytesPerSec = isLossless ? 11000 : 5200;
-      const minExpected = Math.min(1450000, Math.floor((durMs / 1000) * bytesPerSec));
+      const durSec = durMs / 1000;
+      const minExpected = isLossless
+        ? Math.floor(durSec * 45000)
+        : Math.floor(durSec * 9500);
       if (totalBytes < minExpected) return { ok: false, reason: 'preview_short' };
     }
-    return { ok: true, totalBytes };
+    return { ok: true, totalBytes, contentType: ct };
   } catch (_) {
     // Network timeout on range probe shouldn't drop a valid official URL blindly.
     return { ok: true, totalBytes: 0 };
@@ -329,6 +331,12 @@ function publicAccountView(record) {
   const out = { ...merged };
   delete out.cookie; // Never leak raw session cookie to renderer
   out.hasCookie = Boolean(merged.cookie);
+  const expired = out.expiresAt > 0 && out.expiresAt <= Date.now();
+  if (!out.loggedIn || !out.membershipVerified || expired || !out.isVip) {
+    if (out.loggedIn && (out.isVip || out.isSvip)) out.vipLabel = expired ? '会员已过期' : '会员待核实';
+    out.isVip = out.isSvip = false;
+    out.vipLevel = 'none';
+  }
   return out;
 }
 
@@ -348,9 +356,12 @@ function activeNeteaseVipPkg(pkg, now = Date.now()) {
   if (!pkg || typeof pkg !== 'object') return { active: false, expiresAt: 0 };
   const expire = Number(pkg.expireTime || pkg.expire_time || pkg.expire || pkg.endTime || 0) || 0;
   if (expire > 0 && expire <= now) return { active: false, expiresAt: expire };
-  const level = Number(pkg.vipLevel || pkg.vip_level || pkg.level || pkg.vipType || pkg.vip_type || pkg.vipCode || 0) || 0;
-  const active = level > 0 || (expire > now);
-  return { active, expiresAt: active ? expire : 0 };
+  if (expire > now) return { active: true, expiresAt: expire };
+  // 网易云普通账号也会返回静态 vipCode (如 100/220) + expireTime: 0，绝不可凭 vipCode 误判为会员
+  const rights = pkg.rights === true || pkg.isRights === true;
+  const level = Number(pkg.vipLevel || pkg.vip_level || pkg.level || 0) || 0;
+  const active = Boolean(rights && level > 0);
+  return { active, expiresAt: 0 };
 }
 
 function normalizeNeteaseMembership(profile = {}, account = {}, vipExtra = null, now = Date.now()) {
@@ -360,7 +371,7 @@ function normalizeNeteaseMembership(profile = {}, account = {}, vipExtra = null,
   const associator = activeNeteaseVipPkg(vipData.associator, now);
   const musicPackage = activeNeteaseVipPkg(vipData.musicPackage || vipData.music_package, now);
   const vipType = Number(profile.vipType || account.vipType || vipData.redVipLevel || 0) || 0;
-  const isSvip = redplus.active || Number(vipData.redVipLevel || 0) >= 8 && redplus.active;
+  const isSvip = redplus.active;
   const isVip = isSvip || associator.active || musicPackage.active || (!hasVipData && vipType >= 10);
   const expiresAt = Math.max(redplus.expiresAt, associator.expiresAt, musicPackage.expiresAt, 0);
   const vipLevel = isSvip ? 'svip' : (isVip ? 'vip' : 'none');
@@ -372,7 +383,7 @@ function normalizeNeteaseMembership(profile = {}, account = {}, vipExtra = null,
     isSvip,
     expiresAt,
     membershipKnown: true,
-    membershipVerified: hasVipData || Boolean(profile.userId || account.id),
+    membershipVerified: hasVipData,
     vipLabel,
   };
 }
@@ -389,6 +400,9 @@ class PlatformAccountsService {
         accountVipPriority: true,
         mergeFavorites: false,
         mergeRecent: false,
+        scrobbleEnabled: true,
+        mergeDuplicateSongs: true,
+        preferredPlayPlatform: '',
       },
       accounts: {
         tx: defaultAccountRecord('tx'),
@@ -423,6 +437,10 @@ class PlatformAccountsService {
         this.state.settings.accountVipPriority = raw.settings.accountVipPriority !== false;
         this.state.settings.mergeFavorites = raw.settings.mergeFavorites === true;
         this.state.settings.mergeRecent = raw.settings.mergeRecent === true;
+        this.state.settings.scrobbleEnabled = raw.settings.scrobbleEnabled !== false;
+        this.state.settings.mergeDuplicateSongs = raw.settings.mergeDuplicateSongs !== false;
+        const rawPref = String(raw.settings.preferredPlayPlatform || '').trim().toLowerCase();
+        this.state.settings.preferredPlayPlatform = ['hw', 'tx', 'wy', 'kg', 'kw'].includes(rawPref) ? rawPref : '';
       }
       for (const p of PLATFORMS) {
         if (raw.accounts && raw.accounts[p]) {
@@ -524,6 +542,16 @@ class PlatformAccountsService {
     }
     if (patch.mergeRecent !== undefined) {
       this.state.settings.mergeRecent = patch.mergeRecent === true;
+    }
+    if (patch.scrobbleEnabled !== undefined) {
+      this.state.settings.scrobbleEnabled = patch.scrobbleEnabled !== false;
+    }
+    if (patch.mergeDuplicateSongs !== undefined) {
+      this.state.settings.mergeDuplicateSongs = patch.mergeDuplicateSongs !== false;
+    }
+    if (patch.preferredPlayPlatform !== undefined) {
+      const rawPref = String(patch.preferredPlayPlatform || '').trim().toLowerCase();
+      this.state.settings.preferredPlayPlatform = ['hw', 'tx', 'wy', 'kg', 'kw'].includes(rawPref) ? rawPref : '';
     }
     this._save();
     if (prevMergeFav !== this.state.settings.mergeFavorites) {
@@ -629,6 +657,29 @@ class PlatformAccountsService {
     return { code, status: 'expired', message: body.message || '二维码已过期，请刷新' };
   }
 
+  async _clearElectronPartition(partition) {
+    try {
+      const { session } = require('electron');
+      if (!session || typeof session.fromPartition !== 'function') return;
+      const cookieSession = session.fromPartition(partition);
+      await cookieSession.clearStorageData({
+        storages: ['cookies', 'filesystem', 'indexdb', 'localstorage', 'shadercache', 'websql', 'serviceworkers', 'cachestorage'],
+      }).catch(() => {});
+      await cookieSession.clearCache().catch(() => {});
+      await cookieSession.clearAuthCache().catch(() => {});
+      try {
+        const allCookies = await cookieSession.cookies.get({});
+        for (const item of allCookies) {
+          if (!item || !item.domain || !item.name) continue;
+          const dom = String(item.domain).replace(/^\./, '').toLowerCase();
+          const scheme = item.secure ? 'https' : 'http';
+          await cookieSession.cookies.remove(`${scheme}://${dom}${item.path || '/'}`, item.name).catch(() => {});
+        }
+        await cookieSession.cookies.flushStore().catch(() => {});
+      } catch (_) {}
+    } catch (_) {}
+  }
+
   // ---------- Electron BrowserWindow Official Login ----------
   async startBrowserLogin(platform, ownerWindow) {
     const p = PLATFORMS.includes(platform) ? platform : '';
@@ -636,8 +687,8 @@ class PlatformAccountsService {
     const { BrowserWindow, session, shell } = require('electron');
 
     const partition = `persist:lxmine-${p}-login`;
+    await this._clearElectronPartition(partition);
     const cookieSession = session.fromPartition(partition);
-    await cookieSession.clearStorageData({ storages: ['cookies', 'localstorage', 'indexdb', 'cachestorage'] }).catch(() => {});
 
     const cfg = p === 'wy'
       ? {
@@ -703,11 +754,15 @@ class PlatformAccountsService {
     const readCookies = async () => {
       const list = await cookieSession.cookies.get({});
       const map = new Map();
+      // 优先保留精确匹配主域且非空的 Cookie（如 .kugou.com 的 KuGoo 复合凭证）
       for (const item of list) {
         if (!item || !item.name || !item.value) continue;
         const dom = String(item.domain || '').replace(/^\./, '').toLowerCase();
         if (!cfg.domainMatch(dom)) continue;
-        map.set(item.name, item.value);
+        const prev = map.get(item.name);
+        if (!prev || String(item.value).length >= String(prev).length) {
+          map.set(item.name, item.value);
+        }
       }
       return Array.from(map.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
     };
@@ -765,6 +820,29 @@ class PlatformAccountsService {
 
       win.webContents.setWindowOpenHandler(({ url }) => {
         if (/^https?:\/\//i.test(url)) {
+          // 酷狗 / QQ / 微信等第三方 OAuth 登录弹窗依赖 window.opener.postMessage 回传令牌，
+          // 必须允许在同一隔离分区内以子窗打开而非劫持主窗跳转。
+          let host = '';
+          try { host = new URL(url).hostname.toLowerCase(); } catch (_) {}
+          const isOAuthPopup = /(?:^|\.)(?:qq\.com|weixin\.qq\.com|wx\.qq\.com|kugou\.com|163\.com|kuwo\.cn|weibo\.com)$/i.test(host);
+          if (isOAuthPopup) {
+            return {
+              action: 'allow',
+              overrideBrowserWindowOptions: {
+                width: 640,
+                height: 600,
+                parent: win,
+                autoHideMenuBar: true,
+                backgroundColor: '#121316',
+                webPreferences: {
+                  partition,
+                  contextIsolation: true,
+                  nodeIntegration: false,
+                  sandbox: true,
+                },
+              },
+            };
+          }
           win.loadURL(url).catch(() => {});
         } else {
           shell.openExternal(url).catch(() => {});
@@ -849,14 +927,7 @@ class PlatformAccountsService {
       try { await getNcmApi().logout({ cookie: prevCookie }); } catch (_) {}
     }
     if (p === 'kg') kugouApi.clearKugouSessionCaches();
-    try {
-      const { session } = require('electron');
-      if (session && typeof session.fromPartition === 'function') {
-        await session.fromPartition(`persist:lxmine-${p}-login`).clearStorageData({
-          storages: ['cookies', 'localstorage', 'indexdb', 'cachestorage'],
-        }).catch(() => {});
-      }
-    } catch (_) {}
+    await this._clearElectronPartition(`persist:lxmine-${p}-login`);
     this.state.accounts[p] = Object.assign(defaultAccountRecord(p), { syncOptions: prevSyncOpts });
     this.state.cachedFavorites[p] = [];
     this.state.cachedRecent[p] = [];
@@ -897,6 +968,7 @@ class PlatformAccountsService {
     } catch (err) {
       rec.lastError = cleanText(err && err.message, '刷新账号状态失败', 160);
     }
+    this.urlCache.clear();
     this._save();
     this._emit();
     return publicAccountView(rec);
@@ -1072,8 +1144,8 @@ class PlatformAccountsService {
     const creator = data.creator || data.user || data || {};
     const nick = cleanText(creator.nick || creator.nickname || `QQ ${uin}`, `QQ ${uin}`, 80);
     const avatar = cleanText(creator.headpic || creator.avatar || '', '', 512);
-    const profileVip = normalizeQQVipPayload({ data, creator, vipInfo: data.vipInfo || creator.vipInfo || {} }, {});
-    const webVip = webVipRes ? normalizeQQVipPayload(webVipRes, {}) : null;
+    const profileVip = normalizeQQVipPayload({ data, creator, vipInfo: data.vipInfo || creator.vipInfo || {} }, { expectedUin: uin });
+    const webVip = webVipRes ? normalizeQQVipPayload(webVipRes, { expectedUin: uin }) : null;
     const candidates = [vipProbe, webVip, profileVip].filter((v) => v && v.resolved);
     const positiveCand = candidates.find((v) => v.isSvip) || candidates.find((v) => v.isVip);
     const bestVip = positiveCand || (vipProbe && vipProbe.resolved ? vipProbe : (webVip && webVip.resolved ? webVip : profileVip));
@@ -1100,7 +1172,7 @@ class PlatformAccountsService {
     rec.membershipKnown = Boolean(bestVip && bestVip.membershipKnown);
     rec.membershipVerified = Boolean(bestVip && bestVip.resolved);
     rec.vipLabel = rec.isSvip
-      ? '豪华绿钻 / 超级会员'
+      ? '超级会员 SVIP'
       : (rec.isVip ? '绿钻会员' : (rec.membershipKnown ? '普通账号' : '待同步'));
   }
 
@@ -1157,8 +1229,10 @@ class PlatformAccountsService {
     };
     const luxExp = parseKwExp(vipData.vipLuxuryExpire || vipData.vipSvipExpire);
     const vipExp = parseKwExp(vipData.vipmExpire || vipData.vipExpire || vipData.vipOverSeasExpire);
-    const isSvip = luxExp > now || Number(vipData.isLuxuryVip || vipData.vipLuxury || 0) > 0;
-    const isVip = isSvip || vipExp > now || Number(vipData.isVip || vipData.vip || 0) > 0;
+    const luxFlag = Number(vipData.isLuxuryVip || vipData.vipLuxury || 0) > 0;
+    const vipFlag = Number(vipData.isVip || vipData.vip || 0) > 0;
+    const isSvip = luxExp > now || (luxExp <= 0 && luxFlag);
+    const isVip = isSvip || vipExp > now || (vipExp <= 0 && vipFlag);
     const expiresAt = Math.max(luxExp, vipExp, 0);
     const cookieNick = obj.uname3 ? (() => { try { return decodeURIComponent(obj.uname3); } catch (_) { return obj.uname3; } })() : '';
 
@@ -1422,30 +1496,46 @@ class PlatformAccountsService {
         const plRes = await kugouApi.handleKugouUserPlaylists(rec.cookie);
         const rawLists = (plRes && Array.isArray(plRes.playlists)) ? plRes.playlists : [];
         for (const pl of rawLists.slice(0, 25)) {
-          const pid = String(pl && (pl.id || pl.global_collection_id || pl.listid) || '').trim();
+          const pid = String(pl && (pl.id || pl.global_collection_id || pl.listId || pl.listid) || '').trim();
+          const numListId = String(pl && (pl.listId || pl.listid) || '').trim();
           if (!pid) continue;
-          const isFavList = pl.specialType === 5 || /我喜欢/.test(String(pl.name || ''));
-          if (isFavList) rec.favoritePlaylistId = String(pl.listid || pid);
+          const isFavList = Number(numListId) === 2 || pl.specialType === 5 || /我喜欢/.test(String(pl.name || ''));
+          if (isFavList) rec.favoritePlaylistId = numListId || pid;
           if (isFavList && !wantFav) continue;
           if (!isFavList && !wantLists) continue;
           try {
             const tRes = await kugouApi.handleKugouPlaylistTracks(pid, rec.cookie, { limit: 1000, offset: 0 });
             const rawTracks = (tRes && Array.isArray(tRes.tracks)) ? tRes.tracks : [];
-            const mapped = rawTracks.map((s) => toMineTrack({
-              id: String(s.hash || s.id || ''),
-              hash: String(s.hash || s.id || ''),
-              name: s.name || '',
-              singer: s.artist || '',
-              albumName: s.album || '',
-              albumId: String(s.albumId || ''),
-              coverUrl: s.cover || '',
-              durationMs: Number(s.duration || 0) || 0,
-              source: 'kg',
-            }, 'kg')).filter((t) => t && t.id && t.name);
+            const mapped = rawTracks.map((s) => {
+              const baseH = String(s.hash || s.id || '');
+              const mergedHashes = {
+                ...(s.hashes && typeof s.hashes === 'object' ? s.hashes : {}),
+                ...(baseH ? { '128k': baseH } : {}),
+                ...(s.hqHash ? { '320k': String(s.hqHash) } : {}),
+                ...(s.sqHash ? { flac: String(s.sqHash) } : {}),
+                ...(s.resHash ? { flac24bit: String(s.resHash) } : {}),
+              };
+              return toMineTrack({
+                id: baseH,
+                hash: baseH,
+                hashes: Object.keys(mergedHashes).length ? mergedHashes : undefined,
+                hqHash: String(s.hqHash || mergedHashes['320k'] || ''),
+                sqHash: String(s.sqHash || mergedHashes.flac || ''),
+                resHash: String(s.resHash || mergedHashes.flac24bit || ''),
+                name: s.name || '',
+                singer: s.artist || '',
+                albumName: s.album || '',
+                albumId: String(s.albumId || ''),
+                mixSongId: String(s.mixSongId || s.albumAudioId || ''),
+                coverUrl: s.cover || '',
+                durationMs: Number(s.duration || 0) || 0,
+                source: 'kg',
+              }, 'kg');
+            }).filter((t) => t && t.id && t.name);
             if (isFavList) {
               favTracks = mapped;
             } else {
-              const listKey = String(pl.listid || pid);
+              const listKey = numListId || pid;
               listsToUpsert.push({
                 portableId: `kg:owned:${listKey}`,
                 name: cleanText(pl.name, '酷狗歌单', 80),
@@ -1592,7 +1682,7 @@ class PlatformAccountsService {
           if (!cloudSynced) cloudNote = 'QQ 音乐云端接口受限，已保存在本地列表';
         } else if (p === 'kg') {
           const res = await kugouApi.handleKugouLikeToggle(matched, want, rec.cookie);
-          cloudSynced = Boolean(res && res.ok !== false);
+          cloudSynced = Boolean(res && (res.success === true || (res.success === undefined && res.ok !== false)));
         } else if (p === 'kw') {
           if (rec.favoritePlaylistId) {
             cloudSynced = await this._kuwoChangeListSong(rec, rec.favoritePlaylistId, matched, want);
@@ -1851,7 +1941,7 @@ class PlatformAccountsService {
         const res = add
           ? await kugouApi.handleKugouAddSongToList(rid, matched, rec.cookie)
           : await kugouApi.handleKugouRemoveSongFromList(rid, matched, rec.cookie);
-        cloudSynced = Boolean(res && res.ok !== false);
+        cloudSynced = Boolean(res && (res.success === true || (res.success === undefined && res.ok !== false)));
       } else if (p === 'kw') {
         cloudSynced = await this._kuwoChangeListSong(rec, rid, matched, add);
       }
@@ -1909,7 +1999,7 @@ class PlatformAccountsService {
     } else if (p === 'tx') {
       resolved = await this._resolveQQUrl(rec, song, quality, isVip, isSvip, expectedDurationMs, excludeUrlSet);
     } else if (p === 'kg') {
-      resolved = await this._resolveKugouUrl(rec, song, quality, isVip, isSvip, expectedDurationMs, excludeUrlSet);
+      resolved = await this._resolveKugouUrl(rec, song, quality, isVip, isSvip, expectedDurationMs, excludeUrlSet, Boolean(opts.forceResolve));
     } else if (p === 'kw') {
       resolved = await this._resolveKuwoUrl(rec, song, quality, isVip, isSvip, expectedDurationMs, excludeUrlSet);
     }
@@ -1938,7 +2028,16 @@ class PlatformAccountsService {
   }
 
   async _neteaseDirectEapiUrl(apiPath, payload, cookie) {
-    const jsonText = JSON.stringify(payload);
+    const withHeader = Object.assign({
+      header: JSON.stringify({
+        os: 'pc',
+        appver: '3.0.18.203152',
+        osver: 'Microsoft-Windows-10-Professional-build-19045-64bit',
+        channel: 'netease',
+        requestId: `${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      }),
+    }, payload || {});
+    const jsonText = JSON.stringify(withHeader);
     const paramsHex = neteaseEapiEncryptHex(apiPath, jsonText);
     const targetUrl = `https://interface3.music.163.com${apiPath.replace(/^\/api\//, '/eapi/')}`;
     const res = await requestText(targetUrl, {
@@ -1954,72 +2053,153 @@ class PlatformAccountsService {
     return parseJsonSafe(res.text);
   }
 
+  _mapNeteaseEntryLevel(entry, fallbackKey) {
+    const lvl = String((entry && entry.level) || '').trim().toLowerCase();
+    if (lvl === 'jymaster') return 'jymaster';
+    if (lvl === 'sky') return 'sky';
+    if (lvl === 'jyeffect') return 'jyeffect';
+    if (lvl === 'hires') return 'flac24bit';
+    if (lvl === 'lossless') return 'flac';
+    if (lvl === 'exhigh') return '320k';
+    if (lvl === 'standard' || lvl === 'higher') return '128k';
+    const br = Number(entry && entry.br) || 0;
+    const tp = String((entry && entry.type) || '').toLowerCase();
+    if (tp === 'flac' || br >= 700000) return br >= 1400000 ? 'flac24bit' : 'flac';
+    if (br >= 256000) return '320k';
+    if (br > 0) return '128k';
+    return fallbackKey || '128k';
+  }
+
   async _resolveNeteaseUrl(rec, song, requestedQuality, isVip, isSvip, expectedDurationMs, excludeUrlSet) {
     const id = String((song && (song.songId || song.id)) || '').trim();
     if (!id || !/^\d+$/.test(id)) return null;
-    const reqKey = requestedQuality === 'hires' ? 'flac24bit' : (requestedQuality === 'lossless' ? 'flac' : requestedQuality);
+    const reqLow = String(requestedQuality || '').trim().toLowerCase();
+    const reqKey = reqLow === 'hires' || reqLow === 'master' || reqLow === 'ultrahd' ? 'flac24bit'
+      : (reqLow === 'lossless' || reqLow === 'spatial' ? 'flac'
+        : (reqLow === 'hq' || reqLow === 'exhigh' ? '320k'
+          : (reqLow === 'standard' ? '128k' : reqLow)));
     const reqIdx = NETEASE_QUALITY_CHAIN.findIndex((item) => item.key === reqKey || item.level === reqKey);
     const chain = NETEASE_QUALITY_CHAIN.slice(reqIdx >= 0 ? reqIdx : NETEASE_QUALITY_CHAIN.length - 2).filter((q) => {
       if (q.svipOnly && !isSvip) return false;
       if (q.vipOnly && !isVip) return false;
       return true;
     });
+    let fallbackLossy = null;
     for (const q of chain) {
       try {
         let entry = null;
-        let explicitRestricted = false;
+        const isHighTier = q.key !== '128k' && q.key !== '320k';
+        const payload = {
+          ids: `[${id}]`,
+          level: q.level,
+          encodeType: isHighTier ? 'flac' : 'aac',
+          ...(q.level === 'sky' ? { immerseType: 'c51' } : {}),
+        };
         try {
           const doc = await this._neteaseDirectEapiUrl(
             '/api/song/enhance/player/url/v1',
-            { ids: `[${id}]`, level: q.level, encodeType: 'flac' },
+            payload,
             rec.cookie
           );
           if (doc && Number(doc.code) === 200 && Array.isArray(doc.data) && doc.data[0]) {
             entry = doc.data[0];
-            const fee = Number(entry.fee || 0);
-            const entryCode = Number(entry.code || 0);
-            // 网易云明确返回试听片段或无版权/会员受限时立即快退，避免在低档位与旧接口上浪费 ~800ms！
-            if (entry.freeTrialInfo != null || entryCode === -110 || entryCode === 404 || (!entry.url && !isVip && (fee === 1 || fee === 4))) {
-              explicitRestricted = true;
-            }
           }
         } catch (_) {}
-        if (explicitRestricted) return null;
         if (!entry || !entry.url) {
           try {
             const api = getNcmApi();
-            const res = await api.song_url({ id, br: q.br, cookie: rec.cookie });
+            const res = await api.song_url_v1({ id, level: q.level, cookie: rec.cookie });
             const alt = res && res.body && Array.isArray(res.body.data) ? res.body.data[0] : null;
-            if (alt && alt.freeTrialInfo != null) return null;
             if (alt && alt.url) entry = alt;
           } catch (_) {}
         }
-        if (!entry || !entry.url || entry.freeTrialInfo) continue; // Strict: reject preview clips!
-        const probe = await probePlayableAudioUrl(entry.url, expectedDurationMs, excludeUrlSet);
-        if (probe.ok) {
-          return { url: entry.url, level: q.key };
+        if (!entry) continue;
+        const fee = Number(entry.fee || 0);
+        const entryCode = Number(entry.code || 0);
+        // 高音质档位返回试听/404 时继续向下一档降级，仅在最低档或非会员付费曲才整体放弃
+        if (entry.freeTrialInfo != null || (!entry.url && !isVip && (fee === 1 || fee === 4))) {
+          if (!isVip || q.key === '128k') return fallbackLossy;
+          continue;
         }
+        if (!entry.url || entryCode === -110 || entryCode === 404) continue;
+        const reportedLevel = this._mapNeteaseEntryLevel(entry, q.key);
+        const entrySize = Number(entry.size || 0) || 0;
+        const durSec = Math.max(0, Number(expectedDurationMs || entry.time || 0) / 1000);
+        if (durSec >= 45 && entrySize > 0) {
+          const actualLossless = reportedLevel !== '128k' && reportedLevel !== '320k';
+          const minSize = actualLossless ? durSec * 45000 : durSec * 9500;
+          if (entrySize < minSize) continue;
+        }
+        const probe = await probePlayableAudioUrl(entry.url, expectedDurationMs, excludeUrlSet);
+        if (!probe.ok) continue;
+        const actualLevel = inferActualQualityFromStream('wy', reportedLevel, entry.url, probe.contentType, probe.totalBytes || entrySize, expectedDurationMs || Number(entry.time || 0));
+        if (isHighTier && (actualLevel === '128k' || actualLevel === '320k')) {
+          if (!fallbackLossy) fallbackLossy = { url: entry.url, level: actualLevel };
+          continue;
+        }
+        return { url: entry.url, level: actualLevel };
       } catch (_) {}
     }
+    if (fallbackLossy) return fallbackLossy;
+    // 兜底：所有 v1 档位均无结果时再尝试旧版 song_url
+    try {
+      const api = getNcmApi();
+      const br = isVip ? 999000 : 320000;
+      const res = await api.song_url({ id, br, cookie: rec.cookie });
+      const alt = res && res.body && Array.isArray(res.body.data) ? res.body.data[0] : null;
+      if (alt && alt.url && alt.freeTrialInfo == null) {
+        const probe = await probePlayableAudioUrl(alt.url, expectedDurationMs, excludeUrlSet);
+        if (probe.ok) {
+          const rep = this._mapNeteaseEntryLevel(alt, isVip ? 'flac' : '320k');
+          const actualLevel = inferActualQualityFromStream('wy', rep, alt.url, probe.contentType, probe.totalBytes || Number(alt.size || 0), expectedDurationMs || Number(alt.time || 0));
+          return { url: alt.url, level: actualLevel };
+        }
+      }
+    } catch (_) {}
     return null;
   }
 
-  async _resolveQQUrl(rec, song, requestedQuality, isVip, _isSvip, expectedDurationMs, excludeUrlSet) {
+  async _resolveQQUrl(rec, song, requestedQuality, isVip, isSvip, expectedDurationMs, excludeUrlSet) {
     const mid = String((song && (song.songmid || song.mid || song.id)) || '').trim();
     if (!mid) return null;
-    const mediaMid = String((song && (song.strMediaMid || song.mediaMid)) || mid).trim();
+    let mediaMid = String((song && (song.strMediaMid || song.mediaMid)) || '').trim();
     const cookieObj = parseCookieString(rec.cookie);
     const uin = qqCookieUin(cookieObj) || rec.userId || '0';
     const playbackKey = qqCookiePlaybackKey(cookieObj);
     if (!uin || uin === '0' || !playbackKey) return null;
 
-    const reqKey = requestedQuality === 'hires' ? 'flac24bit' : (requestedQuality === 'lossless' ? 'flac' : requestedQuality);
+    if ((!mediaMid || mediaMid === mid) && isVip) {
+      try {
+        const detail = await this._qqMusicuRequest({
+          comm: { uin, format: 'json', ct: 19, cv: 0, authst: playbackKey },
+          req_0: {
+            module: 'music.pf_song_detail_svr',
+            method: 'get_song_detail_yqq',
+            param: { song_mid: mid, song_type: 0 },
+          },
+        }, rec.cookie, 2600);
+        const mMid = detail?.req_0?.data?.track_info?.file?.media_mid;
+        if (mMid) mediaMid = String(mMid).trim();
+      } catch (_) {}
+    }
+    if (!mediaMid) mediaMid = mid;
+
+    const reqLow = String(requestedQuality || '').trim().toLowerCase();
+    const reqKey = reqLow === 'hires' || reqLow === 'jymaster' || reqLow === 'ultrahd' ? 'flac24bit'
+      : (reqLow === 'lossless' || reqLow === 'spatial' ? 'flac'
+        : (reqLow === 'hq' || reqLow === 'exhigh' ? '320k'
+          : (reqLow === 'standard' ? '128k' : reqLow)));
     const reqIdx = QQ_QUALITY_TEMPLATES.findIndex((item) => item.key === reqKey);
-    const templates = QQ_QUALITY_TEMPLATES.slice(reqIdx >= 0 ? reqIdx : QQ_QUALITY_TEMPLATES.length - 2).filter((t) => !t.vipOnly || isVip);
+    const templates = QQ_QUALITY_TEMPLATES.slice(reqIdx >= 0 ? reqIdx : QQ_QUALITY_TEMPLATES.length - 2).filter((t) => {
+      if (t.svipOnly && !isSvip) return false;
+      if (t.vipOnly && !isVip) return false;
+      return true;
+    });
     const mediaIds = mediaMid && mediaMid !== mid ? [mediaMid, mid] : [mid];
     const candidates = [];
-    for (const mId of mediaIds) {
-      for (const tpl of templates) {
+    // 外层按音质降序，确保高音质（mediaMid / mid）优先于低音质
+    for (const tpl of templates) {
+      for (const mId of mediaIds) {
         candidates.push({ ...tpl, filename: `${tpl.prefix}${mId}${tpl.ext}` });
       }
     }
@@ -2043,7 +2223,7 @@ class PlatformAccountsService {
       },
     }, rec.cookie, 4200);
     const data = json && json.req_0 && json.req_0.data;
-    const infos = (data && Array.isArray(data.midurlinfo)) ? data.midurlinfo.filter((i) => i && i.purl) : [];
+    const infos = (data && Array.isArray(data.midurlinfo)) ? data.midurlinfo.filter((i) => i && i.purl && !i.ekey && !/\.(?:mflac|mgg|qmc)/i.test(String(i.purl || ''))) : [];
     const sips = (data && Array.isArray(data.sip) && data.sip.length) ? data.sip : ['https://ws.stream.qqmusic.qq.com/'];
     for (const info of infos) {
       const meta = candidates.find((c) => c.filename === info.filename) || {};
@@ -2051,34 +2231,52 @@ class PlatformAccountsService {
         const candidateUrl = `${sip}${info.purl}`;
         const probe = await probePlayableAudioUrl(candidateUrl, expectedDurationMs, excludeUrlSet);
         if (probe.ok) {
-          return { url: candidateUrl, level: meta.level || '128k' };
+          const purlPath = String(info.purl || '').split('?')[0].toUpperCase();
+          const fn = purlPath || String(info.filename || '').toUpperCase();
+          const reportedLevel = fn.includes('AI00') ? 'master'
+            : (fn.includes('RS01') ? 'flac24bit'
+              : (fn.includes('F000') ? 'flac'
+                : (fn.includes('M800') ? '320k' : (meta.level || '128k'))));
+          const actualLevel = inferActualQualityFromStream('tx', reportedLevel, candidateUrl, probe.contentType, probe.totalBytes, expectedDurationMs);
+          return { url: candidateUrl, level: actualLevel };
         }
       }
     }
     return null;
   }
 
-  async _resolveKugouUrl(rec, song, requestedQuality, isVip, isSvip, expectedDurationMs, excludeUrlSet) {
-    const hash = String((song && (song.hash || (song.hashes && (song.hashes[requestedQuality] || song.hashes['320k'] || song.hashes['128k'])) || song.id)) || '').trim();
+  async _resolveKugouUrl(rec, song, requestedQuality, isVip, isSvip, expectedDurationMs, excludeUrlSet, forceResolve = false) {
+    const hash = String((song && (song.hash || (song.hashes && (song.hashes['128k'] || song.hashes[requestedQuality] || song.hashes['320k'])) || song.id)) || '').trim();
     if (!hash) return null;
-    const mappedQuality = requestedQuality === 'flac24bit' ? (isSvip ? 'hires' : 'lossless')
-      : (requestedQuality === 'flac' ? 'lossless' : (requestedQuality === '320k' ? 'exhigh' : 'standard'));
+    const reqLow = String(requestedQuality || '').trim().toLowerCase();
+    const mappedQuality = (reqLow === 'flac24bit' || reqLow === 'hires' || reqLow === 'jymaster' || reqLow === 'master' || reqLow === 'ultrahd')
+      ? (isSvip ? 'hires' : (isVip ? 'lossless' : 'standard'))
+      : ((reqLow === 'flac' || reqLow === 'lossless' || reqLow === 'spatial')
+        ? (isVip ? 'lossless' : 'standard')
+        : ((reqLow === '320k' || reqLow === 'exhigh' || reqLow === 'hq') ? (isVip ? 'exhigh' : 'standard') : 'standard'));
     const res = await kugouApi.handleKugouSongUrl({
       hash,
       albumId: String((song && song.albumId) || ''),
       albumAudioId: String((song && (song.albumAudioId || song.mixSongId)) || ''),
-      hqHash: String((song && song.hashes && song.hashes['320k']) || ''),
-      sqHash: String((song && song.hashes && song.hashes.flac) || ''),
-      resHash: String((song && song.hashes && song.hashes.flac24bit) || ''),
+      hqHash: String((song && (song.hqHash || (song.hashes && song.hashes['320k']))) || ''),
+      sqHash: String((song && (song.sqHash || (song.hashes && song.hashes.flac))) || ''),
+      resHash: String((song && (song.resHash || (song.hashes && song.hashes.flac24bit))) || ''),
       quality: mappedQuality,
+      forceResolve: Boolean(forceResolve),
+      excludeUrls: excludeUrlSet ? Array.from(excludeUrlSet) : [],
     }, rec.cookie);
     if (!res || !res.url || res.trial === true || res.playable === false) return null;
     const probe = await probePlayableAudioUrl(res.url, expectedDurationMs, excludeUrlSet);
     if (!probe.ok) return null;
-    return { url: res.url, level: requestedQuality };
+    const rawLvl = String(res.level || res.quality || '').toLowerCase();
+    const reportedLevel = (rawLvl.includes('hires') || rawLvl.includes('24bit') || rawLvl.includes('viper') || rawLvl.includes('jymaster')) ? 'flac24bit'
+      : ((rawLvl.includes('flac') || rawLvl.includes('lossless')) ? 'flac'
+        : ((rawLvl.includes('320') || rawLvl.includes('exhigh') || rawLvl.includes('hq')) ? '320k' : '128k'));
+    const actualLevel = inferActualQualityFromStream('kg', reportedLevel, res.url, probe.contentType, probe.totalBytes, expectedDurationMs);
+    return { url: res.url, level: actualLevel };
   }
 
-  async _resolveKuwoUrl(rec, song, requestedQuality, isVip, _isSvip, expectedDurationMs, excludeUrlSet) {
+  async _resolveKuwoUrl(rec, song, requestedQuality, isVip, isSvip, expectedDurationMs, excludeUrlSet) {
     const rid = String((song && song.id) || '').replace(/^MUSIC_/i, '').trim();
     if (!rid) return null;
     let cookieStr = rec.cookie || '';
@@ -2107,11 +2305,12 @@ class PlatformAccountsService {
         } catch (_) {}
       }
     }
-    const brChain = requestedQuality === 'flac24bit'
-      ? (isVip ? ['4000kflac', '2000kflac', '320kmp3', '128kmp3'] : ['128kmp3'])
-      : requestedQuality === 'flac'
+    const reqLow = String(requestedQuality || '').trim().toLowerCase();
+    const brChain = (reqLow === 'flac24bit' || reqLow === 'hires' || reqLow === 'jymaster' || reqLow === 'master')
+      ? (isSvip ? ['4000kflac', '2000kflac', '320kmp3', '128kmp3'] : (isVip ? ['2000kflac', '320kmp3', '128kmp3'] : ['128kmp3']))
+      : (reqLow === 'flac' || reqLow === 'lossless')
         ? (isVip ? ['2000kflac', '320kmp3', '128kmp3'] : ['128kmp3'])
-        : requestedQuality === '320k'
+        : (reqLow === '320k' || reqLow === 'exhigh' || reqLow === 'hq')
           ? (isVip ? ['320kmp3', '128kmp3'] : ['128kmp3'])
           : ['128kmp3'];
     let kwExplicitRestricted = false;
@@ -2140,7 +2339,9 @@ class PlatformAccountsService {
         }
         const probe = await probePlayableAudioUrl(playUrl, expectedDurationMs, excludeUrlSet);
         if (probe.ok) {
-          return { url: playUrl, level: br.startsWith('4000') ? 'flac24bit' : (br.includes('flac') ? 'flac' : (br.includes('320') ? '320k' : '128k')) };
+          const reportedLevel = br.startsWith('4000') ? 'flac24bit' : (br.includes('flac') ? 'flac' : (br.includes('320') ? '320k' : '128k'));
+          const actualLevel = inferActualQualityFromStream('kw', reportedLevel, playUrl, probe.contentType, probe.totalBytes, expectedDurationMs);
+          return { url: playUrl, level: actualLevel };
         }
       } catch (_) {}
     }
@@ -2212,6 +2413,53 @@ class PlatformAccountsService {
     } catch (_) {
       return null;
     }
+  }
+
+  async reportPlayback(song, playedMs = 0, totalMs = 0, completed = false) {
+    if (!song || this.state.settings.scrobbleEnabled === false) {
+      return { ok: false, skipped: true };
+    }
+    const durMs = Math.max(0, Number(totalMs || song.durationMs || song.duration || 0) || 0);
+    const played = Math.max(0, Number(playedMs) || 0);
+    if (played < (completed ? 15000 : 30000)) return { ok: false, skipped: true };
+    const playedSec = Math.floor((durMs > 0 ? Math.min(played, durMs) : played) / 1000);
+    const reported = [];
+    const rawSrc = String(song.lxSource || song.source || song.provider || '').trim().toLowerCase();
+    const plat = (rawSrc === 'netease' || rawSrc === 'cloud') ? 'wy'
+      : ((rawSrc === 'qq' || rawSrc === 'qqmusic') ? 'tx' : rawSrc);
+    if (plat !== 'wy' && plat !== 'tx') return { ok: false, skipped: true };
+    const rec = this.state.accounts[plat];
+    if (!rec || !rec.loggedIn || !rec.cookie) return { ok: false, skipped: true };
+    if (plat === 'wy') {
+      const id = String(song.songId || song.id || '').trim();
+      if (!/^\d+$/.test(id)) return { ok: false, skipped: true };
+      try {
+        const api = getNcmApi();
+        if (typeof api.scrobble === 'function') {
+          await api.scrobble({
+            id,
+            sourceid: String(song.albumId || '0') || '0',
+            time: playedSec,
+            cookie: rec.cookie,
+          });
+          reported.push('wy');
+        }
+      } catch (_) {}
+    } else if (plat === 'tx') {
+      const mid = String(song.mid || song.id || '').trim();
+      const sid = String(song.songId || '').trim();
+      if (!mid && !sid) return { ok: false, skipped: true };
+      try {
+        const obj = parseCookieString(rec.cookie);
+        const uin = qqCookieUin(obj) || rec.userId;
+        const gtk = qqGtk(qqCookieMusicKey(obj));
+        if (!uin) return { ok: false, skipped: true };
+        const u = `https://stat6.y.qq.com/pc/fcgi-bin/cgi_music_webreport.fcg?songid=${encodeURIComponent(/^\d+$/.test(sid) ? sid : '0')}&songmid=${encodeURIComponent(mid)}&playtime=${playedSec}&uin=${encodeURIComponent(uin)}&loginUin=${encodeURIComponent(uin)}&g_tk=${gtk}&format=json&platform=yqq.json`;
+        await requestText(u, { timeoutMs: 4500, headers: { ...QQ_HEADERS, Cookie: rec.cookie } });
+        reported.push('tx');
+      } catch (_) {}
+    }
+    return { ok: reported.length > 0, platforms: reported };
   }
 
   getCookie(platform) {

@@ -18,6 +18,17 @@ export interface MusicPlaylist {
 
 export function songKey(song: Song): string { return `${song.source ?? 'kw'}:${song.id}`; }
 
+const globalLikedKeys: Set<string> = new Set<string>();
+export function setGlobalLikedKeys(keys: string[]): void {
+  globalLikedKeys.clear();
+  for (let i = 0; i < keys.length; i += 1) {
+    if (keys[i]) globalLikedKeys.add(keys[i]);
+  }
+}
+export function isGlobalLikedKey(key: string): boolean {
+  return key.length > 0 && globalLikedKeys.has(key);
+}
+
 export function createPlaylist(name: string, favorite: boolean = false): MusicPlaylist {
   return { id: `lx-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, name, kind: 'lx', songs: [], songIds: [], customCover: '', createdAt: Date.now(), updatedAt: Date.now(), isFavorite: favorite };
 }
@@ -116,8 +127,22 @@ export function playlistCoversPatched(playlist: MusicPlaylist, covers: Map<strin
     const found = covers.get(songKey(item)) ?? '';
     if (!found) return item;
     changed = true;
-    const copy = JSON.parse(JSON.stringify(item)) as Song;
-    copy.coverUrl = found;
+    const copy: Song = {
+      source: item.source,
+      hash: item.hash,
+      hashes: item.hashes,
+      id: item.id,
+      name: item.name,
+      singer: item.singer,
+      albumName: item.albumName,
+      albumId: item.albumId,
+      durationMs: item.durationMs,
+      qualitys: item.qualitys,
+      coverUrl: found,
+      strMediaMid: item.strMediaMid,
+      songId: item.songId,
+      mixSongId: item.mixSongId,
+    };
     return copy;
   });
   if (!changed) return playlist;

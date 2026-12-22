@@ -7,6 +7,7 @@ import { latestPlaybackSnapshot, compactSavedPlaybackJson } from '../services/Co
 import { systemShare } from '@kit.ShareKit';
 import { webview } from '@kit.ArkWeb';
 import { DEBUG } from 'BuildProfile';
+import { handoffNotice } from '../services/HandoffNotice';
 
 export default class EntryAbility extends UIAbility {
   private shareGeneration: number = 0;
@@ -82,6 +83,7 @@ export default class EntryAbility extends UIAbility {
 
   private captureLaunch(want: Want | undefined): void {
     if (!want) return;
+    if (handoffNotice.capture(want)) return;
     const generation = ++this.shareGeneration;
     if (want.action === 'ohos.want.action.sendData') {
       systemShare.getSharedData(want).then((data: systemShare.SharedData) => {

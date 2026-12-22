@@ -1,5 +1,5 @@
 import { curves, uiMaterial } from '@kit.ArkUI';
-import { musicButtonPress, musicMaterial, musicMenuMaterial, HdsExquisiteCapsule, MaterialSelect, MaterialToggle, MaterialSurface, MATERIAL_PRESS_SCALE, EXQUISITE_PRESS_SCALE } from './MaterialControls';
+import { musicButtonPress, musicMaterial, musicMenuMaterial, HdsExquisiteCapsule, MaterialIcon, MaterialSelect, MaterialToggle, MaterialSurface, MATERIAL_PRESS_SCALE, EXQUISITE_PRESS_SCALE } from './MaterialControls';
 import { SmoothSlider } from './SmoothSlider';
 import { PRODUCT_NAME, VERSION_NAME } from 'BuildProfile';
 import { SyncSourcePayload, TrustedDevice } from '../services/LanSyncClient';
@@ -22,6 +22,7 @@ import { HOME_CHIP_ITEMS, HomeChipItem } from './HomeChips';
 import {
   QUALITY_BUCKETS,
   QualityOptionItem,
+  clampQualityForTier,
   qualityBucketLabel,
   qualityOptionsForBucket,
   qualityShortLabelForBucket,
@@ -34,6 +35,7 @@ import {
 } from '../services/HuaweiMusicService';
 import {
   PlatformAccountRecord,
+  isAccountEntitledVip,
   PlatformAccountsSnapshot,
   defaultPlatformAccountsSnapshot,
 } from '../services/PlatformAccountsService';
@@ -41,7 +43,7 @@ import {
 interface SettingsCopy { title: string; detail: string; }
 interface SettingsLink { title: string; detail: string; action: () => void; label?: string; }
 interface SettingsToggle { title: string; detail: string; value: boolean; action: (value: boolean) => void; }
-interface SettingsSelect { title: string; detail: string; labels: string[]; values: string[]; current: string; action: (value: string) => void; }
+interface SettingsSelect { onRefresh?: () => void; title: string; detail: string; labels: string[]; values: string[]; current: string; action: (value: string) => void; }
 interface LineLimitOption { count: number; label: string; }
 interface ReverbChoice { id: string; label: string; }
 interface AccountTileEntry { id: string; name: string; icon: Resource; isVip: boolean; sub: string; }
@@ -68,6 +70,7 @@ export struct AlignedSettings {
   @Prop sources: SyncSourcePayload[] = [];
   @Prop activeId: string = '';
   @Prop quality: string = '128k';
+  @Prop hwQualityReset: number = 0;
   @Prop qualityPrefsJson: string = '{}';
   @Prop activeQualityBucket: string = 'lx';
   @Prop mode: string = '列表循环';
@@ -93,6 +96,7 @@ export struct AlignedSettings {
   @Prop materialLevelLabel: string = '';
   @Prop startupAnimation: boolean = true;
   @Prop resumeOnStartup: boolean = false;
+  @Prop downloadSyncLyrics: boolean = false;
   @Prop gripEnabled: boolean = false;
   @Prop gripSupported: boolean = false;
   @Prop allowLandscapeLocked: boolean = true;
@@ -100,6 +104,8 @@ export struct AlignedSettings {
   @Prop refreshAlgoDoubleTap: boolean = true;
   @Prop lanAutoSync: boolean = false;
   @Prop lanHandoffEnabled: boolean = true;
+  @Prop systemHandoff: boolean = false;
+  @Prop handoffNoticeBlocked: boolean = false;
   @Prop islandAlign: string = 'auto';
   @Prop islandWidthDelta: number = 0;
   @Prop islandHeightDelta: number = 0;
@@ -200,6 +206,7 @@ export struct AlignedSettings {
   onSendDirect: (target: string) => void = () => {};
   onLanAutoSync: (value: boolean) => void = () => {};
   onLanHandoffEnabled: (value: boolean) => void = () => {};
+  onHandoffPresentation: (value: string) => void = () => {};
   onIslandAlign: (value: string) => void = () => {};
   onIslandWidthDelta: (value: number) => void = () => {};
   onIslandHeightDelta: (value: number) => void = () => {};
@@ -210,6 +217,7 @@ export struct AlignedSettings {
   onTrustCircleTransitive: (value: boolean) => void = () => {};
   onOpenSoundfield: () => void = () => {};
   onQuality: (value: string) => void = () => {};
+  onRefreshQuality: (bucket: string) => void = () => {};
   onQualityForBucket: (bucket: string, value: string) => void = () => {};
   onMode: (value: string) => void = () => {};
   onStyle: (value: string) => void = () => {};
@@ -234,6 +242,7 @@ export struct AlignedSettings {
   onBluetoothCarLyrics: (value: boolean) => void = () => {};
   onBluetoothCarLyricsMode: (value: string) => void = () => {};
   onResume: (value: boolean) => void = () => {};
+  onDownloadSyncLyrics: (value: boolean) => void = () => {};
   onStartup: (value: boolean) => void = () => {};
   onGrip: (value: boolean) => void = () => {};
   onAllowLandscapeLocked: (value: boolean) => void = () => {};
@@ -279,6 +288,9 @@ export struct AlignedSettings {
   onAccountVipPriority: (value: boolean) => void = () => {};
   onAccountMergeFavorites: (value: boolean) => void = () => {};
   onAccountMergeRecent: (value: boolean) => void = () => {};
+  onAccountScrobble: (value: boolean) => void = () => {};
+  onAccountMergeDuplicates: (value: boolean) => void = () => {};
+  onAccountPreferredPlatform: (value: string) => void = () => {};
   onAccountSyncOption: (platform: string, key: string, value: boolean) => void = () => {};
   onAccountWebLogin: (platform: string) => void = () => {};
   onAccountCookieLogin: (platform: string) => void = () => {};
@@ -424,15 +436,62 @@ export struct AlignedSettings {
     }
   }
 
+  private entitlementTierForBucket(bucket: string): number {
+    if (bucket === 'lx') return 3;
+    if (bucket === 'hw') {
+      if (!this.huaweiStatus.loggedIn) return 0;
+      const m = this.huaweiStatus.membership;
+      if (!m || !m.isVip || (m.expireMs > 0 && m.expireMs <= Date.now())) return 0;
+      if (m.isSuperDiamond === true || (m.tier ?? 0) >= 3) return 3;
+      if (m.isSvip === true || (m.tier ?? 0) >= 2) return 2;
+      if (m.isVip === true || (m.tier ?? 0) >= 1) return 1;
+      return 0;
+    }
+    const rec: PlatformAccountRecord | null = bucket === 'tx'
+      ? this.accountsStatus.tx
+      : (bucket === 'wy'
+        ? this.accountsStatus.wy
+        : (bucket === 'kg' ? this.accountsStatus.kg : (bucket === 'kw' ? this.accountsStatus.kw : null)));
+    if (!rec || !isAccountEntitledVip(rec)) return 0;
+    if (rec.isSvip) return 2;
+    if (rec.isVip) return 1;
+    return 0;
+  }
+
+  private bucketQualityCurrent(bucket: string): string {
+    const raw = qualityValueForBucket(this.parsedQualityPrefs(), bucket, this.quality);
+    return clampQualityForTier(bucket, raw, this.entitlementTierForBucket(bucket), '128k');
+  }
+
+  private bucketQualityDetail(bucket: string): string {
+    if (bucket === 'lx') return '已导入第三方 LX 音源脚本播放与下载优先档位';
+    const tier = this.entitlementTierForBucket(bucket);
+    if (bucket === 'hw') {
+      if (!this.huaweiStatus.loggedIn) return '此版本未安装华为音乐接入模块';
+      if (tier >= 3) return '超钻会员 · Hi-Res、超高清与空间音频以实际返回为准';
+      if (tier >= 2) return '超级音乐会员 · Hi-Res 以单曲授权为准';
+      if (tier >= 1) return '音乐会员 · 高清 HQ、无损 SQ、Hi-Res 以单曲授权为准';
+      return '普通账号 · 仅可选标准音质';
+    }
+    const rec: PlatformAccountRecord | null = bucket === 'tx'
+      ? this.accountsStatus.tx
+      : (bucket === 'wy'
+        ? this.accountsStatus.wy
+        : (bucket === 'kg' ? this.accountsStatus.kg : (bucket === 'kw' ? this.accountsStatus.kw : null)));
+    if (!rec || !rec.loggedIn) return '未登录官方账号，仅可选基础免费音质';
+    if (tier >= 2) return 'SVIP 会员 · 已解锁全部高阶无损与母带音质（超限时自动适配）';
+    if (tier >= 1) return 'VIP 会员 · 已解锁无损音质（更高母带档位需 SVIP）';
+    return '普通账号 · 仅可选免费音质（高音质需对应平台会员）';
+  }
+
   private qualitySummary(): string {
-    const prefs = this.parsedQualityPrefs();
     const b = this.activeQualityBucket || 'lx';
-    const val = qualityValueForBucket(prefs, b, this.quality);
+    const val = this.bucketQualityCurrent(b);
     return `${qualityBucketLabel(b)} ${qualityShortLabelForBucket(b, val)}`;
   }
 
   private bucketQualityOptions(bucket: string): QualityOptionItem[] {
-    return qualityOptionsForBucket(bucket);
+    return qualityOptionsForBucket(bucket, this.entitlementTierForBucket(bucket));
   }
 
   private bucketQualityLabels(bucket: string): string[] {
@@ -481,6 +540,12 @@ export struct AlignedSettings {
   @Builder private select($$: SettingsSelect) {
     Row({ space: 10 }) {
       this.copy({ title: $$.title, detail: $$.detail })
+      if ($$.onRefresh) {
+        MaterialIcon({
+          icon: $r('app.media.refresh'), label: '刷新' + $$.title + '音质', diameter: 38,
+          action: () => { if ($$.onRefresh) $$.onRefresh(); }
+        })
+      }
       MaterialSelect({ labels: $$.labels, values: $$.values, value: $$.current, label: $$.title, onChange: $$.action })
     }.width('100%').padding({ left: 18, right: 12, top: 12, bottom: 12 })
   }
@@ -532,7 +597,7 @@ export struct AlignedSettings {
       })
       this.link({
         title: '局域网同步',
-        detail: this.lanAutoSync ? '已开启信任圈自动同步 · 手机、平板与电脑双向合并' : '设备信任圈 · 手机、平板与电脑之间双向同步歌单、音源与设置',
+        detail: this.lanAutoSync ? '信任圈自动同步已开启 · 跨设备接续播放' : '设备信任圈 · 跨设备接续播放 · 同步歌单、音源与设置',
         action: () => this.onPanel('sync')
       })
       this.link({
@@ -562,7 +627,7 @@ export struct AlignedSettings {
 
     this.title('关于')
     Column({ space: 1 }) {
-      this.link({ title: 'LxMine', detail: 'LX 音源 · MineRadio 视觉 · 全端统一体验', action: () => {}, label: VERSION_NAME })
+      this.link({ title: 'LxMine', detail: '软件介绍与开发者信息', action: () => this.onPanel('developer'), label: VERSION_NAME })
       if (PRODUCT_NAME.toString() !== 'store') {
         this.link({
           title: '检查更新',
@@ -574,6 +639,24 @@ export struct AlignedSettings {
     }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
   }
 
+  @Builder private developerInfo(title: string, value: string) {
+    Column({ space: 6 }) {
+      Text(title).fontSize(16).fontColor(TEXT).width('100%')
+      Text(value).fontSize(14).lineHeight(22).fontColor(MUTED).width('100%').copyOption(CopyOptions.LocalDevice)
+    }.width('100%').padding(18)
+  }
+
+  @Builder private developerPanel() {
+    Column({ space: 1 }) {
+      this.developerInfo('LxMine', 'LxMine 是一款跨设备音乐播放器，支持 Windows、Android 和 HarmonyOS。你可以在同一个曲库里管理本地音乐，以及来自华为音乐、QQ 音乐、网易云音乐、酷狗音乐和酷我音乐的收藏与歌单。\n\n在几个平台收藏了同一首歌？你可以把重复的收藏合并起来，选择常用的平台播放。录音室版和现场版各有味道，也可以分开保留，随时切换。\n\n听到喜欢的那一句，点一下歌词就能重听。你可以安静地看逐字歌词，也可以打开随音乐变化的 3D 舞台。电脑和手机连在同一局域网时，轻点手机上的接续提示，就能从电脑刚刚播到的地方继续听。')
+      this.developerInfo('开发者', '咩霸01')
+      this.developerInfo('GitHub 项目地址', 'https://github.com/YuriLin1028/LxMine')
+      this.developerInfo('QQ 群', '569560804')
+      this.developerInfo('抖音', '@咩霸01')
+      this.developerInfo('抖音号', 'mieba01')
+    }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
+  }
+
   /** 二级页：播放与音效 */
   @Builder private playbackPanel() {
     this.title('分源音质设置')
@@ -581,21 +664,21 @@ export struct AlignedSettings {
       ForEach(QUALITY_BUCKETS, (bucket: string) => {
         this.select({
           title: qualityBucketLabel(bucket),
-          detail: bucket === 'lx'
-            ? '已导入第三方 LX 音源脚本播放与下载优先档位'
-            : '官方账号播放与下载优先档位（超限自动向下兼容）',
+          detail: this.bucketQualityDetail(bucket),
           labels: this.bucketQualityLabels(bucket),
           values: this.bucketQualityValues(bucket),
-          current: qualityValueForBucket(this.parsedQualityPrefs(), bucket, this.quality),
+          current: this.bucketQualityCurrent(bucket),
+          onRefresh: () => this.onRefreshQuality(bucket),
           action: (v: string) => this.onQualityForBucket(bucket, v),
         })
-      }, (bucket: string) => `${bucket}:${qualityValueForBucket(this.parsedQualityPrefs(), bucket, this.quality)}`)
+      }, (bucket: string) => `${bucket}:${this.entitlementTierForBucket(bucket)}:${this.bucketQualityCurrent(bucket)}:${bucket === 'hw' ? this.hwQualityReset : 0}`)
     }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
 
     this.title('播放选项')
     Column({ space: 1 }) {
       this.select({ title: '播放顺序', detail: '列表循环 / 单曲 / 随机 / 顺序', labels: ['列表循环', '单曲循环', '随机播放', '顺序播放'], values: ['列表循环', '单曲循环', '随机播放', '顺序播放'], current: this.mode, action: this.onMode })
       this.toggle({ title: '启动时继续播放上次内容', detail: '默认关闭，保留上次歌曲和进度，打开软件保持暂停', value: this.resumeOnStartup, action: this.onResume })
+      this.toggle({ title: '下载音乐同步下载歌词', detail: '下载歌曲时自动在同目录保存同名 .lrc 歌词文件（含翻译）', value: this.downloadSyncLyrics, action: this.onDownloadSyncLyrics })
       if (this.isHarmonyPc) {
         Column({ space: 8 }) {
           Row({ space: 10 }) {
@@ -960,11 +1043,22 @@ export struct AlignedSettings {
         }.width('100%').padding({ left: 18, right: 18, top: 10, bottom: 14 })
       }
     }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
+  }
 
-    this.title('灵动岛')
+  @Builder private handoffSettings() {
+    this.title('跨设备接续播放')
     Column({ space: 1 }) {
-      this.toggle({ title: '跨设备接续灵动岛', detail: '同局域网在线的 LxMine 设备处于播放或暂停状态时，在顶部前摄/中央弹出灵动岛，支持一键接续播放或关闭（与鸿蒙系统接续共存）', value: this.lanHandoffEnabled, action: this.onLanHandoffEnabled })
-      if (this.lanHandoffEnabled) {
+      this.toggle({ title: '接续播放提醒', detail: this.isHarmonyPc ? '同局域网在线的 LxMine 设备处于播放或暂停状态时，在顶部前摄/中央弹出灵动岛，支持一键接续播放或关闭（与鸿蒙系统接续共存）' : '同一局域网内有其他设备正在播放或暂停时，提醒我接着听', value: this.lanHandoffEnabled, action: this.onLanHandoffEnabled })
+      if (this.lanHandoffEnabled && !this.isHarmonyPc) {
+        this.select({
+          title: '接续提示方式',
+          detail: this.systemHandoff && this.handoffNoticeBlocked ? '系统通知不可用，已回到应用内模拟岛' :
+            '模拟灵动岛在应用内显示，系统通知可在通知栏直接接续',
+          labels: ['模拟灵动岛', '系统通知'], values: ['simulated', 'system'],
+          current: this.systemHandoff ? 'system' : 'simulated', action: this.onHandoffPresentation
+        })
+      }
+      if (this.lanHandoffEnabled && !this.systemHandoff) {
         Row({ space: 10 }) {
           this.copy({ title: '缩小态实时校准与复原', detail: '开启预览或拖动下方滑块即可实时微调缩小态尺寸与位置' })
           Row({ space: 8 }) {
@@ -1693,6 +1787,8 @@ export struct AlignedSettings {
       this.link({ title: '自组空间声场', detail: this.soundfieldSummary, label: '工作台', action: () => this.onOpenSoundfield() })
     }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
 
+    this.handoffSettings()
+
     // 直接渲染 Text，避免 @Builder 原始值传参导致 trustedDevices.length 变化不刷新。
     Text(`设备信任圈（${this.trustedDevices.length} 台）`)
       .fontSize(14).fontWeight(FontWeight.Medium).fontColor(MUTED)
@@ -1909,6 +2005,26 @@ export struct AlignedSettings {
           value: this.accountsStatus.settings.mergeRecent || this.huaweiStatus.config.mergeRecent,
           action: (v: boolean) => this.onAccountMergeRecent(v)
         })
+        this.toggle({
+          title: '合并多平台同名歌曲',
+          detail: '合并收藏与最近播放时，将多个平台同名同歌手歌曲自动去重合并为 1 条（自动区分 Live、伴奏等版本）',
+          value: this.accountsStatus.settings.mergeDuplicateSongs !== false,
+          action: (v: boolean) => this.onAccountMergeDuplicates(v)
+        })
+        this.select({
+          title: '优先播放平台',
+          detail: '合并同名歌曲选主源与在线播放时优先使用该已登录平台，无版权或不可播时自动切换其他平台',
+          labels: ['自动（按歌曲原平台）', '华为音乐', 'QQ 音乐', '网易云音乐', '酷狗音乐', '酷我音乐'],
+          values: ['', 'hw', 'tx', 'wy', 'kg', 'kw'],
+          current: this.accountsStatus.settings.preferredPlayPlatform ?? '',
+          action: (v: string) => this.onAccountPreferredPlatform(v)
+        })
+        this.toggle({
+          title: '同步听歌时长到原平台',
+          detail: '累计实听满 30 秒，或实听满 15 秒后自然播完，仅向该歌曲所属的已登录平台同步一次（QQ 音乐、网易云音乐）',
+          value: this.accountsStatus.settings.scrobbleEnabled !== false,
+          action: (v: boolean) => this.onAccountScrobble(v)
+        })
       }.width('100%').backgroundColor($r('app.color.card_surface')).borderRadius(20)
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: this.sideInset, right: this.sideInset })
   }
@@ -2030,9 +2146,11 @@ export struct AlignedSettings {
         }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
           .transition(this.subPanelTransition())
-      } else if (this.panel === 'general') {
+      } else if (this.panel === 'general' || this.panel === 'developer') {
         Scroll(this.subScroller) {
-          Column({ space: 2 }) { this.generalPanel() }
+          Column({ space: 2 }) {
+            if (this.panel === 'developer') { this.developerPanel() } else { this.generalPanel() }
+          }
             .width('100%').alignItems(HorizontalAlign.Start).padding({ left: this.sideInset, right: this.sideInset, top: this.contentTop + 12, bottom: 180 })
         }.width('100%').height('100%').align(Alignment.TopStart).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true }).fadingEdge(false)
           .onDidScroll((x: number, y: number, state: ScrollState) => { if (state !== ScrollState.Idle) this.onScroll(this.subScroller.currentOffset().yOffset); })
@@ -2137,7 +2255,11 @@ export struct AccountsPlatformChipsBar {
 
   private badge(item: AccountTileEntry): string {
     if (!item.isVip) return '';
-    if (item.id === 'hw') return 'VIP';
+    if (item.id === 'hw') {
+      const m = this.huaweiStatus.membership;
+      if (m && (m.isSuperDiamond || (m.tier ?? 0) >= 3)) return '超钻';
+      return m && (m.isSvip || (m.tier ?? 0) >= 2) ? 'SVIP' : 'VIP';
+    }
     const rec = this.accountRecordFor(item.id);
     return rec && rec.isSvip ? 'SVIP' : 'VIP';
   }

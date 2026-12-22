@@ -139,7 +139,7 @@ private fun AccountWebLoginSheet(
         when (platform) {
             "wy" -> listOf("https://music.163.com", "https://interface3.music.163.com")
             "tx" -> listOf("https://y.qq.com", "https://u.y.qq.com", "https://c.y.qq.com")
-            "kg" -> listOf("https://www.kugou.com", "https://m.kugou.com", "https://vip.kugou.com")
+            "kg" -> listOf("https://www.kugou.com", "https://m.kugou.com", "https://vip.kugou.com", "https://login.kugou.com", "https://user.kugou.com", "https://kugou.com")
             "kw" -> listOf("https://www.kuwo.cn", "https://m.kuwo.cn", "https://nplserver.kuwo.cn")
             else -> emptyList()
         }
@@ -267,11 +267,44 @@ private fun AccountWebLoginSheet(
                                         settings.domStorageEnabled = true
                                         settings.useWideViewPort = true
                                         settings.loadWithOverviewMode = true
+                                        settings.javaScriptCanOpenWindowsAutomatically = true
+                                        settings.setSupportMultipleWindows(true)
                                         if (platform != "hw") {
                                             settings.userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
                                         }
                                         CookieManager.getInstance().setAcceptCookie(true)
                                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                                        webChromeClient = object : android.webkit.WebChromeClient() {
+                                            override fun onCreateWindow(
+                                                view: WebView?,
+                                                isDialog: Boolean,
+                                                isUserGesture: Boolean,
+                                                resultMsg: android.os.Message?,
+                                            ): Boolean {
+                                                val parentView = view ?: return false
+                                                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                                                val popup = WebView(parentView.context).apply {
+                                                    settings.javaScriptEnabled = true
+                                                    settings.domStorageEnabled = true
+                                                    settings.userAgentString = parentView.settings.userAgentString
+                                                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                                                    webViewClient = object : WebViewClient() {
+                                                        override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
+                                                            val target = req?.url?.toString().orEmpty()
+                                                            if (target.startsWith("http://") || target.startsWith("https://")) {
+                                                                parentView.loadUrl(target)
+                                                                runCatching { v?.destroy() }
+                                                                return true
+                                                            }
+                                                            return true
+                                                        }
+                                                    }
+                                                }
+                                                transport.webView = popup
+                                                resultMsg.sendToTarget()
+                                                return true
+                                            }
+                                        }
                                         webViewClient = object : WebViewClient() {
                                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                                 val u = request?.url?.toString().orEmpty()
@@ -640,9 +673,9 @@ fun AppSheets(vm: AppViewModel) {
                                 val canCal = sfActive && !vm.soundfieldCalibrating
                                 if (sfActive) {
                                     SheetHeaderTextAction(
-                                        label = "自检对齐",
+                                        label = if (vm.soundfieldState.syncState == "checking") "校准中…" else "自检对齐",
                                         color = TEXT,
-                                        enabled = !vm.soundfieldCalibrating,
+                                        enabled = !vm.soundfieldCalibrating && vm.soundfieldState.syncState != "checking",
                                     ) { vm.recheckSoundfieldSync() }
                                 }
                                 SheetHeaderTextAction(

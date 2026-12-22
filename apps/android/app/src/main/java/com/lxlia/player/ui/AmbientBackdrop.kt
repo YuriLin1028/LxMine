@@ -405,10 +405,17 @@ fun AmbientBackdrop(
         } else {
             if (coverUrl.isNotEmpty()) {
                 val context = LocalContext.current
+                val coverData: Any = remember(coverUrl) {
+                    when {
+                        coverUrl.startsWith("file://") -> File(android.net.Uri.parse(coverUrl).path.orEmpty())
+                        coverUrl.startsWith("/") -> File(coverUrl)
+                        else -> coverUrl
+                    }
+                }
                 AsyncImage(
                     model = remember(context, coverUrl) {
                         ImageRequest.Builder(context)
-                            .data(coverUrl)
+                            .data(coverData)
                             .size(96, 96)
                             .transformations(SHARED_COVER_BLUR)
                             .memoryCacheKey("ambient_blur:$coverUrl")
@@ -420,7 +427,7 @@ fun AmbientBackdrop(
                     modifier = Modifier.fillMaxSize().alpha(effOpacity),
                 )
             }
-            Box(Modifier.fillMaxSize().background(if (AppAppearance.light) Color(0x59C8CDD4) else Color(0x9E151619)))
+            Box(Modifier.fillMaxSize().background(if (AppAppearance.light) Color(0x4CC8CDD4) else Color(0x5C101216)))
         }
     }
 }

@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.lxlia.player",
     "vendor": "LxMine",
-    "versionCode": 1401000,
-    "versionName": "1.4.1",
+    "versionCode": 1403000,
+    "versionName": "1.4.3",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

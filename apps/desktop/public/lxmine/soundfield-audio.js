@@ -14,7 +14,11 @@
   // Continuous SPSC ring buffer + fractional linear-interpolation PLL for glitch-free Windows slave PCM
   const SLAVE_RING_FRAMES = 32768; // ~682ms @ 48kHz (power of 2)
   const SLAVE_RING_MASK = SLAVE_RING_FRAMES - 1;
-  const SLAVE_PROC_FRAMES = 512; // ~10.67ms @ 48kHz (tighter latency, zero buzz)
+  const SLAVE_PROC_FRAMES = 1024; // ~21.33ms @ 48kHz (glitch-free on Windows WASAPI/Electron main thread)
+  let lastAppliedMasterDelaySec = -1;
+  let urlCommitGraceUntil = 0;
+  let urlLastSeekAt = 0;
+  let urlSmoothedRate = 1.0;
   let slaveCtx = null;
   let slaveGain = null;
   let slaveProc = null;
@@ -150,7 +154,7 @@
     // Resample any host WASAPI sampleRate (44.1k / 48k / 96k / 192k!) -> exact 48000 Hz stereo Int16LE,
     // packed into exact 640-frame (2 x 320 = 13.33ms) blocks with exact sample-0 captureDelayMs!
     const OUT_SR = DEFAULT_SR;
-    const TX_BLOCK_FRAMES = 640;
+    const TX_BLOCK_FRAMES = 1280; // 4 x 320 = 26.67ms (~37.5 IPCs/sec, half IPC load vs 640)
     const txInt16 = new Int16Array(TX_BLOCK_FRAMES * 2);
     let txFillFrames = 0;
     let rsPhase = 0;
@@ -281,12 +285,18 @@
     const now = masterAttached.ctx.currentTime;
     if (!active || !selfNode) {
       masterLatencyCompMs = 0;
-      masterAttached.delayNode.delayTime.setTargetAtTime(0, now, 0.025);
+      if (lastAppliedMasterDelaySec !== 0) {
+        lastAppliedMasterDelaySec = 0;
+        masterAttached.delayNode.delayTime.setTargetAtTime(0, now, 0.025);
+      }
       applyMatrixToGains(masterAttached, { ll: 1, lr: 0, rl: 0, rr: 1, subLowPass: false }, 1.0, now);
       return;
     }
     const targetDelaySec = clamp((currentLeadMs + masterLatencyCompMs + (Number(selfNode.effectiveDelayMs) || 0)) / 1000, 0, 0.60);
-    masterAttached.delayNode.delayTime.setTargetAtTime(targetDelaySec, now, 0.025);
+    if (lastAppliedMasterDelaySec < 0 || Math.abs(targetDelaySec - lastAppliedMasterDelaySec) >= 0.008) {
+      lastAppliedMasterDelaySec = targetDelaySec;
+      masterAttached.delayNode.delayTime.setTargetAtTime(targetDelaySec, now, 0.035);
+    }
     applyMatrixToGains(masterAttached, selfNode.weights || resolveWeightsLocal(selfNode.role, selfNode.x, selfNode.y), selfNode.gain, now);
   }
 
@@ -295,7 +305,10 @@
     if (masterAttached && isMasterActive && currentMasterNode) {
       const now = masterAttached.ctx.currentTime;
       const targetDelaySec = clamp((currentLeadMs + masterLatencyCompMs + (Number(currentMasterNode.effectiveDelayMs) || 0)) / 1000, 0, 0.60);
-      masterAttached.delayNode.delayTime.setTargetAtTime(targetDelaySec, now, 0.015);
+      if (lastAppliedMasterDelaySec < 0 || Math.abs(targetDelaySec - lastAppliedMasterDelaySec) >= 0.008) {
+        lastAppliedMasterDelaySec = targetDelaySec;
+        masterAttached.delayNode.delayTime.setTargetAtTime(targetDelaySec, now, 0.03);
+      }
     }
   }
 
@@ -372,16 +385,18 @@
         }
 
         let avail = (slaveRingWrite - slaveRingRead) & SLAVE_RING_MASK;
-        const target = clamp(slaveTargetFillFrames > 0 ? slaveTargetFillFrames : 5760, 960, 15360);
+        const target = clamp(slaveTargetFillFrames > 0 ? slaveTargetFillFrames : 5760, 1920, 15360);
         const err = avail - target;
+        let fadeInFromPrev = false;
 
-        if (avail > target + 1440) {
-          // Behind by >30ms: consumer-owned forward catch-up
-          const skip = Math.min(avail - Math.round(target), avail - 640);
+        if (avail > target + 3840) {
+          // Behind by >80ms: consumer-owned forward catch-up with clickless 64-sample crossfade
+          const skip = Math.min(avail - Math.round(target), avail - 1920);
           if (skip > 0) {
             slaveRingRead = (slaveRingRead + skip) & SLAVE_RING_MASK;
             slaveRingReadFrac = 0;
             avail = (slaveRingWrite - slaveRingRead) & SLAVE_RING_MASK;
+            fadeInFromPrev = true;
           }
         } else if (avail < 96) {
           // Underrun: smoothly fade to silence & re-prime cleanly (zero static!)
@@ -396,12 +411,14 @@
           return;
         }
 
-        // Smooth fractional PLL: gentle inside ±5ms, slightly firmer outside ±5ms for fast lock
-        const gainP = Math.abs(err) > 240 ? 0.000022 : 0.000010;
-        const desiredRate = clamp(1.0 + err * gainP, 0.992, 1.008);
-        slavePllRate += (desiredRate - slavePllRate) * 0.16;
+        // Smooth fractional PLL: gentle ±0.6% slew keeps audio silky without pitch wobble
+        const gainP = Math.abs(err) > 480 ? 0.000014 : 0.000006;
+        const desiredRate = clamp(1.0 + err * gainP, 0.994, 1.006);
+        slavePllRate += (desiredRate - slavePllRate) * 0.12;
         const srcSrRatio = DEFAULT_SR / ctxSr;
         const step = slavePllRate * srcSrRatio;
+        const xfadeStartL = slaveLastOutL;
+        const xfadeStartR = slaveLastOutR;
 
         for (let i = startOffset; i < len; i++) {
           const curAvail = (slaveRingWrite - slaveRingRead) & SLAVE_RING_MASK;
@@ -409,8 +426,13 @@
             const idx0 = slaveRingRead;
             const idx1 = (slaveRingRead + 1) & SLAVE_RING_MASK;
             const frac = slaveRingReadFrac;
-            const l = slaveRingL[idx0] + (slaveRingL[idx1] - slaveRingL[idx0]) * frac;
-            const r = slaveRingR[idx0] + (slaveRingR[idx1] - slaveRingR[idx0]) * frac;
+            let l = slaveRingL[idx0] + (slaveRingL[idx1] - slaveRingL[idx0]) * frac;
+            let r = slaveRingR[idx0] + (slaveRingR[idx1] - slaveRingR[idx0]) * frac;
+            if (fadeInFromPrev && (i - startOffset) < 64) {
+              const a = (i - startOffset + 1) / 64;
+              l = xfadeStartL * (1 - a) + l * a;
+              r = xfadeStartR * (1 - a) + r * a;
+            }
             slaveLastOutL = l;
             slaveLastOutR = r;
             outL[i] = l;
@@ -526,13 +548,13 @@
 
     if (!slaveRingPrimed) {
       slaveRingStartMs = Math.max(nowWall, targetWall - Math.max(0, availMs - chunkDurMs));
-      if (availFrames >= frames * 3) {
+      if (availFrames >= Math.max(2880, frames * 4)) {
         slaveRingPrimed = true;
       }
     }
   }
 
-  function handleSlavePcm(pkt) {
+  function handleSlavePcmSingle(pkt) {
     if (!slaveActive || slaveBarrierHold || !pkt || !pkt.pcm) return;
     if ((Number(pkt.flags) & 1) !== 0) return; // Silent probe packets NEVER reach speakers!
     stopSlaveUrlPlayer();
@@ -568,6 +590,17 @@
         }
       }
     }
+  }
+
+  function handleSlavePcm(pkt) {
+    if (!pkt) return;
+    if (Array.isArray(pkt.batch)) {
+      for (let i = 0; i < pkt.batch.length; i++) {
+        handleSlavePcmSingle(pkt.batch[i]);
+      }
+      return;
+    }
+    handleSlavePcmSingle(pkt);
   }
 
   function ensureUrlAudioGraph() {
@@ -611,27 +644,37 @@
       if (!urlAudio.paused) urlAudio.pause();
       return;
     }
+    if (urlAudio.seeking) return;
+    const now = Date.now();
     const myLat = measureOutputLatencyMs(urlCtx);
-    // Steady heartbeats carry Leader's live AVPlayer.currentTime (already in audio-clock space, no extra startup compMs!).
-    // Initial barrier-commit uses maxOutputLatencyMs - myLat to align launch timing across differing OS startup latencies.
     const compMs = urlLastSync.isHeartbeat
       ? 0
       : Math.max(0, (Number(urlLastSync.maxOutputLatencyMs) || (myLat + 18)) - (myLat + 18));
-    const targetWall = Number(urlLastSync.playAtMasterMs || Date.now()) + Number(urlLastSync.clockOffsetMs || 0);
-    const elapsedMs = Date.now() - (targetWall + compMs + (Number(urlLastSync.delayMs) || 0));
+    const targetWall = Number(urlLastSync.playAtMasterMs || now) + Number(urlLastSync.clockOffsetMs || 0);
+    const elapsedMs = now - (targetWall + compMs + (Number(urlLastSync.delayMs) || 0));
     if (elapsedMs < 0) {
       if (!urlAudio.paused) urlAudio.pause();
       return;
     }
     const expectedSec = Math.max(0, (Number(urlLastSync.posMs) || 0) / 1000 + elapsedMs / 1000);
     if (urlAudio.readyState >= 1) {
-      const diff = expectedSec - (urlAudio.currentTime || 0);
-      if (Math.abs(diff) > 0.12) {
-        try { urlAudio.currentTime = expectedSec; } catch (_) {}
-        urlAudio.playbackRate = 1.0;
-      } else if (Math.abs(diff) > 0.010) {
-        urlAudio.playbackRate = clamp(1.0 + diff * 1.45, 0.94, 1.06);
+      if (now >= urlCommitGraceUntil) {
+        const diff = expectedSec - (urlAudio.currentTime || 0);
+        if (Math.abs(diff) > 0.25 && now - urlLastSeekAt >= 2500) {
+          urlLastSeekAt = now;
+          try { urlAudio.currentTime = expectedSec; } catch (_) {}
+          urlSmoothedRate = 1.0;
+          urlAudio.playbackRate = 1.0;
+        } else if (Math.abs(diff) > 0.035) {
+          const desired = clamp(1.0 + diff * 0.14, 0.985, 1.015);
+          urlSmoothedRate += (desired - urlSmoothedRate) * 0.25;
+          urlAudio.playbackRate = urlSmoothedRate;
+        } else {
+          urlSmoothedRate += (1.0 - urlSmoothedRate) * 0.35;
+          urlAudio.playbackRate = Math.abs(urlSmoothedRate - 1.0) < 0.001 ? 1.0 : urlSmoothedRate;
+        }
       } else {
+        urlSmoothedRate = 1.0;
         urlAudio.playbackRate = 1.0;
       }
     }
@@ -779,10 +822,12 @@
       urlCommitTimer = setTimeout(() => {
         urlCommitTimer = null;
         if (!urlAudio || !urlLastSync || !urlLastSync.playing) return;
+        urlCommitGraceUntil = Date.now() + 1500;
+        urlSmoothedRate = 1.0;
         urlAudio.playbackRate = 1.0;
         urlAudio.play().catch(() => {});
         if (!urlSyncTimer) {
-          urlSyncTimer = setInterval(syncUrlNow, 260);
+          urlSyncTimer = setInterval(syncUrlNow, 380);
         }
       }, waitMs);
       return;

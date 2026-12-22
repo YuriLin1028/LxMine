@@ -15,6 +15,14 @@ import kotlinx.coroutines.withContext
 
 // ---- 搜索页、首页融合板块：对应鸿蒙 Index.ets 的搜索与 openFeedSection 逻辑 ----
 
+fun AppViewModel.removeSearchHistory(words: List<String>) {
+    if (words.isEmpty()) return
+    val drop = words.toSet()
+    searchHistory = searchHistory.filter { it !in drop }
+    settings["lxlia_search_history"] = org.json.JSONArray(searchHistory)
+    save()
+}
+
 fun AppViewModel.search(more: Boolean = false) {
     if (more) return
     val query = keyword.trim()

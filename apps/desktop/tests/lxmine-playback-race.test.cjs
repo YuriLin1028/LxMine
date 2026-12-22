@@ -15,7 +15,7 @@ test('late page data preserves player and search overlays and refreshes after cl
   for (const overlay of ['detailOpen', 'searchOpen', 'commentsOpen']) {
     const state = { [overlay]: true }, root = { scrollTop: 420 };
     let renders = 0;
-    const context = vm.createContext({ S: state, $: () => root, renderCurrent() { renders++; root.scrollTop = 0; }, updateHomeCompact() {} });
+    const context = vm.createContext({ S: state, isWindowResizingQuietly: () => false, isSearchVisible: () => !!state.searchOpen, $: () => root, renderCurrent() { renders++; root.scrollTop = 0; }, updateHomeCompact() {} });
     vm.runInContext(topLevelFunction('deferPageRefresh') + topLevelFunction('flushPageRefresh'), context);
     for (const name of ['renderHome', 'renderMore', 'renderLibrary', 'renderPlaylist', 'renderSettings', 'renderLyricsSettings', 'renderSources', 'renderDownloads', 'renderLocal']) {
       vm.runInContext(topLevelFunction(name), context);
@@ -33,12 +33,17 @@ function fixture() {
   const state = { resolveToken: 0, mode: '列表循环', queue: [], queueIndex: -1 };
   const pending = new Map(), played = [], errors = [];
   const audio = {
-    src: 'old', paused: false,
+    src: 'old', paused: false, readyState: 1, removeAttribute(key) { delete this[key]; },
     pause() { this.paused = true; },
     async play() { played.push(this.src); this.paused = false; },
   };
   const noop = () => {};
   const actions = vm.runInNewContext(code + '\n;({playSong,togglePlayback,nextSong})', {
+    window: {}, clearTimeout, externalCallResumeTimer: 0, upNextKeys: [],
+    friendlyPlayError: vm.runInNewContext('(' + topLevelFunction('friendlyPlayError').trim() + ')'),
+    clearAudioStallWatchdog: noop, cancelPlayPauseFade: noop, syncShuffleForQueue: noop,
+    pushLanHandoffPlayback: noop, classifyStreamDurationMismatch: () => 'ok',
+    resumeWithFade: () => audio.play(),
     S: state, audio, identity: song => song.id, durationOf: () => 1000,
     resolveWithFallback: song => new Promise(resolve => pending.set(song.id, resolve)),
     setStageSong: noop, updateDock: noop, renderDetailLyrics: noop, pushDesktopLyrics: noop, syncWallpaperUi: noop,
@@ -60,7 +65,8 @@ test('latest resolved track owns playback when URL responses arrive out of order
 
 test('pause while resolving cancels autoplay without discarding the new track', async () => {
   const f = fixture(); const request = f.playSong({ id: 'a' });
-  f.state.playRequested = false; f.audio.pause();
+  f.togglePlayback();
+  assert.equal(f.state.playRequested, false);
   f.pending.get('a')('https://a.test/a'); await request;
   assert.deepEqual(f.played, []); assert.equal(f.audio.src, 'https://a.test/a');
 });
@@ -70,4 +76,17 @@ test('manual next advances in single-repeat mode and keeps autoplay requested', 
   f.state.mode = '单曲循环'; f.state.queue = [{ id: 'a' }, { id: 'b' }]; f.state.queueIndex = 0;
   f.nextSong(1);
   assert.equal(f.state.current.id, 'b'); assert.equal(f.state.playRequested, true);
+});
+
+test('an unavailable local track stops cleanly with a Chinese playback message', async () => {
+  const f = fixture();
+  const task = f.playSong({ id: 'missing', source: 'local' });
+  f.pending.get('missing')(Promise.reject(new Error('ECONNRESET')));
+  await task;
+  assert.equal(f.state.resolving, false);
+  assert.equal(f.state.playing, false);
+  assert.deepEqual(f.played, []);
+  assert.equal(f.errors.length, 1);
+  assert.match(f.errors[0], /音源/);
+  assert.doesNotMatch(f.errors[0], /ECONNRESET/);
 });

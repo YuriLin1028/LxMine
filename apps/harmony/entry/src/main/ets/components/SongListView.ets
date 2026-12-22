@@ -5,7 +5,9 @@ import { SongRow } from './SongRow';
 
 @Component
 export struct SongListView {
-  @Prop @Watch('songsChanged') songs: Song[] = [];
+  songs: Song[] = [];
+  getSongs: (() => Song[]) | null = null;
+  @Prop @Watch('songsChanged') listKey: string = '';
   @Prop @Watch('metaChanged') selectedKey: string = '';
   @Prop likedSignature: string = '';
   @Prop wide: boolean = false;
@@ -28,17 +30,23 @@ export struct SongListView {
   onSwitchPlatform: (song: Song) => void = () => {};
   onScroll: (offset: number) => void = () => {};
   private source: ArrayDataSource<Song> = new ArrayDataSource<Song>([], (song: Song) => `${songKey(song)}|${song.coverUrl ?? ''}`);
+  private currentSongs: Song[] = [];
   private prevSelectedKey: string = '';
 
   aboutToAppear(): void { this.prevSelectedKey = this.selectedKey; this.songsChanged(); }
-  private songsChanged(): void { this.source.reset(this.songs); }
+  private songsChanged(): void {
+    const next = this.getSongs ? this.getSongs() : this.songs;
+    this.currentSongs = next;
+    this.source.reset(next);
+  }
   private metaChanged(): void {
     const prev = this.prevSelectedKey;
     const next = this.selectedKey;
     this.prevSelectedKey = next;
     if (prev === next) return;
-    for (let i = 0; i < this.songs.length; i += 1) {
-      const k = songKey(this.songs[i]);
+    const list = this.currentSongs;
+    for (let i = 0; i < list.length; i += 1) {
+      const k = songKey(list[i]);
       if (k === prev || k === next) this.source.notifyChange(i);
     }
   }
@@ -57,7 +65,7 @@ export struct SongListView {
             liked: this.likedSong(song), showRemove: this.showRemove, removeLabel: this.removeLabel,
             showSwitchPlatform: this.showSwitchPlatform,
             showPlayNext: this.showPlayNext && !(this.hidePlayNextOnActive && songKey(song) === this.selectedKey),
-            onPlay: () => this.onPlay(song, this.songs),
+            onPlay: () => this.onPlay(song, this.currentSongs),
             onPlayNext: () => this.onPlayNext(song),
             onLike: () => this.onLike(song), onMore: () => this.onMore(song),
             onDownload: () => this.onDownload(song), onRemove: () => this.onRemove(song),

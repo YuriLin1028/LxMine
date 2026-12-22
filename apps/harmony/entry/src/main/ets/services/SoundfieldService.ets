@@ -1,4 +1,4 @@
-import { socket } from '@kit.NetworkKit';
+import { socket, http } from '@kit.NetworkKit';
 import { audio } from '@kit.AudioKit';
 import { media } from '@kit.MediaKit';
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
@@ -147,6 +147,27 @@ export interface SoundfieldNodePatch {
   dragging?: boolean;
 }
 
+export interface SoundfieldLyricWordItem {
+  text: string;
+  timeMs: number;
+  durationMs: number;
+}
+
+export interface SoundfieldLyricItem {
+  timeMs: number;
+  text: string;
+  words?: SoundfieldLyricWordItem[];
+}
+
+export interface SoundfieldLyricsBundle {
+  ok?: boolean;
+  sid?: string;
+  songKey: string;
+  lines: SoundfieldLyricItem[];
+  translation: SoundfieldLyricItem[];
+  romaji: SoundfieldLyricItem[];
+}
+
 export interface SoundfieldPlaybackMeta {
   playing: boolean;
   song: Song | null;
@@ -156,6 +177,7 @@ export interface SoundfieldPlaybackMeta {
   lyricTrans: string;
   audioUrl: string;
   fromBarrier?: boolean;
+  lyricsBundle?: SoundfieldLyricsBundle | null;
 }
 
 interface ClockSample {
@@ -226,6 +248,7 @@ interface SlaveSessionInternal {
   masterName: string;
   masterPlatform: string;
   masterAddr: string;
+  masterHttpPort: number;
   role: string;
   x: number;
   y: number;
@@ -255,6 +278,7 @@ interface PendingInviteInternal {
   masterName: string;
   masterPlatform: string;
   masterAddr: string;
+  httpPort: number;
   role: string;
   x: number;
   y: number;
@@ -349,6 +373,7 @@ interface CtrlMessage {
   masterId?: string;
   masterName?: string;
   masterPlatform?: string;
+  httpPort?: number;
   trustToken?: string;
   slaveId?: string;
   slaveName?: string;
@@ -433,6 +458,7 @@ export function emptySoundfieldSnapshot(): SoundfieldSnapshot {
 
 function canonicalSourceCode(raw: string | undefined): string {
   const s = (raw || '').trim().toLowerCase();
+  if (s === 'hw' || s === 'huawei') return 'hw';
   if (s === 'wy' || s === 'netease') return 'wy';
   if (s === 'tx' || s === 'qq') return 'tx';
   if (s === 'kw' || s === 'kuwo') return 'kw';
@@ -588,6 +614,11 @@ export class SoundfieldService {
     audioUrl: '',
   };
   private metaPosAtMasterMs: number = 0;
+  private httpPortFn: () => number = () => 0;
+  private leaderLyricsJson: string = '';
+  private leaderLyricsSongKey: string = '';
+  private barrierGraceUntil: number = 0;
+  private lightAlignTimer: number = -1;
 
   private tickTimer: number = -1;
   private tickCount: number = 0;
@@ -639,6 +670,43 @@ export class SoundfieldService {
   private urlPendingTargetPosMs: number = 0;
   private urlPendingBarrierSent: boolean = false;
   private urlSeekOverheadMs: number = 55;
+
+  setHttpPortProvider(fn: () => number): void {
+    this.httpPortFn = fn;
+  }
+
+  getLeaderLyricsJson(): string {
+    if (this.mode !== 'master' || !this.leaderLyricsJson) {
+      return '{"ok":false,"lines":[],"translation":[],"romaji":[]}';
+    }
+    return this.leaderLyricsJson;
+  }
+
+  async fetchLeaderLyrics(): Promise<SoundfieldLyricsBundle | null> {
+    const sl = this.slaveSession;
+    if (this.mode !== 'slave' || !sl || !sl.masterAddr) return null;
+    const online = this.devicesFn().find((d: LanDevice) => d.id === sl.masterId);
+    const port = sl.masterHttpPort > 0 ? sl.masterHttpPort : (online?.port ?? 0);
+    if (port <= 0) return null;
+    const client = http.createHttp();
+    try {
+      const resp = await client.request(
+        `http://${sl.masterAddr}:${port}/soundfield/lyrics?sid=${encodeURIComponent(sl.sid)}`,
+        {
+          method: http.RequestMethod.GET,
+          connectTimeout: 1800,
+          readTimeout: 2200,
+        }
+      );
+      if (resp.responseCode !== 200 || typeof resp.result !== 'string' || !resp.result) return null;
+      const parsed = JSON.parse(resp.result) as SoundfieldLyricsBundle;
+      return parsed && parsed.ok && Array.isArray(parsed.lines) ? parsed : null;
+    } catch (_) {
+      return null;
+    } finally {
+      try { client.destroy(); } catch (_) {}
+    }
+  }
 
   initialize(
     context: common.UIAbilityContext,
@@ -1013,6 +1081,7 @@ export class SoundfieldService {
       masterId: this.deviceIdFn(),
       masterName: this.deviceNameFn(),
       masterPlatform: 'harmony',
+      httpPort: this.httpPortFn(),
       trustToken: this.trustTokenFn(rec.id),
       reconnect: Boolean(isReconnect || rec.wasConnected),
       role: rec.role,
@@ -1224,12 +1293,64 @@ export class SoundfieldService {
     this.emitState(true);
   }
 
-  private scheduleDebouncedBarrier(reason: string, delayMs: number = 300): void {
+  triggerLightAlign(reason: string = 'manual'): void {
+    if (this.mode === 'slave') {
+      this.sendPeerCmd({ action: 'recheck', reason });
+      return;
+    }
+    if (this.mode === 'idle' && this.lastJoinedSession) {
+      this.sendRejoinProbe(true);
+      return;
+    }
+    if (this.mode !== 'master' || this.activeBarrier !== null) return;
+    const connected: SlaveRecord[] = [];
+    this.slaves.forEach((s: SlaveRecord) => {
+      const online = this.devicesFn().find((d: LanDevice) => d.id === s.id);
+      if (online && online.address) s.address = online.address;
+      if (s.status === 'connected' && s.address) connected.push(s);
+    });
+    if (!connected.length) {
+      this.syncState = this.slaves.size > 0 ? 'checking' : 'idle';
+      this.syncText = this.slaves.size > 0 ? '正在自动重连设备…' : '';
+      this.emitState(true);
+      return;
+    }
+    if (this.lightAlignTimer >= 0) {
+      clearTimeout(this.lightAlignTimer);
+      this.lightAlignTimer = -1;
+    }
+    this.syncState = 'checking';
+    this.syncText = `无感校准延迟中 (${connected.length + 1} 台设备)…`;
+    this.broadcastStateToAllSlaves();
+    this.emitState(true);
+    for (const s of connected) {
+      this.sendPingBurst(s, 8, 36, 1);
+    }
+    this.lightAlignTimer = setTimeout(() => {
+      this.lightAlignTimer = -1;
+      if (this.mode !== 'master' || this.activeBarrier !== null) return;
+      let aliveCnt = 0;
+      let rttSum = 0;
+      this.slaves.forEach((s: SlaveRecord) => {
+        if (s.status === 'connected') {
+          aliveCnt += 1;
+          rttSum += s.rttMs;
+        }
+      });
+      const avgRtt = aliveCnt > 0 ? Math.round((rttSum / aliveCnt) * 10) / 10 : 0;
+      this.syncState = 'synced';
+      this.syncText = `平滑对齐完成 · ${aliveCnt + 1} 台在线${avgRtt > 0 ? ` (RTT ${avgRtt}ms)` : ''}`;
+      this.broadcastStateToAllSlaves();
+      this.emitState(true);
+    }, 460);
+  }
+
+  private scheduleDebouncedBarrier(reason: string, delayMs: number = 280): void {
     if (this.dragDebounceTimer >= 0) clearTimeout(this.dragDebounceTimer);
     this.dragDebounceTimer = setTimeout(() => {
       this.dragDebounceTimer = -1;
-      if (this.mode === 'master' && this.slaves.size > 0) {
-        this.triggerSyncBarrier(reason);
+      if (this.mode === 'master' && this.slaves.size > 0 && this.activeBarrier === null) {
+        this.triggerLightAlign(reason);
       }
     }, delayMs);
   }
@@ -1265,6 +1386,7 @@ export class SoundfieldService {
 
     this.syncState = 'synced';
     this.syncText = `${allAudioOk ? '音质与延迟自检通过' : '延迟自检完成'} · ${connected.length + 1} 台已对齐${avgRtt > 0 ? ` (RTT ${avgRtt}ms)` : ''}`;
+    this.barrierGraceUntil = Date.now() + 2800;
     this.meta.posMs = b.targetPosMs;
     this.metaPosAtMasterMs = startAtMasterMs;
 
@@ -1330,6 +1452,21 @@ export class SoundfieldService {
       audioUrl: next.audioUrl,
     };
     this.metaPosAtMasterMs = now;
+    if (next.lyricsBundle && next.lyricsBundle.lines.length > 0) {
+      this.leaderLyricsSongKey = next.lyricsBundle.songKey || nextSongKey;
+      const wrapped: SoundfieldLyricsBundle = {
+        ok: true,
+        sid: this.sessionId,
+        songKey: this.leaderLyricsSongKey,
+        lines: next.lyricsBundle.lines,
+        translation: next.lyricsBundle.translation,
+        romaji: next.lyricsBundle.romaji,
+      };
+      this.leaderLyricsJson = JSON.stringify(wrapped);
+    } else if (nextSongKey && nextSongKey !== this.leaderLyricsSongKey) {
+      this.leaderLyricsSongKey = nextSongKey;
+      this.leaderLyricsJson = '';
+    }
 
     if (this.mode !== 'master') return;
     if (changed || forcePush) {
@@ -1337,9 +1474,10 @@ export class SoundfieldService {
     }
 
     if (this.slaves.size > 0 && !next.fromBarrier && this.activeBarrier === null) {
+      const inGrace = now < this.barrierGraceUntil;
       const elapsed = prevPlaying ? Math.max(0, now - prevAt) : 0;
-      const seekJumped = prevPlaying && next.playing && Math.abs(next.posMs - (prevPos + elapsed)) > 1200;
-      const startedPlaying = !prevPlaying && next.playing;
+      const seekJumped = !inGrace && prevPlaying && next.playing && Math.abs(next.posMs - (prevPos + elapsed)) > 1800;
+      const startedPlaying = !inGrace && !prevPlaying && next.playing;
       const trackReady = (nextSongKey !== prevSongKey || urlChanged) && next.audioUrl.length > 0 && next.playing;
       if (trackReady) {
         this.triggerSyncBarrier('track', true, next.posMs);
@@ -1559,7 +1697,7 @@ export class SoundfieldService {
     }
     this.broadcastStateToAllSlaves();
     if (this.mode === 'master' && this.slaves.size > 0) {
-      this.triggerSyncBarrier('mode');
+      this.triggerLightAlign('mode');
     } else {
       this.emitState(true);
     }
@@ -1736,6 +1874,7 @@ export class SoundfieldService {
       masterName: inv.masterName,
       masterPlatform: inv.masterPlatform,
       masterAddr: inv.masterAddr,
+      masterHttpPort: inv.httpPort,
       role: inv.role,
       x: inv.x,
       y: inv.y,
@@ -1820,6 +1959,7 @@ export class SoundfieldService {
       masterId: this.deviceIdFn(),
       masterName: this.deviceNameFn(),
       masterPlatform: 'harmony',
+      httpPort: this.httpPortFn(),
       modeKind: 'url',
       syncState: this.syncState,
       syncText: this.syncText,
@@ -2001,7 +2141,7 @@ export class SoundfieldService {
     } else if (action === 'chime' && msg.targetId) {
       this.triggerChime(msg.targetId, msg.kind || 'locate', msg.leadMs ?? 160);
     } else if (action === 'recheck') {
-      this.triggerSyncBarrier(msg.reason || 'manual');
+      this.triggerLightAlign(msg.reason || 'manual');
     } else if (action === 'playback') {
       this.onRemoteCmdCb?.('playback', msg.op || 'toggle', msg.posMs ?? 0, null);
     } else if (action === 'play-song') {
@@ -2143,6 +2283,7 @@ export class SoundfieldService {
         masterName: msg.masterName || 'LxMine 设备',
         masterPlatform: msg.masterPlatform || 'unknown',
         masterAddr: remoteAddr,
+        httpPort: msg.httpPort ?? 0,
         role: (msg.role && SOUNDFIELD_ROLES.includes(msg.role)) ? msg.role : 'auto',
         x: msg.x ?? 0,
         y: msg.y ?? 0,
@@ -2186,8 +2327,8 @@ export class SoundfieldService {
         s.outputLatencyMs = clampNum(msg.baseLatencyMs, 15, 240);
       }
       this.broadcastStateToAllSlaves();
-      if (!wasAlreadyConnected || this.activeBarrier === null) {
-        this.triggerSyncBarrier(wasAlreadyConnected ? 'reconnect' : 'topology');
+      if (!wasAlreadyConnected) {
+        this.triggerSyncBarrier('topology');
       }
       return;
     }
@@ -2334,6 +2475,7 @@ export class SoundfieldService {
       const sl = this.slaveSession;
       sl.lastMasterAt = now;
       if (msg.playing !== undefined) sl.playing = Boolean(msg.playing);
+      if (msg.httpPort !== undefined && msg.httpPort > 0) sl.masterHttpPort = msg.httpPort;
       if (msg.role && SOUNDFIELD_ROLES.includes(msg.role)) sl.role = msg.role;
       if (msg.x !== undefined) sl.x = msg.x;
       if (msg.y !== undefined) sl.y = msg.y;
@@ -2859,8 +3001,8 @@ export class SoundfieldService {
     const now = Date.now();
     const expectedMs = Math.max(0, Math.round(this.urlLastPosMs + elapsed));
     const diff = expectedMs - (av.currentTime || 0);
-    // Avoid 350ms seek-stutter loops: give 1.4s post-commit settle & >= 2.4s cooldown between seeks
-    if (now >= this.urlCommitGraceUntil && (now - this.urlLastSeekAt) >= 2400 && Math.abs(diff) > 115) {
+    // Avoid seek-stutter loops: give 1.5s post-commit settle & >= 2.5s cooldown & 220ms tolerance
+    if (now >= this.urlCommitGraceUntil && (now - this.urlLastSeekAt) >= 2500 && Math.abs(diff) > 220) {
       this.urlLastSeekAt = now;
       try { av.seek(Math.max(0, expectedMs + this.urlSeekOverheadMs), media.SeekMode.SEEK_CLOSEST); } catch (_) {}
     }

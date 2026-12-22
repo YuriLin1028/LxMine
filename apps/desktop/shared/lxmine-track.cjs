@@ -24,8 +24,23 @@ function toMineTrack(raw, source = sourceOf(raw)) {
 }
 
 function qualityOf(value) {
-  return ({ standard: '128k', exhigh: '320k', lossless: 'flac', hires: 'flac24bit', jymaster: 'flac24bit' })[value]
-    || (['128k', '320k', 'flac', 'flac24bit'].includes(value) ? value : '128k');
+  const v = String(value || '').trim().toLowerCase();
+  const mapped = {
+    standard: '128k',
+    exhigh: '320k',
+    hq: '320k',
+    lossless: 'flac',
+    spatial: 'flac',
+    hires: 'flac24bit',
+    jymaster: 'flac24bit',
+    sky: 'flac24bit',
+    jyeffect: 'flac24bit',
+    master: 'flac24bit',
+    ultrahd: 'flac24bit',
+    uhd: 'flac24bit',
+  }[v];
+  if (mapped) return mapped;
+  return ['128k', '320k', 'flac', 'flac24bit'].includes(v) ? v : '128k';
 }
 
 function toLxRequest(song, quality) {
@@ -38,7 +53,13 @@ function toLxRequest(song, quality) {
     singer: song.singer || song.artist || '', albumName: song.albumName || song.album || '',
     interval: Math.round(Number(song.durationMs || song.dt || 0) / 1000) };
   if (source === 'kg') {
-    const hashes = { '128k': song.hash || song.id, '320k': song.hqHash, flac: song.sqHash, ...(song.hashes || {}) };
+    const hashes = {
+      '128k': song.hash || song.id,
+      '320k': song.hqHash || '',
+      flac: song.sqHash || '',
+      flac24bit: song.resHash || '',
+      ...(song.hashes || {}),
+    };
     musicInfo._types = { ...(song._types || {}) };
     for (const [key, hash] of Object.entries(hashes)) if (hash) musicInfo._types[key] = { ...(musicInfo._types[key] || {}), hash };
     musicInfo.hash = musicInfo._types[type]?.hash || musicInfo.hash || song.id;

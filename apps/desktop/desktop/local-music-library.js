@@ -641,6 +641,22 @@ class LocalMusicLibrary {
     return pending;
   }
 
+  clearAll() {
+    const operation = async () => {
+      const removed = Array.from(this.records.values());
+      const nextRecords = new Map();
+      const nextOrder = [];
+      await this.persistSnapshot(nextOrder, nextRecords);
+      this.records = nextRecords;
+      this.order = nextOrder;
+      for (const record of removed) safeUnlink(record.coverPath);
+      return this.listTracksSync();
+    };
+    const pending = this.mutation.then(operation, operation);
+    this.mutation = pending.catch(() => {});
+    return pending;
+  }
+
   recordForRequest(requestUrl) {
     try {
       const url = new URL(requestUrl);

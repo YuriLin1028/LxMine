@@ -605,7 +605,8 @@
       const line = b[Math.floor((i * b.length) / checkCount)];
       if (setA.has(line) || a.some(ref => ref.includes(line) || line.includes(ref))) hits += 1;
     }
-    return hits >= Math.max(2, Math.ceil(checkCount * 0.5));
+    const requiredHits = Math.min(checkCount, Math.max(2, Math.ceil(checkCount * 0.5)));
+    return hits >= requiredHits;
   }
 
   async function fetchKugouLyricBySearch(song, io, includeHash) {
@@ -641,11 +642,12 @@
         continue;
       }
 
-      if (origArtists.length && candArtists.length && !hasArtistOverlapLocal(origArtists, candArtists)) {
-        continue;
+      if (origArtists.length) {
+        if (!candArtists.length && !(includeHash && validHash)) continue;
+        if (candArtists.length && !hasArtistOverlapLocal(origArtists, candArtists)) continue;
       }
 
-      if (origDur > 0 && candDur > 0 && Math.abs(origDur - candDur) > 12000) {
+      if (origDur > 0 && candDur > 0 && Math.abs(origDur - candDur) > 10000) {
         continue;
       }
 
@@ -807,6 +809,24 @@
     return assets;
   }
 
+  function looksLikePureRomajiTrack(mainLrc, auxLrc) {
+    const mainRows = extractNormalizedLyricBodies(mainLrc);
+    const auxRows = extractNormalizedLyricBodies(auxLrc);
+    if (mainRows.length < 3 || auxRows.length < 3) return false;
+    const mainHasJpKr = mainRows.some(r => /[\u3040-\u30ff\uac00-\ud7af]/.test(r));
+    if (!mainHasJpKr) return false;
+    const auxHasCjk = auxRows.some(r => /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(r));
+    if (auxHasCjk) return false;
+    const latinCount = auxRows.filter(r => /[a-z]{3,}/i.test(r)).length;
+    return latinCount >= Math.ceil(auxRows.length * 0.7);
+  }
+  function normalizeAuxTracks(assets) {
+    if (!assets || !hasLyrics(assets.lyric)) return;
+    if (hasLyrics(assets.tlyric) && !hasLyrics(assets.romalrc) && looksLikePureRomajiTrack(assets.lyric, assets.tlyric)) {
+      assets.romalrc = assets.tlyric;
+      assets.tlyric = '';
+    }
+  }
   function applyFallback(assets, fallback, adoptPaired) {
     if (!assets.coverUrl && fallback.coverUrl) assets.coverUrl = cover(fallback.coverUrl);
     if (!hasLyrics(assets.lyric) && !assets.instrumental) {
@@ -815,6 +835,7 @@
         assets.tlyric = fallback.tlyric || assets.tlyric;
         assets.romalrc = fallback.romalrc || assets.romalrc;
         if (fallback.instrumental) assets.instrumental = true;
+        normalizeAuxTracks(assets);
       } else if (fallback.instrumental) {
         assets.instrumental = true;
         assets.lyric = INSTRUMENTAL_LRC;
@@ -825,15 +846,18 @@
     const gainedRoma = !hasLyrics(assets.romalrc) && hasLyrics(fallback.romalrc);
     const gainedWords = !hasWordTiming(assets.lyric) && hasWordTiming(fallback.lyric);
     if (gainedTrans || gainedRoma || gainedWords) {
-      const refLrc = hasLyrics(fallback.lyric) ? fallback.lyric : (fallback.tlyric || fallback.romalrc);
+      const hasFallbackMain = hasLyrics(fallback.lyric);
+      const refLrc = hasFallbackMain ? fallback.lyric : (fallback.tlyric || fallback.romalrc);
       if (!lyricsTimelineCompatible(assets.lyric, refLrc)) return;
-      if (gainedWords && lyricsContentMatches(assets.lyric, fallback.lyric)) {
+      if (hasFallbackMain && !lyricsContentMatches(assets.lyric, fallback.lyric)) return;
+      if (gainedWords && hasFallbackMain) {
         assets.lyric = fallback.lyric;
-      } else if (adoptPaired && !assets.exactIdMatch && hasLyrics(fallback.lyric) && lyricsContentMatches(assets.lyric, fallback.lyric) && !hasLyrics(assets.tlyric) && !hasLyrics(assets.romalrc)) {
+      } else if (adoptPaired && !assets.exactIdMatch && hasFallbackMain && !hasLyrics(assets.tlyric) && !hasLyrics(assets.romalrc)) {
         assets.lyric = fallback.lyric;
       }
       if (gainedTrans) assets.tlyric = fallback.tlyric;
       if (gainedRoma) assets.romalrc = fallback.romalrc;
+      normalizeAuxTracks(assets);
     }
   }
 
@@ -1017,6 +1041,7 @@
           if (pic) assets.coverUrl = pic;
         } catch (_) {}
       }
+      normalizeAuxTracks(assets);
       const out = {
         coverUrl: assets.coverUrl || '',
         lyric: assets.lyric || '',

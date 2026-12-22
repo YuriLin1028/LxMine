@@ -20,6 +20,7 @@ interface NormalizedLensRect {
 @Component
 export struct HandoffIsland {
   @Prop @Watch('onPeersChanged') peers: LanDevice[] = [];
+  @Prop openForSelection: boolean = false;
   @Prop @Watch('onFoldSignal') foldSignal: string = '';
   @Prop viewportWidth: number = 390;
   @Prop statusInset: number = 28;
@@ -206,10 +207,12 @@ export struct HandoffIsland {
             if (!this.activePeers.length || this.closing || this.stage !== 0) return;
             this.isFolding = false;
             this.stage = 1;
+            if (this.openForSelection) this.expand();
           }, 28);
         } else {
           this.isFolding = false;
           this.stage = 1;
+          if (this.openForSelection) this.expand();
         }
       }
     } else if (!this.closing && (this.stage !== 0 || this.activePeers.length > 0)) {

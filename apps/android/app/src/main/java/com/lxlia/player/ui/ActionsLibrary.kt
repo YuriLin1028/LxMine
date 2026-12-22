@@ -211,7 +211,12 @@ fun AppViewModel.removeSongFromPlaylist(playlistId: String, song: Song) {
     val current = playlists.firstOrNull { it.id == playlistId && it.kind == "lx" } ?: return
     val updated = playlistWithSong(current, song, remove = true)
     playlists = playlists.map { if (it.id == updated.id) updated else it }
-    if (openedPlaylist?.id == updated.id) openedPlaylist = updated
+    if (openedPlaylist?.id == updated.id) {
+        openedPlaylist = if (updated.isFavorite && isMergedPlatformFavorites()) {
+            val merged = displayFavoriteSongs()
+            updated.copy(songs = merged, songIds = merged.map { it.key })
+        } else updated
+    }
     save()
     scheduleAutoPlaylistSync()
     syncCloudPlaylistSongIfNeeded(current.id, song, add = false)
@@ -457,6 +462,26 @@ fun AppViewModel.closeDownloads() {
 fun AppViewModel.setResumeOnStartup(value: Boolean) {
     resumeOnStartup = value
     save()
+}
+
+fun AppViewModel.setDownloadSyncLyrics(value: Boolean) {
+    downloadSyncLyrics = value
+    downloads.syncLyricsEnabled = value
+    save()
+}
+
+fun AppViewModel.removeLocalSong(song: Song) {
+    val removed = localMusic.removeSongs(listOf(song.key))
+    if (removed > 0) {
+        notify("已从本地音乐移除「${song.name}」", 1600)
+    }
+}
+
+fun AppViewModel.clearLocalMusic() {
+    val removed = localMusic.clear()
+    if (removed > 0) {
+        notify("已清空本地音乐列表（共 $removed 首）", 1800)
+    }
 }
 
 fun AppViewModel.setMixWithOthers(value: Boolean) {

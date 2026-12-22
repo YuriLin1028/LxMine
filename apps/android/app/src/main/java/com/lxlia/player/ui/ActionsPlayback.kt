@@ -2,8 +2,12 @@ package com.lxlia.player.ui
 
 import androidx.lifecycle.viewModelScope
 import com.lxlia.player.audio.PlaybackController
+import com.lxlia.player.audio.HuaweiSpatialOutput
 import com.lxlia.player.lx.EMPTY_COVER_COLORS
 import com.lxlia.player.lx.LyricParser
+import com.lxlia.player.lx.HuaweiMusicService
+import com.lxlia.player.lx.PlatformAccountsService
+import com.lxlia.player.model.QualityCatalog
 import com.lxlia.player.model.LyricLine
 import com.lxlia.player.model.MusicPlaylist
 import com.lxlia.player.model.Song
@@ -77,7 +81,8 @@ fun AppViewModel.playSong(
     }
     playingFromSearch = resolvedFromSearch
     var targetSong = song
-    var local = localMusic.pathFor(targetSong).ifEmpty { downloads.offline(targetSong) }
+    val bypassOffline = preferredBucket.isNotEmpty() && targetSong.source != "local"
+    var local = if (bypassOffline) "" else localMusic.pathFor(targetSong).ifEmpty { downloads.offline(targetSong) }
     if (local.isEmpty() && targetSong.source == "local") {
         val targetName = targetSong.name.trim().lowercase()
         val targetSinger = targetSong.singer.trim().lowercase()
@@ -100,29 +105,42 @@ fun AppViewModel.playSong(
         tab = "设置"
         return
     }
+    val sameSongQualitySwitch = preferredBucket.isNotEmpty() && selected?.key == targetSong.key
     selected = targetSong
-    coverColors = EMPTY_COVER_COLORS
+    if (!sameSongQualitySwitch) {
+        coverColors = EMPTY_COVER_COLORS
+    }
     autoMixPreloadToken++
     autoMixPreloadInFlight = false
     autoMixPreloadAttempts = 0
     autoMixPreloadKey = ""
     autoMixTriggeredKey = ""
+    autoMixPreloadedSourceId = ""
+    autoMixPreloadedSourceName = ""
+    autoMixPreloadedQuality = ""
     currentAutoMixPlan = null
     queue = playList
     positionMs = startMs.coerceAtLeast(0)
     livePositionMs = positionMs
     duration = targetSong.durationMs
-    resetLyricsForSong(targetSong.key)
+    if (!sameSongQualitySwitch) {
+        resetLyricsForSong(targetSong.key)
+    }
     resolving = true
     error = ""
     playbackUrl = ""
     if (preferredBucket.isEmpty()) {
         currentResolvedSourceId = ""
         currentResolvedSourceName = ""
+        currentActualQuality = ""
+        pendingQualitySwitchKey = ""
+        pendingQualitySwitchTarget = ""
     }
-    updateSmartStage(false)
-    loadCoverColors(targetSong)
-    loadLyricsFor(targetSong)
+    if (!sameSongQualitySwitch) {
+        updateSmartStage(false)
+        loadCoverColors(targetSong)
+        loadLyricsFor(targetSong)
+    }
     refreshAutoMixPlan()
     PlaybackController.playFromList(playList, index, startMs, autoPlay, preferredBucket = preferredBucket)
 }
@@ -232,33 +250,114 @@ fun AppViewModel.setPlayMode(value: String) {
     save()
 }
 
+fun AppViewModel.refreshQualityOptions(bucket: String) {
+    if (!refreshingQuality.add(bucket)) return
+    viewModelScope.launch {
+        try {
+            when (bucket) {
+                "lx" -> {
+                    val song = selected
+                    if (song == null || song.source == "local" || !engine.ready) {
+                        notify("当前没有可查询的在线音源")
+                        return@launch
+                    }
+                    val supported = QualityCatalog.optionsFor("lx").filter { host.quality(song.source, it.value) == it.value }
+                    notify("当前音源支持 " + supported.joinToString("、") { it.shortLabel }, 2400)
+                    return@launch
+                }
+                "hw" -> {
+                    if (!huaweiStatus.loggedIn) { notify("请先登录华为音乐"); return@launch }
+                    HuaweiMusicService.refreshMembership()
+                    refreshHuaweiStateFromService()
+                }
+                else -> {
+                    val rec = PlatformAccountsService.refreshAccount(bucket)
+                    refreshAccountsStateFromService()
+                    if (!rec.loggedIn) { notify("请先登录" + QualityCatalog.bucketLabel(bucket)); return@launch }
+                    if (rec.lastError.isNotBlank() || !rec.membershipVerified) {
+                        notify("会员权益未能核实，请稍后重试")
+                        return@launch
+                    }
+                }
+            }
+            val opts = QualityCatalog.optionsFor(bucket, entitlementTierForBucket(bucket))
+            notify(QualityCatalog.bucketLabel(bucket) + "音质已刷新 · " + opts.joinToString("、") { it.shortLabel }, 2500)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            notify("音质刷新失败，请检查登录状态和网络后重试")
+        } finally {
+            refreshingQuality.remove(bucket)
+        }
+    }
+}
+
+internal fun AppViewModel.checkHuaweiSpatialRoute() {
+    if (qualityPrefs["hw"] != "spatial" || HuaweiSpatialOutput.ready(app)) return
+    setQuality("flac", "hw")
+    notify("当前输出不支持华为空间音频，已恢复默认音质")
+}
+
 fun AppViewModel.setQuality(value: String, bucketOverride: String? = null, showToast: Boolean = false) {
     val bucket = com.lxlia.player.model.QualityCatalog.normalizeBucket(bucketOverride ?: activeQualityBucket())
-    val normVal = com.lxlia.player.model.QualityCatalog.normalizeValue(bucket, value, quality)
+    val maxTier = entitlementTierForBucket(bucket)
+    val normVal = com.lxlia.player.model.QualityCatalog.clampForTier(bucket, value, maxTier, "128k")
+    if (bucket == "hw" && value == "spatial") {
+        if (normVal != "spatial") {
+            notify("请先刷新华为音乐超钻会员权益")
+            return
+        }
+        if (!HuaweiSpatialOutput.ready(app)) {
+            checkHuaweiSpatialRoute()
+            notify("请佩戴指定耳机，并开启系统空间音频")
+            return
+        }
+        setAudioFx(com.lxlia.player.audio.AudioFxConfig(spatialMode = "off", customBands = audioFx.customBands))
+    }
+    val prevEffective = com.lxlia.player.model.QualityCatalog.clampForTier(bucket, qualityPrefs[bucket] ?: quality, maxTier, "128k")
     val nextPrefs = qualityPrefs.toMutableMap().apply { put(bucket, normVal) }
-    val changed = qualityPrefs[bucket] != normVal
+    val changed = prevEffective != normVal || qualityPrefs[bucket] != normVal
     qualityPrefs = com.lxlia.player.model.QualityCatalog.normalizePrefs(nextPrefs, quality)
     if (bucket == "lx") quality = normVal
     engine.setQualityPrefs(qualityPrefs)
     save()
-    if (showToast) {
-        val bLabel = com.lxlia.player.model.QualityCatalog.bucketLabel(bucket)
-        val qLabel = com.lxlia.player.model.QualityCatalog.labelFor(bucket, normVal)
-        notify("已切换${bLabel}音质为 $qLabel", 1600)
-    }
+    val bLabel = com.lxlia.player.model.QualityCatalog.bucketLabel(bucket)
+    val qLabel = com.lxlia.player.model.QualityCatalog.labelFor(bucket, normVal)
     val cur = selected
     val curBucket = activeQualityBucket()
-    if (changed && cur != null && cur.source != "local" && (bucket == curBucket || currentResolvedSourceId.isEmpty())) {
+    val actualNorm = if (currentActualQuality.isNotEmpty()) {
+        com.lxlia.player.model.QualityCatalog.normalizeValue(curBucket, currentActualQuality, "")
+    } else ""
+    val needsReload = cur != null &&
+        cur.source != "local" &&
+        bucket == curBucket &&
+        (changed || (actualNorm.isNotEmpty() && actualNorm != normVal) || downloads.offline(cur).isNotEmpty())
+    if (needsReload && cur != null) {
+        if (showToast) {
+            notify("正在切换${bLabel}音质至 $qLabel…", 1400)
+            pendingQualitySwitchKey = cur.key
+            pendingQualitySwitchTarget = normVal
+        }
         val resumeMs = maxOf(livePositionMs, positionMs).coerceAtLeast(0L)
+        val wantPlay = playing || desiredPlayDuringSwitch || PlaybackController.isResolving
+        desiredPlayDuringSwitch = wantPlay
+        autoMixPreloadToken++
+        autoMixPreloadInFlight = false
+        autoMixPreloadedSourceId = ""
+        autoMixPreloadedSourceName = ""
+        autoMixPreloadedQuality = ""
+        PlaybackController.cancelAutoMix()
         playSong(
             cur,
             queue.ifEmpty { listOf(cur) },
             startMs = resumeMs,
-            autoPlay = playing,
+            autoPlay = wantPlay,
             preserveQueue = true,
             preserveRoam = roamMode,
             preferredBucket = bucket,
         )
+    } else if (showToast) {
+        notify("已保存${bLabel}默认音质为 $qLabel", 1600)
     }
 }
 
@@ -274,8 +373,12 @@ fun AppViewModel.cycleField(field: String) {
             setPlayMode(values[(values.indexOf(mode).coerceAtLeast(0) + 1) % values.size])
         }
         "quality" -> {
-            val values = listOf("128k", "320k", "flac")
-            setQuality(values[(values.indexOf(quality).coerceAtLeast(0) + 1) % values.size])
+            val b = activeQualityBucket()
+            val opts = com.lxlia.player.model.QualityCatalog.optionsFor(b, entitlementTierForBucket(b))
+            val values = opts.map { it.value }
+            val cur = effectiveQualityForSong()
+            val idx = values.indexOf(cur).coerceAtLeast(0)
+            setQuality(values[(idx + 1) % values.size], bucketOverride = b, showToast = true)
         }
     }
     save()
@@ -327,25 +430,43 @@ fun AppViewModel.like(song: Song) {
         return
     }
     val want = !liked(song)
-    if (want != isLocalLiked(song)) {
+    val mergedCopies = buildList {
+        add(song)
+        addAll(song.altSongs)
+    }
+    if (!want) {
+        mergedCopies.forEach { copy ->
+            if (isLocalLiked(copy)) likeLocalDirect(copy, silent = loggedIn.isNotEmpty())
+        }
+    } else if (!isLocalLiked(song)) {
         likeLocalDirect(song, silent = loggedIn.isNotEmpty())
     }
     if (isMergedPlatformFavorites() && loggedIn.isNotEmpty()) {
         val nativePlat = com.lxlia.player.lx.PlaybackRacer.normalizeAccountPlatform(song.source)
-        val targets = if (want) {
-            if (nativePlat.isNotEmpty() && nativePlat in loggedIn) listOf(nativePlat)
-            else loggedIn.filter { p ->
-                if (p == "hw") huaweiStatus.config.syncFavorites
-                else accountsStatus.accounts[p]?.syncOptions?.syncFavorites != false
+        val prefPlat = accountsStatus.settings.preferredPlayPlatform
+        val targetPairs: List<Pair<String, Song>> = if (want) {
+            when {
+                prefPlat.isNotEmpty() && prefPlat in loggedIn -> {
+                    val matchCopy = mergedCopies.firstOrNull { com.lxlia.player.lx.PlaybackRacer.normalizeAccountPlatform(it.source) == prefPlat } ?: song
+                    listOf(prefPlat to matchCopy)
+                }
+                nativePlat.isNotEmpty() && nativePlat in loggedIn -> listOf(nativePlat to song)
+                else -> loggedIn.filter { p ->
+                    if (p == "hw") huaweiStatus.config.syncFavorites
+                    else accountsStatus.accounts[p]?.syncOptions?.syncFavorites != false
+                }.map { it to song }
             }
         } else {
-            loggedIn.filter { isSongLikedOnPlatform(song, it) }
+            loggedIn.mapNotNull { p ->
+                val matchCopy = mergedCopies.firstOrNull { isSongLikedOnPlatform(it, p) }
+                if (matchCopy != null) p to matchCopy else null
+            }
         }
-        if (targets.isEmpty()) {
+        if (targetPairs.isEmpty()) {
             notify(if (want) "已添加到「我的收藏」" else "已取消收藏", 1600)
         } else {
-            targets.forEachIndexed { idx, p ->
-                togglePlatformFavoriteBidirectional(p, song, forceWant = want, silent = idx > 0)
+            targetPairs.forEachIndexed { idx, (p, targetSong) ->
+                togglePlatformFavoriteBidirectional(p, targetSong, forceWant = want, silent = idx > 0)
             }
         }
     }
@@ -375,7 +496,12 @@ fun AppViewModel.collectSongsBatch(songs: List<Song>) {
         updatedAt = System.currentTimeMillis(),
     )
     playlists = baseLists.map { if (it.id == next.id) next else it }
-    if (openedPlaylist?.id == next.id) openedPlaylist = next
+    if (openedPlaylist?.id == next.id) {
+        openedPlaylist = if (next.isFavorite && isMergedPlatformFavorites()) {
+            val merged = displayFavoriteSongs()
+            next.copy(songs = merged, songIds = merged.map { it.key })
+        } else next
+    }
     save()
     scheduleAutoPlaylistSync()
     refreshPersonalizationIfNeeded()
@@ -523,8 +649,8 @@ fun AppViewModel.commitAddToPlaylist(playlistId: String) {
 }
 
 fun AppViewModel.downloadSong(song: Song) {
-    if (!engine.ready) {
-        error = "先启用音源再下载"
+    if (!engine.ready && !com.lxlia.player.lx.PlatformAccountsService.hasAnyPlaybackAccount()) {
+        error = "先启用音源或登录音乐平台账号再下载"
         notify(error)
         tab = "设置"
         return
@@ -554,8 +680,8 @@ fun AppViewModel.openBatchDownloadPicker(songs: List<Song>, title: String = "选
         return
     }
     val needsNetwork = onlineSongs.any { downloads.offline(it).isEmpty() }
-    if (needsNetwork && !engine.ready) {
-        error = "先启用音源再批量下载"
+    if (needsNetwork && !engine.ready && !com.lxlia.player.lx.PlatformAccountsService.hasAnyPlaybackAccount()) {
+        error = "先启用音源或登录音乐平台账号再批量下载"
         notify(error)
         tab = "设置"
         return
@@ -574,8 +700,8 @@ fun AppViewModel.downloadBatch(songs: List<Song>) {
         return
     }
     val needsNetwork = onlineSongs.any { downloads.offline(it).isEmpty() }
-    if (needsNetwork && !engine.ready) {
-        error = "先启用音源再批量下载"
+    if (needsNetwork && !engine.ready && !com.lxlia.player.lx.PlatformAccountsService.hasAnyPlaybackAccount()) {
+        error = "先启用音源或登录音乐平台账号再批量下载"
         notify(error)
         tab = "设置"
         return
@@ -999,21 +1125,6 @@ fun AppViewModel.loadCoverColors(song: Song) {
         }
         if (selected?.key != song.key && matchedFromSongKey != song.key) return@launch
         val activeSongKey = selected?.key ?: song.key
-        val publicLines = LyricParser.parse(assets?.optString("lyric").orEmpty())
-        val publicExact = assets?.optBoolean("exactIdMatch", false) == true && publicLines.isNotEmpty()
-        val sameSongLyrics = lyricsSongKey == activeSongKey
-        val publicHasWords = publicLines.any { it.words.size > 1 }
-        val currentHasWords = lyrics.any { it.words.size > 1 }
-        if (publicLines.isNotEmpty() && (!sameSongLyrics || publicExact || (publicHasWords && !currentHasWords) || (!lyricsExactMatched && publicLines.size > lyrics.size) || lyrics.isEmpty())) {
-            lyricsSongKey = activeSongKey
-            if (publicExact) lyricsExactMatched = true
-            lyrics = publicLines
-            if (!sameSongLyrics || publicExact || translatedLyrics.isEmpty()) translatedLyrics = LyricParser.parse(assets?.optString("tlyric").orEmpty())
-            if (!sameSongLyrics || publicExact || romajiLyrics.isEmpty()) romajiLyrics = LyricParser.parse(assets?.optString("romalrc").orEmpty())
-            updateStageTranslations()
-            PlaybackController.setLyrics(lyrics, lyricOffset)
-            refreshAutoMixPlan()
-        }
         if (cover.isNotEmpty()) {
             val colors = app.coverPalette.colors(cover)
             if (selected?.key == activeSongKey) {
@@ -1043,32 +1154,45 @@ fun AppViewModel.loadLyricsFor(song: Song, retryCount: Int = 0) {
         }
     }
     viewModelScope.launch {
-        suspend fun applyIncoming(media: com.lxlia.player.lx.ResolvedSongMedia) {
+        var appliedPriority = 0 // 0=none, 1=fastSearch, 2=custom, 3=verifiedSongAssets, 4=exactIdMatch
+        suspend fun applyIncoming(media: com.lxlia.player.lx.ResolvedSongMedia, priority: Int) {
             if (token != lyricLoadToken || (selected?.key != song.key && matchedFromSongKey != song.key)) return
             val activeSongKey = selected?.key ?: song.key
             val sameSongLyrics = lyricsSongKey == activeSongKey
+            val effectivePriority = if (media.exactIdMatch) 4 else priority
             val incomingHasWords = media.lines.any { it.words.size > 1 }
             val currentHasWords = lyrics.any { it.words.size > 1 }
             var changed = false
-            if (media.lines.isNotEmpty() && (!sameSongLyrics || lyrics.isEmpty() || (media.exactIdMatch && !(currentHasWords && !incomingHasWords)) || (incomingHasWords && !currentHasWords) || (!lyricsExactMatched && media.lines.size > lyrics.size))) {
+            var mainReplaced = false
+            val shouldReplaceMain = media.lines.isNotEmpty() && (
+                !sameSongLyrics ||
+                    lyrics.isEmpty() ||
+                    effectivePriority > appliedPriority ||
+                    (effectivePriority == appliedPriority && ((incomingHasWords && !currentHasWords) || (!lyricsExactMatched && media.lines.size > lyrics.size)))
+                )
+            if (shouldReplaceMain) {
+                val prevFirst = lyrics.firstOrNull()?.text.orEmpty()
+                val nextFirst = media.lines.firstOrNull()?.text.orEmpty()
+                mainReplaced = sameSongLyrics && lyrics.isNotEmpty() && (prevFirst != nextFirst || kotlin.math.abs(lyrics.size - media.lines.size) > 4)
                 lyricsSongKey = activeSongKey
+                appliedPriority = effectivePriority
                 if (media.exactIdMatch) lyricsExactMatched = true
                 lyrics = media.lines
                 changed = true
             }
-            if (media.translation.isNotEmpty() && (!sameSongLyrics || translatedLyrics.isEmpty() || media.exactIdMatch)) {
+            if (media.translation.isNotEmpty() && (!sameSongLyrics || mainReplaced || translatedLyrics.isEmpty() || effectivePriority >= appliedPriority)) {
                 lyricsSongKey = activeSongKey
                 translatedLyrics = media.translation
                 changed = true
-            } else if (!sameSongLyrics && translatedLyrics.isNotEmpty()) {
+            } else if ((!sameSongLyrics || mainReplaced) && translatedLyrics.isNotEmpty()) {
                 translatedLyrics = emptyList()
                 changed = true
             }
-            if (media.romaji.isNotEmpty() && (!sameSongLyrics || romajiLyrics.isEmpty() || media.exactIdMatch)) {
+            if (media.romaji.isNotEmpty() && (!sameSongLyrics || mainReplaced || romajiLyrics.isEmpty() || effectivePriority >= appliedPriority)) {
                 lyricsSongKey = activeSongKey
                 romajiLyrics = media.romaji
                 changed = true
-            } else if (!sameSongLyrics && romajiLyrics.isNotEmpty()) {
+            } else if ((!sameSongLyrics || mainReplaced) && romajiLyrics.isNotEmpty()) {
                 romajiLyrics = emptyList()
                 changed = true
             }
@@ -1088,34 +1212,36 @@ fun AppViewModel.loadLyricsFor(song: Song, retryCount: Int = 0) {
             }
         }
 
-        // 三路并发，先到先显，彻底消除"歌词缓好几秒"与"需来回切歌才出现"。
+        // 三路并发，先到先显，高可信度官方/校验歌词无条件覆写低可信度快查结果。
         val fastJob = if (song.source != "local") {
             viewModelScope.launch {
                 val direct = withContext(Dispatchers.IO) {
                     runCatching { com.lxlia.player.lx.LyricService.publicBundle(song) }.getOrNull()
                 }
                 if (direct != null && (direct.lines.isNotEmpty() || direct.translation.isNotEmpty() || direct.romaji.isNotEmpty())) {
+                    val fastExact = song.source == "wy" || song.source == "tx" || song.source == "kw"
                     applyIncoming(
                         com.lxlia.player.lx.ResolvedSongMedia(
                             lines = direct.lines,
                             translation = direct.translation,
                             romaji = direct.romaji,
                             coverUrl = song.coverUrl,
-                            exactIdMatch = false,
-                        )
+                            exactIdMatch = fastExact,
+                        ),
+                        priority = if (fastExact) 4 else 1,
                     )
                 }
             }
         } else null
         val publicJob = viewModelScope.launch {
             val pub = runCatching { engine.publicSongAssetsMedia(song) }.getOrNull()
-            if (pub != null) applyIncoming(pub)
+            if (pub != null) applyIncoming(pub, priority = 3)
         }
         val customJob = if (song.source != "local") {
             viewModelScope.launch {
                 val custom = runCatching { engine.customLyricMedia(song) }.getOrNull()
                 if (custom != null && (custom.lines.isNotEmpty() || custom.translation.isNotEmpty() || custom.romaji.isNotEmpty())) {
-                    applyIncoming(custom)
+                    applyIncoming(custom, priority = 2)
                 }
             }
         } else null
@@ -1161,7 +1287,10 @@ fun AppViewModel.updateStageTranslations() {
         LyricLine(time, values.joinToString("\n"))
     }
     PlaybackController.setTranslationLines(stageTranslations)
-    PlaybackController.setAuxLyrics(alignedTrans, alignedRoma)
+    PlaybackController.setAuxLyrics(
+        if (lyricPrefs.showTranslation) alignedTrans else emptyList(),
+        if (lyricPrefs.showRomaji) alignedRoma else emptyList(),
+    )
 }
 
 fun AppViewModel.setLyricColorMode(value: String) {
@@ -1181,16 +1310,20 @@ fun AppViewModel.setLyricSecondary(value: String) {
 
 fun AppViewModel.setShowTranslation(value: Boolean) {
     lyricPrefs = lyricPrefs.copy(showTranslation = value)
+    mobileDesktopLyricShowTranslation = value
     updateStageTranslations()
+    syncDesktopLyricsOverlay()
     save()
-    reloadLyricExtras()
+    if (value && translatedLyrics.isEmpty()) reloadLyricExtras()
 }
 
 fun AppViewModel.setShowRomaji(value: Boolean) {
     lyricPrefs = lyricPrefs.copy(showRomaji = value)
+    mobileDesktopLyricShowRomaji = value
     updateStageTranslations()
+    syncDesktopLyricsOverlay()
     save()
-    reloadLyricExtras()
+    if (value && romajiLyrics.isEmpty()) reloadLyricExtras()
 }
 
 fun AppViewModel.setLyricScale(value: Float) {
@@ -1211,6 +1344,10 @@ fun AppViewModel.setLyricMaxLines(value: Int) {
 }
 
 fun AppViewModel.setAudioFx(config: com.lxlia.player.audio.AudioFxConfig) {
+    if (qualityPrefs["hw"] == "spatial" && (config.spatial || config.spatialMode != "off")) {
+        setQuality("flac", "hw")
+        notify("已关闭华为空间音频，恢复默认音质")
+    }
     audioFx = config
     PlaybackController.setAudioFx(config)
     scheduleSave()
@@ -1305,11 +1442,66 @@ fun AppViewModel.syncPeerPlayerFromSoundfield(snap: com.lxlia.player.audio.Sound
             resetLyricsForSong(remoteSong.key)
             updateSmartStage(false)
             loadCoverColors(remoteSong)
-            if (!remoteSong.id.startsWith("sf-")) {
-                loadLyricsFor(remoteSong)
+            viewModelScope.launch {
+                val fetched = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    com.lxlia.player.audio.SoundfieldEngine.fetchLeaderLyrics()
+                }
+                val stillSame = sfPeerSongKey == nextKey && soundfieldState.mode == "slave"
+                if (stillSame && fetched != null && fetched.optBoolean("ok", false)) {
+                    val lArr = fetched.optJSONArray("lines")
+                    val mainLines = if (lArr != null) {
+                        (0 until lArr.length()).mapNotNull { i ->
+                            val o = lArr.optJSONObject(i) ?: return@mapNotNull null
+                            val wArr = o.optJSONArray("words")
+                            val words = if (wArr != null) {
+                                (0 until wArr.length()).mapNotNull { j ->
+                                    val wo = wArr.optJSONObject(j) ?: return@mapNotNull null
+                                    com.lxlia.player.model.LyricWord(wo.optString("text"), wo.optLong("timeMs"), wo.optLong("durationMs"))
+                                }
+                            } else emptyList()
+                            com.lxlia.player.model.LyricLine(o.optLong("timeMs"), o.optString("text"), words)
+                        }
+                    } else emptyList()
+                    if (mainLines.isNotEmpty()) {
+                        val tArr = fetched.optJSONArray("translation")
+                        val rArr = fetched.optJSONArray("romaji")
+                        val tLines = if (tArr != null) {
+                            (0 until tArr.length()).mapNotNull { i ->
+                                val o = tArr.optJSONObject(i) ?: return@mapNotNull null
+                                com.lxlia.player.model.LyricLine(o.optLong("timeMs"), o.optString("text"))
+                            }
+                        } else emptyList()
+                        val rLines = if (rArr != null) {
+                            (0 until rArr.length()).mapNotNull { i ->
+                                val o = rArr.optJSONObject(i) ?: return@mapNotNull null
+                                com.lxlia.player.model.LyricLine(o.optLong("timeMs"), o.optString("text"))
+                            }
+                        } else emptyList()
+                        lyrics = mainLines
+                        translatedLyrics = tLines
+                        romajiLyrics = rLines
+                        updateStageTranslations()
+                        return@launch
+                    }
+                }
+                if (stillSame) {
+                    loadLyricsFor(remoteSong)
+                }
             }
         } else if (remoteSong.durationMs > 0L && duration != remoteSong.durationMs) {
             duration = remoteSong.durationMs
+        }
+    }
+    if (lyrics.isEmpty() && sl.lyricLine.isNotBlank()) {
+        val curMs = sl.posMs.coerceAtLeast(0L)
+        val preview = mutableListOf(com.lxlia.player.model.LyricLine((curMs - 500L).coerceAtLeast(0L), sl.lyricLine))
+        if (sl.lyricNext.isNotBlank()) {
+            preview.add(com.lxlia.player.model.LyricLine(curMs + 3500L, sl.lyricNext))
+        }
+        lyrics = preview
+        if (sl.lyricTrans.isNotBlank()) {
+            translatedLyrics = listOf(com.lxlia.player.model.LyricLine((curMs - 500L).coerceAtLeast(0L), sl.lyricTrans))
+            updateStageTranslations()
         }
     }
     playing = sl.playing
@@ -1382,6 +1574,18 @@ fun AppViewModel.pushSoundfieldPlaybackMeta(force: Boolean = false, fromBarrier:
     val curTrans = if (curLine != null && translatedLyrics.isNotEmpty()) {
         translatedLyrics.firstOrNull { kotlin.math.abs(it.timeMs - curLine.timeMs) <= 520L }?.text ?: ""
     } else ""
+    val bundleSongKey = curSong?.let { "${it.source}:${it.id}:${it.name}" }.orEmpty()
+    val lyricsBundleJson = if (bundleSongKey.isNotEmpty() && lyrList.isNotEmpty()) {
+        val bSig = "$bundleSongKey|${lyrList.size}|${translatedLyrics.size}|${romajiLyrics.size}"
+        if (bSig != lastSoundfieldLyricsSig) {
+            lastSoundfieldLyricsSig = bSig
+            org.json.JSONObject()
+                .put("songKey", bundleSongKey)
+                .put("lines", org.json.JSONArray().apply { lyrList.take(1000).forEach { put(it.toJson()) } })
+                .put("translation", org.json.JSONArray().apply { translatedLyrics.take(1000).forEach { put(it.toJson()) } })
+                .put("romaji", org.json.JSONArray().apply { romajiLyrics.take(1000).forEach { put(it.toJson()) } })
+        } else null
+    } else null
     com.lxlia.player.audio.SoundfieldEngine.updatePlaybackMeta(
         playing = playing,
         song = curSong?.let { if (duration > 0L && it.durationMs <= 0L) it.copy(durationMs = duration) else it },
@@ -1392,12 +1596,14 @@ fun AppViewModel.pushSoundfieldPlaybackMeta(force: Boolean = false, fromBarrier:
         audioUrl = playbackUrl,
         forcePush = force,
         fromBarrier = fromBarrier,
+        lyricsBundle = lyricsBundleJson,
     )
 }
 
 fun AppViewModel.recheckSoundfieldSync() {
-    com.lxlia.player.audio.SoundfieldEngine.triggerSyncBarrier("manual")
-    notify("已发起全设备智能自检对齐", 1600)
+    if (soundfieldState.syncState == "checking") return
+    com.lxlia.player.audio.SoundfieldEngine.triggerLightAlign("manual")
+    notify("已发起无感时钟校准（不会中断播放）", 1600)
 }
 
 fun AppViewModel.inviteSoundfieldDevice(deviceId: String) {
@@ -1579,10 +1785,13 @@ fun AppViewModel.ensureAutoMixPreload(forceRetry: Boolean = false) {
             val rawLocal = localMusic.pathFor(next).ifEmpty { downloads.offline(next) }
             val localPath = rawLocal.removePrefix("file://")
             if (localPath.isNotEmpty()) {
+                autoMixPreloadedSourceId = ""
+                autoMixPreloadedSourceName = ""
+                autoMixPreloadedQuality = ""
                 PlaybackController.preloadNext(next, localPath, true, capturedPlan.nextEntryMs)
-            } else if (engine.ready) {
+            } else if (engine.ready || com.lxlia.player.lx.PlatformAccountsService.hasAnyPlaybackAccount()) {
                 val badUrls = autoMixFailedUrls[next.key]?.toList().orEmpty()
-                val url = engine.resolveUrl(
+                val hit = engine.resolveUrlWithMeta(
                     song = next,
                     raceAll = true,
                     silent = true,
@@ -1591,9 +1800,12 @@ fun AppViewModel.ensureAutoMixPreload(forceRetry: Boolean = false) {
                     excludeUrls = badUrls,
                 )
                 if (token != autoMixPreloadToken || selected?.key != cur.key) return@launch
-                usedUrl = url
-                if (url.isNotEmpty()) {
-                    PlaybackController.preloadNext(next, url, false, capturedPlan.nextEntryMs)
+                usedUrl = hit.url
+                if (hit.url.isNotEmpty()) {
+                    autoMixPreloadedSourceId = hit.sourceId
+                    autoMixPreloadedSourceName = hit.sourceName
+                    autoMixPreloadedQuality = hit.actualQuality
+                    PlaybackController.preloadNext(next, hit.url, false, capturedPlan.nextEntryMs)
                 } else {
                     throw IllegalStateException("empty preload url")
                 }

@@ -194,6 +194,7 @@
       lastDelaySendAt: 0,
       traySignature: '',
       roomSignature: '',
+      presetSignature: '',
     };
     openStudioCtx = ctx;
 
@@ -235,8 +236,10 @@
     refreshBtn.onclick = refreshDevices;
 
     recheckBtn.onclick = async () => {
+      if (latestState && latestState.syncState === 'checking') return;
+      recheckBtn.disabled = true;
       await window.soundfield.recheckSync('manual').catch(() => {});
-      hostApi.notify('已发起全设备智能自检对齐');
+      hostApi.notify('已发起无感时钟校准（不会中断播放）');
     };
 
     calBtn.onclick = async () => {
@@ -621,8 +624,10 @@
     canvas.addEventListener('pointercancel', endDrag);
 
     function renderPresets() {
-      presetBar.replaceChildren();
       const cur = (latestState && latestState.preset) || 'auto';
+      if (ctx.presetSignature === cur) return;
+      ctx.presetSignature = cur;
+      presetBar.replaceChildren();
       PRESETS.forEach(([id, label]) => {
         const btn = h('button', 'sf-chip' + (cur === id ? ' active' : ''), label);
         btn.onclick = () => { window.soundfield.setPreset(id).catch(() => {}); };
@@ -631,9 +636,12 @@
     }
 
     function renderTray() {
-      trayList.replaceChildren();
       const joinedIds = new Set(((latestState && latestState.nodes) || []).map(n => n.id));
       const avail = (ctx.devices || []).filter(d => d && d.id && !joinedIds.has(d.id));
+      const sig = avail.map(d => `${d.id}|${d.name || ''}|${d.address || ''}`).join(';');
+      if (ctx.traySignature === sig && trayList.childElementCount > 0) return;
+      ctx.traySignature = sig;
+      trayList.replaceChildren();
       if (!avail.length) {
         trayList.appendChild(h('div', 'sf-empty', '未发现更多同局域网在线设备，请确认手机/平板/电脑处于同一 Wi-Fi 且已打开 LxMine。'));
         return;
@@ -811,8 +819,11 @@
     }
 
     function renderRoomPresets() {
-      roomList.replaceChildren();
       const list = (latestState && latestState.presets) || [];
+      const sig = list.map(p => `${p.id}|${p.name}|${(p.nodes || []).length}`).join(';');
+      if (ctx.roomSignature === sig && roomList.childElementCount > 0) return;
+      ctx.roomSignature = sig;
+      roomList.replaceChildren();
       if (!list.length) {
         roomList.appendChild(h('div', 'sf-empty', '调整好设备摆位与延时后，可保存为房间方案，下次一键恢复。'));
         return;
@@ -843,7 +854,9 @@
     ctx.refreshBody = () => {
       subEl.textContent = summaryText(latestState);
       const active = isActive(latestState);
+      const checking = Boolean(latestState && latestState.syncState === 'checking');
       recheckBtn.classList.toggle('hidden', !active);
+      recheckBtn.disabled = checking;
       leaveBtn.classList.toggle('hidden', !active);
       dissolveBtn.classList.toggle('hidden', !active);
       calBtn.disabled = ctx.calibrating || !active;

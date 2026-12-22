@@ -81,7 +81,7 @@ const VisualizerSonnet: React.FC<VisualizerSharedProps> = (props) => {
         [lines, showTranslationResolved],
     );
     const committedSong = useVisualizerSongCommit({
-        seed: `${seed}:${showTranslationResolved ? 1 : 0}`,
+        seed,
         lines: effectiveLines,
         currentTime,
         readyGraceMs: 1200,

@@ -1496,7 +1496,7 @@ object PlaybackController {
         onSongChanged?.invoke(song)
         emitTime(positionMs)
         onSessionStateRefresh?.invoke()
-        val local = localResolver?.invoke(song)
+        val local = if (preferredBucket.isNotEmpty() && song.source != "local") null else localResolver?.invoke(song)
         if (!local.isNullOrEmpty()) {
             localPath = local
             prepareLocal(local, song, token)

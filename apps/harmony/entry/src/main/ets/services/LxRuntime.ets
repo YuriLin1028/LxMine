@@ -95,13 +95,43 @@ export class LxHost {
           .finally(() => client.destroy());
         return;
       }
-      client.request(payload.url, { method: method as http.RequestMethod,
-        header: headers, extraData: body, connectTimeout: payload.timeout ?? 20000, readTimeout: payload.timeout ?? 20000
+      client.request(payload.url, {
+        method: method as http.RequestMethod,
+        header: headers,
+        extraData: body,
+        maxLimit: 8 * 1024 * 1024,
+        connectTimeout: payload.timeout ?? 20000,
+        readTimeout: payload.timeout ?? 20000
       }).then((response: http.HttpResponse) => {
-        let resBody: Object | string = response.result as string;
-        try { resBody = JSON.parse(resBody as string) as Object; } catch (error) { /* 文本响应原样返回。 */ }
-        const result: NativeResult = { response: { statusCode: response.responseCode, headers: response.header, body: resBody } };
-        this.finishHttp(id, JSON.stringify(result));
+        try {
+          const respHdr = (response.header ?? {}) as Record<string, Object>;
+          let ct = '';
+          const hdrKeys = Object.keys(respHdr);
+          for (let i = 0; i < hdrKeys.length; i++) {
+            if (hdrKeys[i].toLowerCase() === 'content-type') {
+              ct = String(respHdr[hdrKeys[i]] ?? '').toLowerCase();
+              break;
+            }
+          }
+          const isBinaryMedia = ct.startsWith('audio/') || ct.startsWith('video/') ||
+            ct.startsWith('image/') || ct.includes('application/octet-stream');
+          let rawText = isBinaryMedia ? '' : (typeof response.result === 'string' ? response.result : '');
+          if (rawText.length > 4 * 1024 * 1024) {
+            const first = rawText.trimStart();
+            if (!first.startsWith('{') && !first.startsWith('[')) {
+              rawText = '';
+            }
+          }
+          let resBody: Object | string = rawText;
+          const trimmed = rawText.trimStart();
+          if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+            try { resBody = JSON.parse(trimmed) as Object; } catch (_error) { /* 非法 JSON 保留原文 */ }
+          }
+          const result: NativeResult = { response: { statusCode: response.responseCode, headers: response.header, body: resBody } };
+          this.finishHttp(id, JSON.stringify(result));
+        } catch (_err) {
+          this.finishHttp(id, JSON.stringify({ error: '响应体过大或解析失败' } as NativeResult));
+        }
       }).catch((error: BusinessError) => this.finishHttp(id, JSON.stringify({ error: error.message } as NativeResult)))
         .finally(() => client.destroy());
     } catch (error) {

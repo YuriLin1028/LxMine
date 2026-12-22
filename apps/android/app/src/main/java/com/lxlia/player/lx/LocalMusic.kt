@@ -37,7 +37,7 @@ data class LocalTrack(
     }
 }
 
-data class DownloadTrack(val song: Song, val path: String)
+data class DownloadTrack(val song: Song, val path: String, val lyric: String = "")
 
 private data class LocalMetadata(
     val title: String = "",
@@ -56,6 +56,7 @@ class LocalMusic(private val context: Context) {
     private val lock = Any()
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var items: MutableList<LocalTrack> = mutableListOf()
+    private val dismissedDownloadKeys: MutableSet<String> = mutableSetOf()
 
     var onChange: (List<Song>) -> Unit = {}
     var onError: (String) -> Unit = {}
@@ -80,11 +81,37 @@ class LocalMusic(private val context: Context) {
         } catch (_: Exception) {
             mutableListOf()
         }
+        val dismissed = try {
+            val raw = File(dir, "dismissed_downloads.json").takeIf { it.isFile }?.readText().orEmpty()
+            if (raw.isEmpty()) mutableSetOf() else {
+                val arr = JSONArray(raw)
+                (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotEmpty() } }.toMutableSet()
+            }
+        } catch (_: Exception) {
+            mutableSetOf()
+        }
         val snapshot = synchronized(lock) {
             items = loaded
+            dismissedDownloadKeys.clear()
+            dismissedDownloadKeys.addAll(dismissed)
             items.map { it.song }
         }
         postChange(snapshot)
+    }
+
+    private fun persistDismissed() {
+        runCatching {
+            val snap = synchronized(lock) { dismissedDownloadKeys.toList() }
+            val tmp = File(dir, "dismissed_downloads.json.tmp")
+            tmp.writeText(JSONArray().apply { snap.forEach { put(it) } }.toString())
+            tmp.renameTo(File(dir, "dismissed_downloads.json"))
+        }
+    }
+
+    fun unmarkDismissedDownloads(keys: Collection<String>) {
+        if (keys.isEmpty()) return
+        val changed = synchronized(lock) { dismissedDownloadKeys.removeAll(keys.toSet()) }
+        if (changed) persistDismissed()
     }
 
     fun songs(): List<Song> = synchronized(lock) { items.map { it.song } }
@@ -103,13 +130,22 @@ class LocalMusic(private val context: Context) {
             for (download in downloads) {
                 val path = download.path
                 if (path.isEmpty() || !File(path).exists()) continue
-                if (items.any { it.song.key == download.song.key }) continue
+                if (download.song.key in dismissedDownloadKeys) continue
+                val existingIdx = items.indexOfFirst { it.song.key == download.song.key }
+                if (existingIdx >= 0) {
+                    if (download.lyric.isNotBlank() && items[existingIdx].lyric.isBlank()) {
+                        items[existingIdx] = items[existingIdx].copy(lyric = download.lyric)
+                        changed = true
+                    }
+                    continue
+                }
                 items.add(
                     LocalTrack(
                         song = download.song,
                         path = path,
                         sourceUri = "download:${download.song.key}",
                         addedAt = System.currentTimeMillis(),
+                        lyric = download.lyric,
                     )
                 )
                 changed = true
@@ -136,6 +172,50 @@ class LocalMusic(private val context: Context) {
             persist()
             postChange(songs())
         }
+    }
+
+    /** 从本地音乐列表移除指定曲目：清理沙箱导入副本与封面缓存，绝不删除原始下载文件或系统音乐文件；已并入的下载曲目记入跳过表避免自动回弹。 */
+    fun removeSongs(keys: Collection<String>): Int {
+        val targetKeys = keys.filter { it.isNotEmpty() }.toSet()
+        if (targetKeys.isEmpty()) return 0
+        val removed = mutableListOf<LocalTrack>()
+        var dismissedDirty = false
+        synchronized(lock) {
+            val iter = items.iterator()
+            while (iter.hasNext()) {
+                val item = iter.next()
+                if (item.song.key in targetKeys) {
+                    removed.add(item)
+                    if (item.sourceUri.startsWith("download:")) {
+                        if (dismissedDownloadKeys.add(item.song.key)) dismissedDirty = true
+                    }
+                    iter.remove()
+                }
+            }
+        }
+        if (removed.isEmpty()) return 0
+        val sandboxPrefix = dir.absolutePath + File.separator
+        for (item in removed) {
+            if (!item.sourceUri.startsWith("download:") && item.path.startsWith(sandboxPrefix)) {
+                runCatching { File(item.path).delete() }
+            }
+            val coverUri = item.song.coverUrl
+            if (coverUri.startsWith("file://")) {
+                val coverFile = runCatching { Uri.parse(coverUri).path?.let { File(it) } }.getOrNull()
+                if (coverFile != null && coverFile.absolutePath.startsWith(sandboxPrefix)) {
+                    runCatching { coverFile.delete() }
+                }
+            }
+        }
+        persist()
+        if (dismissedDirty) persistDismissed()
+        postChange(songs())
+        return removed.size
+    }
+
+    fun clear(): Int {
+        val allKeys = synchronized(lock) { items.map { it.song.key } }
+        return removeSongs(allKeys)
     }
 
     /** 复制选中的音频到沙箱；返回本次新增数量。重复选择同一 URI 会跳过。 */

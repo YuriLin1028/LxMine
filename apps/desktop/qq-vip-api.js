@@ -14,14 +14,14 @@ const VIP_TYPE_KEYS = new Set([
   'greenlevel',
   'associatortype',
   'associatorlevel',
+  'luxuryviptype',
+  'luxuryviplevel',
 ]);
 const SVIP_TYPE_KEYS = new Set([
   'sviptype',
   'sviplevel',
   'superviptype',
   'superviplevel',
-  'luxuryviptype',
-  'luxuryviplevel',
   'greensvip',
 ]);
 const VIP_FLAG_KEYS = new Set([
@@ -34,6 +34,8 @@ const VIP_FLAG_KEYS = new Set([
   'vipflag',
   'isgreenvip',
   'greenvip',
+  'isluxuryvip',
+  'luxuryvip',
   'ismember',
   'member',
   'isassociator',
@@ -46,8 +48,6 @@ const SVIP_FLAG_KEYS = new Set([
   'svip',
   'issupervip',
   'supervip',
-  'isluxuryvip',
-  'luxuryvip',
 ]);
 const MEMBERSHIP_STATUS_KEYS = new Set([
   'status',
@@ -103,6 +103,8 @@ const VIP_MEMBERSHIP_EXPIRY_KEYS = new Set([
   'musicvipendtime',
   'greenvipexpiretime',
   'greenvipendtime',
+  'luxuryvipexpiretime',
+  'luxuryvipendtime',
   'associatorexpiretime',
   'associatorendtime',
 ]);
@@ -112,22 +114,20 @@ const SVIP_MEMBERSHIP_EXPIRY_KEYS = new Set([
   'supervipexpiretime',
   'supervipendtime',
   'superendtime',
-  'luxuryvipexpiretime',
-  'luxuryvipendtime',
 ]);
 const VIP_MEMBERSHIP_STATUS_KEYS = new Set([
   'vipstatus',
   'musicvipstatus',
   'greenvipstatus',
+  'luxuryvipstatus',
   'associatorstatus',
 ]);
 const SVIP_MEMBERSHIP_STATUS_KEYS = new Set([
   'svipstatus',
   'supervipstatus',
-  'luxuryvipstatus',
 ]);
 const MEMBERSHIP_CONTEXT_RE = /vip|member|membership|green|luxury|associator/;
-const SVIP_CONTEXT_RE = /svip|supervip|luxuryvip|luxury/;
+const SVIP_CONTEXT_RE = /svip|supervip/;
 const MAX_WALK_DEPTH = 8;
 const QQ_VIP_STALE_POSITIVE_GRACE_MS = 10 * 60 * 1000;
 

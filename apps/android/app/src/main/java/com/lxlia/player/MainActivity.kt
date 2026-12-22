@@ -42,6 +42,8 @@ import com.lxlia.player.ui.onForeground
 import com.lxlia.player.ui.onHostReady
 import com.lxlia.player.ui.onOverlayPermissionReturn
 import com.lxlia.player.ui.AppViewModel
+import com.lxlia.player.ui.HANDOFF_OPEN
+import com.lxlia.player.ui.openHandoffNotice
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.launch
 
@@ -332,6 +334,11 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIntent(intent: Intent?) {
         if (intent == null) return
+        if (intent.action == HANDOFF_OPEN) {
+            viewModel.openHandoffNotice(intent.data?.lastPathSegment)
+            setIntent(Intent(this, MainActivity::class.java))
+            return
+        }
         val data: Uri? = intent.data
         if (data != null) {
             when (data.scheme) {

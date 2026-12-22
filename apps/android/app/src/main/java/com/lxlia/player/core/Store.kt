@@ -66,10 +66,8 @@ class Store(context: Context) {
 
     @Throws(Exception::class)
     fun saveAppData(data: AppData) {
-        val previous = raw("appData")
         val ok = put("appData", data.toJson())
         if (!ok) {
-            if (previous.isNotEmpty()) put("appData", previous) else prefs.edit().remove("appData").commit()
             throw IllegalStateException("保存失败")
         }
     }

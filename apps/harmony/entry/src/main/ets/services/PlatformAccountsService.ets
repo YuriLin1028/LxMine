@@ -4,9 +4,11 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { buffer } from '@kit.ArkTS';
+import { webview } from '@kit.ArkWeb';
 import { Song } from '../model/Song';
 import { AccountPlaybackResolver, RacePlaybackHit, isValidRaceHit, normalizeAccountPlatform } from './PlaybackRacer';
 import { huaweiMusic } from './HuaweiMusicService';
+import { isLosslessQualityValue, inferActualQualityFromStream } from './QualityCatalog';
 
 export const ACCOUNT_PLATFORMS: string[] = ['tx', 'wy', 'kg', 'kw'];
 
@@ -46,6 +48,9 @@ export interface PlatformAccountsSettings {
   accountVipPriority: boolean;
   mergeFavorites: boolean;
   mergeRecent: boolean;
+  scrobbleEnabled?: boolean;
+  mergeDuplicateSongs?: boolean;
+  preferredPlayPlatform?: string;
 }
 
 export interface PlatformAccountsSnapshot {
@@ -140,6 +145,31 @@ interface QqQualitySpec {
   prefix: string;
   ext: string;
   vipOnly: boolean;
+  svipOnly: boolean;
+}
+
+interface ResolvedUrlQuality {
+  url: string;
+  actualQuality: string;
+}
+
+interface ProbeAudioResult {
+  ok: boolean;
+  contentType: string;
+  totalBytes: number;
+}
+
+interface KugouTierSpec {
+  key: string;
+  qParam: string;
+  hash: string;
+  vipOnly: boolean;
+  svipOnly: boolean;
+}
+
+interface KuwoBrSpec {
+  br: string;
+  qTag: string;
 }
 
 const PREF_NAME: string = 'lxmine_platform_accounts_v1';
@@ -147,13 +177,15 @@ const PREF_KEY: string = 'store_json';
 const CHROME_UA: string = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const EAPI_KEY: string = 'e82ckenh8dichen8';
 const KUGOU_H5_SALT: string = 'NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt';
+const KUGOU_ANDROID_SALT: string = 'OIlwieks28dk2k092lksi2UIkp';
 const KUGOU_SIGN_KEY_SALT: string = '57ae12eb6890223e355ccfcb74edf70d';
+const KUGOU_GATEWAY_UA: string = 'Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi';
 const PREVIEW_URL_RE: RegExp = /(?:free_?trial|try_?listen|audition|shiting|\/yp\/p_\d+_\d+\/|preview_?(?:30|45|60)|(?:30|45|60)s_?trial|trial_?play|\/trial\/|[?&](?:free|try|trial|preview)=1(?:&|$))/i;
 
 const NETEASE_QUALITIES: NeteaseQualitySpec[] = [
   { key: 'jymaster', level: 'jymaster', vipOnly: true, svipOnly: true },
   { key: 'sky', level: 'sky', vipOnly: true, svipOnly: true },
-  { key: 'jyeffect', level: 'jyeffect', vipOnly: true, svipOnly: false },
+  { key: 'jyeffect', level: 'jyeffect', vipOnly: true, svipOnly: true },
   { key: 'flac24bit', level: 'hires', vipOnly: true, svipOnly: false },
   { key: 'flac', level: 'lossless', vipOnly: true, svipOnly: false },
   { key: '320k', level: 'exhigh', vipOnly: false, svipOnly: false },
@@ -161,12 +193,12 @@ const NETEASE_QUALITIES: NeteaseQualitySpec[] = [
 ];
 
 const QQ_QUALITIES: QqQualitySpec[] = [
-  { key: 'master', prefix: 'AI00', ext: '.flac', vipOnly: true },
-  { key: 'flac24bit', prefix: 'RS01', ext: '.flac', vipOnly: true },
-  { key: 'flac', prefix: 'F000', ext: '.flac', vipOnly: true },
-  { key: '320k', prefix: 'M800', ext: '.mp3', vipOnly: true },
-  { key: '128k', prefix: 'M500', ext: '.mp3', vipOnly: false },
-  { key: '128k', prefix: 'C400', ext: '.m4a', vipOnly: false },
+  { key: 'master', prefix: 'AI00', ext: '.flac', vipOnly: true, svipOnly: true },
+  { key: 'flac24bit', prefix: 'RS01', ext: '.flac', vipOnly: true, svipOnly: true },
+  { key: 'flac', prefix: 'F000', ext: '.flac', vipOnly: true, svipOnly: false },
+  { key: '320k', prefix: 'M800', ext: '.mp3', vipOnly: true, svipOnly: false },
+  { key: '128k', prefix: 'M500', ext: '.mp3', vipOnly: false, svipOnly: false },
+  { key: '128k', prefix: 'C400', ext: '.m4a', vipOnly: false, svipOnly: false },
 ];
 
 function computeKuwoSecret(cookieVal: string, keyName: string = 'Hm_Iuvt_cdb524f42f23cer9b268564v7y735ewrq2324'): string {
@@ -256,7 +288,7 @@ export function defaultPlatformAccount(provider: string): PlatformAccountRecord 
 
 export function defaultPlatformAccountsSnapshot(): PlatformAccountsSnapshot {
   return {
-    settings: { accountVipPriority: true, mergeFavorites: false, mergeRecent: false },
+    settings: { accountVipPriority: true, mergeFavorites: false, mergeRecent: false, scrobbleEnabled: true, mergeDuplicateSongs: true, preferredPlayPlatform: '' },
     wy: defaultPlatformAccount('wy'),
     tx: defaultPlatformAccount('tx'),
     kg: defaultPlatformAccount('kg'),
@@ -336,12 +368,103 @@ export function qqMusicKeyFromMap(map: Record<string, string>): string {
   return (map['qm_keyst'] || map['qqmusic_key'] || map['p_skey'] || map['skey'] || '').trim();
 }
 
+export function parseKuGooCompound(raw: string): Record<string, string> {
+  const text = (raw || '').trim();
+  const out: Record<string, string> = {};
+  if (!text) return out;
+  const parts = text.split('&');
+  for (let i = 0; i < parts.length; i += 1) {
+    const idx = parts[i].indexOf('=');
+    if (idx <= 0) continue;
+    const k = parts[i].slice(0, idx).trim();
+    const v = parts[i].slice(idx + 1).trim();
+    if (k && v) out[k] = v;
+  }
+  return out;
+}
+
+export function decodeKugouDisplayText(raw: string): string {
+  let text = (raw || '').trim();
+  if (!text) return '';
+  text = text.replace(/%u([0-9a-fA-F]{4})/g, (_m: string, hex: string): string => {
+    const code = parseInt(hex, 16);
+    return Number.isFinite(code) ? String.fromCharCode(code) : '';
+  });
+  try {
+    return decodeURIComponent(text).trim();
+  } catch (_) {
+    return text.trim();
+  }
+}
+
 export function kugouUserIdFromMap(map: Record<string, string>): string {
-  return (map['userid'] || map['KugooID'] || map['kugoo_id'] || '').replace(/\D/g, '');
+  const kugoo = parseKuGooCompound(map['KuGoo'] || map['kugou'] || map['Kugou'] || '');
+  const raw = map['userid'] || map['UserId'] || map['KugooID'] || map['kugouID'] || map['kugoo_id']
+    || kugoo['KugooID'] || kugoo['kugouID'] || kugoo['userid'] || kugoo['uid'] || '';
+  const digits = raw.replace(/\D/g, '');
+  return digits === '0' ? '' : digits;
 }
 
 export function kugouTokenFromMap(map: Record<string, string>): string {
-  return (map['token'] || map['t'] || '').trim();
+  const kugoo = parseKuGooCompound(map['KuGoo'] || map['kugou'] || map['Kugou'] || '');
+  return (map['token'] || map['Token'] || map['t'] || map['T'] || kugoo['t'] || kugoo['token'] || '').trim();
+}
+
+function parseKugouListId(raw: string): string {
+  const id = (raw || '').trim();
+  if (!id) return '';
+  if (/^\d+$/.test(id)) return id;
+  const m = /collection_\d+_\d+_(\d+)_\d+/.exec(id);
+  return m && m[1] ? m[1] : id;
+}
+
+export async function clearPlatformWebSessionAsync(platform: string): Promise<void> {
+  const p = (platform || '').toLowerCase();
+  const domains: string[] = p === 'hw' ? [] : p === 'tx'
+      ? [
+        'https://y.qq.com', 'https://u.y.qq.com', 'https://c.y.qq.com', 'https://qq.com',
+        'https://ptlogin2.qq.com', 'https://ssl.ptlogin2.qq.com', 'https://xui.ptlogin2.qq.com',
+        'https://graph.qq.com', 'https://open.weixin.qq.com', 'https://weixin.qq.com',
+      ]
+      : p === 'wy'
+        ? ['https://music.163.com', 'https://interface3.music.163.com', 'https://163.com', 'https://reg.163.com']
+        : p === 'kg'
+          ? [
+            'https://www.kugou.com', 'https://m.kugou.com', 'https://vip.kugou.com',
+            'https://login.kugou.com', 'https://user.kugou.com', 'https://kugou.com',
+            'https://graph.qq.com', 'https://ptlogin2.qq.com', 'https://open.weixin.qq.com',
+          ]
+          : p === 'kw'
+            ? [
+              'https://www.kuwo.cn', 'https://m.kuwo.cn', 'https://nplserver.kuwo.cn', 'https://kuwo.cn',
+              'https://graph.qq.com', 'https://ptlogin2.qq.com', 'https://open.weixin.qq.com',
+            ]
+            : [];
+  const work = async (): Promise<void> => {
+    for (let i = 0; i < domains.length; i += 1) {
+      const url = domains[i];
+      try {
+        const raw = await webview.WebCookieManager.fetchCookie(url);
+        if (raw) {
+          const parts = raw.split(';');
+          for (let j = 0; j < parts.length; j += 1) {
+            const eq = parts[j].indexOf('=');
+            if (eq <= 0) continue;
+            const name = parts[j].slice(0, eq).trim();
+            if (!name) continue;
+            try { await webview.WebCookieManager.configCookie(url, `${name}=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/`); } catch (_) {}
+          }
+        }
+      } catch (_) {}
+      try { webview.WebStorage.deleteOrigin(url); } catch (_) {}
+    }
+    try { await webview.WebCookieManager.clearSessionCookie(); } catch (_) {}
+    try { await webview.WebCookieManager.saveCookieAsync(); } catch (_) {}
+  };
+  await Promise.race([
+    work().catch(() => {}),
+    new Promise<void>((resolve) => setTimeout(() => resolve(), 600)),
+  ]);
 }
 
 export function kuwoUserIdFromMap(map: Record<string, string>): string {
@@ -446,9 +569,12 @@ export function evaluateNeteaseMembershipObj(
     if (!pkg) return [false, 0];
     const exp = asNum(pkg['expireTime']) || asNum(pkg['expire_time']);
     if (exp > 0 && exp <= now) return [false, exp];
-    const lvl = asNum(pkg['vipLevel']) || asNum(pkg['vipCode']);
-    const active = lvl > 0 || exp > now;
-    return [active, active ? exp : 0];
+    if (exp > now) return [true, exp];
+    // 网易云普通用户也返回静态 vipCode (100/220) + expireTime: 0，绝不可凭 vipCode 误判为 VIP/SVIP
+    const rights = pkg['rights'] === true || pkg['isRights'] === true;
+    const lvl = asNum(pkg['vipLevel']) || asNum(pkg['vip_level']);
+    const active = rights && lvl > 0;
+    return [active, 0];
   };
   const redplus = checkPkg(vipData ? (asObj(vipData['redplus']) || asObj(vipData['redPlus'])) : null);
   const assoc = checkPkg(vipData ? asObj(vipData['associator']) : null);
@@ -464,7 +590,7 @@ export function evaluateNeteaseMembershipObj(
   rec.isSvip = isSvip;
   rec.expiresAt = exp;
   rec.membershipKnown = true;
-  rec.membershipVerified = hasVipData || (profile !== null && asNum(profile['userId']) > 0);
+  rec.membershipVerified = hasVipData;
   rec.vipLabel = isSvip ? '黑胶 SVIP' : (isVip ? '黑胶 VIP' : '普通账号');
   return rec;
 }
@@ -489,20 +615,21 @@ export function evaluateQQVipObj(
     const ms = n < 10000000000 ? n * 1000 : n;
     return ms >= 946684800000 ? ms : 0;
   };
-  const vipExp = Math.max(parseExp(obj['vip_end_time']), parseExp(obj['greenvip_end_time']), parseExp(obj['musicvip_end_time']), parseExp(obj['end_time']));
-  const svipExp = Math.max(parseExp(obj['svip_end_time']), parseExp(obj['super_end_time']), parseExp(obj['luxury_vip_end_time']));
+  const vipExp = Math.max(parseExp(obj['vip_end_time']), parseExp(obj['greenvip_end_time']), parseExp(obj['musicvip_end_time']), parseExp(obj['luxury_vip_end_time']), parseExp(obj['end_time']));
+  const svipExp = Math.max(parseExp(obj['svip_end_time']), parseExp(obj['super_end_time']));
   const svipFlag = asNum(obj['is_super_vip']) > 0 || asNum(obj['iSuperVip']) > 0 || asNum(obj['iNewSuperVip']) > 0 || asNum(obj['svip']) > 0 || obj['isSvip'] === true;
   const vipFlag = svipFlag || asNum(obj['is_vip']) > 0 || asNum(obj['iVipFlag']) > 0 || asNum(obj['iNewVip']) > 0 || asNum(obj['vip']) > 0 || asNum(obj['greenvip']) > 0 || obj['isVip'] === true;
   const hasKnown = obj['is_vip'] !== undefined || obj['iVipFlag'] !== undefined || obj['iNewVip'] !== undefined || obj['vip'] !== undefined || obj['is_super_vip'] !== undefined || obj['iSuperVip'] !== undefined || obj['greenvip'] !== undefined;
   const svipValid = svipFlag && playbackReady && (svipExp <= 0 || svipExp > now);
-  const vipValid = (vipFlag || svipFlag) && playbackReady && (vipExp <= 0 || vipExp > now);
+  const maxExp = Math.max(vipExp, svipExp);
+  const vipValid = svipValid || (vipFlag && playbackReady && (maxExp <= 0 || maxExp > now));
   rec.vipLevel = svipValid ? 'svip' : (vipValid ? 'vip' : 'none');
   rec.isVip = vipValid;
   rec.isSvip = svipValid;
-  rec.expiresAt = Math.max(svipExp, vipExp);
+  rec.expiresAt = maxExp;
   rec.membershipKnown = hasKnown;
   rec.membershipVerified = hasKnown;
-  rec.vipLabel = svipValid ? '豪华绿钻' : (vipValid ? '绿钻会员' : (hasKnown ? '普通账号' : '待同步'));
+  rec.vipLabel = svipValid ? '超级会员 SVIP' : (vipValid ? '绿钻会员' : (hasKnown ? '普通账号' : '待同步'));
   return rec;
 }
 
@@ -538,14 +665,52 @@ export function evaluateKugouRoleObj(
   return rec;
 }
 
+interface KugouAddSongItem {
+  number: number;
+  name: string;
+  hash: string;
+  size: number;
+  sort: number;
+  timelen: number;
+  bitrate: number;
+  album_id: number;
+  mixsongid: number;
+}
+interface KugouAddSongPayload {
+  userid: number;
+  token: string;
+  listid: number | string;
+  list_ver: number;
+  type: number;
+  slow_upload: number;
+  scene: string;
+  data: KugouAddSongItem[];
+}
+interface KugouDeleteSongItem {
+  fileid: number | string;
+}
+interface KugouDeleteSongPayload {
+  listid: number | string;
+  userid: number;
+  token: string;
+  type: number;
+  list_ver: number;
+  data: KugouDeleteSongItem[];
+}
+
 class PlatformAccountsService {
   private pref: preferences.Preferences | null = null;
-  private settings: PlatformAccountsSettings = { accountVipPriority: true, mergeFavorites: false, mergeRecent: false };
+  private settings: PlatformAccountsSettings = { accountVipPriority: true, mergeFavorites: false, mergeRecent: false, scrobbleEnabled: true, mergeDuplicateSongs: true, preferredPlayPlatform: '' };
   private cookies: Map<string, string> = new Map<string, string>();
   private records: Map<string, PlatformAccountRecord> = new Map<string, PlatformAccountRecord>();
   private cachedFavorites: Map<string, Song[]> = new Map<string, Song[]>();
   private cachedRecent: Map<string, Song[]> = new Map<string, Song[]>();
   private urlCache: Map<string, CachedUrlEntry> = new Map<string, CachedUrlEntry>();
+  private qqMediaMidCache: Map<string, string> = new Map<string, string>();
+  private kugouFileIdByHash: Map<string, string> = new Map<string, string>();
+  private kugouFavListId: string = '';
+  private kugouFavListUid: string = '';
+  private kugouDfidCache: string = '';
   private kwHmKey: string = '';
   private kwHmVal: string = '';
 
@@ -569,6 +734,9 @@ class PlatformAccountsService {
             accountVipPriority: parsed.settings.accountVipPriority !== false,
             mergeFavorites: parsed.settings.mergeFavorites === true,
             mergeRecent: parsed.settings.mergeRecent === true,
+            scrobbleEnabled: parsed.settings.scrobbleEnabled !== false,
+            mergeDuplicateSongs: parsed.settings.mergeDuplicateSongs !== false,
+            preferredPlayPlatform: normalizeAccountPlatform(parsed.settings.preferredPlayPlatform ?? ''),
           };
         }
         this.restoreEntry('wy', parsed.wy);
@@ -616,6 +784,9 @@ class PlatformAccountsService {
         accountVipPriority: this.settings.accountVipPriority,
         mergeFavorites: this.settings.mergeFavorites,
         mergeRecent: this.settings.mergeRecent,
+        scrobbleEnabled: this.settings.scrobbleEnabled !== false,
+        mergeDuplicateSongs: this.settings.mergeDuplicateSongs !== false,
+        preferredPlayPlatform: normalizeAccountPlatform(this.settings.preferredPlayPlatform ?? ''),
       },
       wy: makeEntry('wy'),
       tx: makeEntry('tx'),
@@ -634,6 +805,16 @@ class PlatformAccountsService {
     const tx = cloneRecord(this.records.get('tx') ?? defaultPlatformAccount('tx'), Boolean(this.cookies.get('tx')));
     const kg = cloneRecord(this.records.get('kg') ?? defaultPlatformAccount('kg'), Boolean(this.cookies.get('kg')));
     const kw = cloneRecord(this.records.get('kw') ?? defaultPlatformAccount('kw'), Boolean(this.cookies.get('kw')));
+    const snapshot: PlatformAccountRecord[] = [tx, wy, kg, kw];
+    snapshot.forEach((rec: PlatformAccountRecord) => {
+      const expired = rec.expiresAt > 0 && rec.expiresAt <= now;
+      if (!rec.loggedIn || !rec.membershipVerified || expired || !rec.isVip) {
+        if (rec.loggedIn && (rec.isVip || rec.isSvip)) rec.vipLabel = expired ? '会员已过期' : '会员待核实';
+        rec.isVip = false;
+        rec.isSvip = false;
+        rec.vipLevel = 'none';
+      }
+    });
     const vipPlatforms: string[] = [];
     if (isAccountEntitledVip(tx, now)) vipPlatforms.push('tx');
     if (isAccountEntitledVip(wy, now)) vipPlatforms.push('wy');
@@ -645,6 +826,9 @@ class PlatformAccountsService {
         accountVipPriority: this.settings.accountVipPriority,
         mergeFavorites: this.settings.mergeFavorites,
         mergeRecent: this.settings.mergeRecent,
+        scrobbleEnabled: this.settings.scrobbleEnabled !== false,
+        mergeDuplicateSongs: this.settings.mergeDuplicateSongs !== false,
+        preferredPlayPlatform: normalizeAccountPlatform(this.settings.preferredPlayPlatform ?? ''),
       },
       wy,
       tx,
@@ -713,12 +897,65 @@ class PlatformAccountsService {
     return out;
   }
 
-  updateSettings(accountVipPriority?: boolean, mergeFavorites?: boolean, mergeRecent?: boolean): PlatformAccountsSnapshot {
+  updateSettings(
+    accountVipPriority?: boolean,
+    mergeFavorites?: boolean,
+    mergeRecent?: boolean,
+    scrobbleEnabled?: boolean,
+    mergeDuplicateSongs?: boolean,
+    preferredPlayPlatform?: string
+  ): PlatformAccountsSnapshot {
     if (accountVipPriority !== undefined) this.settings.accountVipPriority = accountVipPriority;
     if (mergeFavorites !== undefined) this.settings.mergeFavorites = mergeFavorites;
     if (mergeRecent !== undefined) this.settings.mergeRecent = mergeRecent;
+    if (scrobbleEnabled !== undefined) this.settings.scrobbleEnabled = scrobbleEnabled;
+    if (mergeDuplicateSongs !== undefined) this.settings.mergeDuplicateSongs = mergeDuplicateSongs;
+    if (preferredPlayPlatform !== undefined) this.settings.preferredPlayPlatform = normalizeAccountPlatform(preferredPlayPlatform);
     this.save();
     return this.status();
+  }
+
+  async reportPlayback(song: Song, playedMs: number, totalMs: number, completed: boolean = false): Promise<boolean> {
+    if (this.settings.scrobbleEnabled === false) return false;
+    const rawSrc = (song.source || '').trim().toLowerCase();
+    const platform = (rawSrc === 'netease' || rawSrc === 'wy') ? 'wy' : ((rawSrc === 'qq' || rawSrc === 'tx') ? 'tx' : rawSrc);
+    const rec = this.records.get(platform);
+    const cookie = this.cookies.get(platform) ?? '';
+    if (!rec || !rec.loggedIn || !cookie) return false;
+    const playedSec = Math.floor((totalMs > 0 ? Math.min(playedMs, totalMs) : playedMs) / 1000);
+    const totalSec = Math.max(playedSec, Math.round(totalMs / 1000));
+    if (playedMs < (completed ? 15000 : 30000)) return false;
+    try {
+      if (platform === 'wy') {
+        const songId = (song.id || '').trim();
+        if (!/^\d+$/.test(songId)) return false;
+        const innerJson = `{"download":0,"end":${JSON.stringify(completed ? 'playend' : 'ui')},"id":${songId},"sourceId":"","time":${playedSec},"type":"song","wifi":0,"source":"list","mainsite":1,"content":""}`;
+        const logs = `[{"action":"play","json":${innerJson}}]`;
+        const resp = await this.neteaseEapiPost('/api/feedback/weblog', `{"logs":${JSON.stringify(logs)}}`, cookie);
+        const obj = parseJsonObject(resp.text);
+        return Number(obj['code']) === 200;
+      }
+      if (platform === 'tx') {
+        const ckMap = parseCookieHeader(cookie);
+        const uin = qqUinFromMap(ckMap);
+        const rawId = (song.id || '').trim();
+        const sid = (song.songId || '').trim();
+        const numericId = /^\d+$/.test(rawId) ? rawId : (/^\d+$/.test(sid) ? sid : '');
+        if (!uin || !numericId) return false;
+        const nowSec = Math.floor(Date.now() / 1000);
+        const gtk = qqGtk(qqMusicKeyFromMap(ckMap));
+        const qs = `id=${encodeURIComponent(numericId)}&type=3&uin=${encodeURIComponent(uin)}&playtime=${playedSec}&songtime=${totalSec}&starttime=${Math.max(1, nowSec - playedSec)}&endtime=${nowSec}&g_tk=${gtk}&format=json&inCharset=utf8&outCharset=utf-8`;
+        const resp = await this.httpRequest(
+          `https://stat6.y.qq.com/pc/fcgi-bin/cgi_music_webreport.fcg?${qs}`,
+          http.RequestMethod.GET,
+          { 'User-Agent': CHROME_UA, 'Referer': 'https://y.qq.com/', 'Cookie': cookie },
+          undefined,
+          5000
+        );
+        return resp.statusCode >= 200 && resp.statusCode < 300;
+      }
+    } catch (_) {}
+    return false;
   }
 
   updateSyncOptions(
@@ -793,7 +1030,31 @@ class PlatformAccountsService {
 
   private async neteaseEapiPost(apiPath: string, payloadJson: string, cookie: string = ''): Promise<HttpResp> {
     const url = `https://interface3.music.163.com${apiPath.replace('/api/', '/eapi/')}`;
-    const hex = await eapiEncryptHex(apiPath, payloadJson);
+    let finalPayload = payloadJson;
+    try {
+      const parsed = parseJsonObject(payloadJson);
+      if (parsed['header'] === undefined) {
+        const ckMap = parseCookieHeader(cookie);
+        const nowMs = Date.now();
+        const headerObj: Record<string, string> = {
+          'osver': 'Microsoft-Windows-10-Professional-build-22631-64bit',
+          'deviceId': ckMap['sdeviceid'] || ckMap['NMTID'] || 'lxmine_hm_pc_01',
+          'os': 'pc',
+          'appver': '8.10.90',
+          'versioncode': '140',
+          'mobilename': '',
+          'buildver': String(Math.floor(nowMs / 1000)),
+          'resolution': '1920x1080',
+          '__csrf': ckMap['__csrf'] || '',
+          'channel': 'netease',
+          'requestId': `${nowMs}_${1000 + Math.floor(Math.random() * 9000)}`,
+        };
+        if (ckMap['MUSIC_U']) headerObj['MUSIC_U'] = ckMap['MUSIC_U'];
+        parsed['header'] = JSON.stringify(headerObj);
+        finalPayload = JSON.stringify(parsed);
+      }
+    } catch (_) {}
+    const hex = await eapiEncryptHex(apiPath, finalPayload);
     const cookieHeader = cookie ? `os=pc; appver=8.10.90; ${cookie}` : 'os=pc; appver=8.10.90';
     return this.httpRequest(
       url,
@@ -807,6 +1068,105 @@ class PlatformAccountsService {
       `params=${hex}`,
       7000
     );
+  }
+
+  private async ensureKugouDfid(map: Record<string, string>, mid: string, cookie: string): Promise<string> {
+    const existing = (map['kg_dfid'] || map['KG_DFID'] || map['dfid'] || map['DFID'] || '').trim();
+    if (existing && existing !== '-') return existing;
+    if (this.kugouDfidCache && this.kugouDfidCache !== '-') return this.kugouDfidCache;
+    try {
+      const nowSec = String(Math.floor(Date.now() / 1000));
+      const bodyStr = JSON.stringify({ mid, uuid: mid, appid: '1014', userid: '0' });
+      const payloadB64 = buffer.from(bodyStr, 'utf-8').toString('base64');
+      const pairs: [string, string][] = [
+        ['appid', '1014'],
+        ['clienttime', nowSec],
+        ['clientver', '20000'],
+        ['dfid', '-'],
+        ['mid', mid],
+        ['platid', '4'],
+        ['srcappid', '2919'],
+        ['userid', '0'],
+        ['uuid', mid],
+      ];
+      let sigBody = KUGOU_H5_SALT;
+      const qsParts: string[] = [];
+      for (let i = 0; i < pairs.length; i += 1) {
+        sigBody += `${pairs[i][0]}=${pairs[i][1]}`;
+        qsParts.push(`${pairs[i][0]}=${encodeURIComponent(pairs[i][1])}`);
+      }
+      const sig = await md5Hex(sigBody + payloadB64 + KUGOU_H5_SALT);
+      qsParts.push(`signature=${sig}`);
+      const resp = await this.httpRequest(
+        `https://userservice.kugou.com/risk/v1/r_register_dev?${qsParts.join('&')}`,
+        http.RequestMethod.POST,
+        { 'User-Agent': CHROME_UA, 'Referer': 'https://www.kugou.com/', 'Content-Type': 'text/plain; charset=utf-8', 'Cookie': cookie },
+        payloadB64,
+        4500
+      );
+      const data = asObj(parseJsonObject(resp.text)['data']);
+      const dfid = data ? asStr(data['dfid']).trim() : '';
+      if (dfid && dfid !== '-') {
+        this.kugouDfidCache = dfid;
+        return dfid;
+      }
+    } catch (_) {}
+    return '-';
+  }
+
+  private async kugouH5GatewayPost(
+    path: string,
+    cookie: string,
+    bodyText: string,
+    extraParams: [string, string][] = [],
+    router: string = 'cloudlist.service.kugou.com'
+  ): Promise<Record<string, Object>> {
+    const map = parseCookieHeader(cookie);
+    const uid = kugouUserIdFromMap(map);
+    const token = kugouTokenFromMap(map);
+    const mid = (map['kg_mid'] || map['KG_MID'] || map['KUGOU_API_MID'] || map['mid'] || '').trim()
+      || (await md5Hex(`lxmine-kugou:${uid || 'guest'}`));
+    const dfid = await this.ensureKugouDfid(map, mid, cookie);
+    const nowMs = String(Date.now());
+    const pMap = new Map<string, string>();
+    pMap.set('appid', '1014');
+    pMap.set('clienttime', nowMs);
+    pMap.set('clientver', '20000');
+    pMap.set('dfid', dfid);
+    pMap.set('mid', mid);
+    pMap.set('srcappid', '2919');
+    pMap.set('token', token);
+    pMap.set('userid', uid || '0');
+    pMap.set('uuid', nowMs);
+    for (let i = 0; i < extraParams.length; i += 1) {
+      pMap.set(extraParams[i][0], extraParams[i][1]);
+    }
+    const keys = Array.from(pMap.keys()).sort();
+    let sigBody = KUGOU_H5_SALT;
+    const qsParts: string[] = [];
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      const v = pMap.get(k) ?? '';
+      sigBody += `${k}=${v}`;
+      qsParts.push(`${k}=${encodeURIComponent(v)}`);
+    }
+    const sig = await md5Hex(sigBody + bodyText + KUGOU_H5_SALT);
+    qsParts.push(`signature=${sig}`);
+    const hdrs: Record<string, string> = {
+      'User-Agent': CHROME_UA,
+      'Referer': 'https://www.kugou.com/',
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cookie': cookie,
+    };
+    if (router) hdrs['x-router'] = router;
+    const resp = await this.httpRequest(
+      `https://gateway.kugou.com${path}?${qsParts.join('&')}`,
+      http.RequestMethod.POST,
+      hdrs,
+      bodyText,
+      7000
+    );
+    return parseJsonObject(resp.text);
   }
 
   async createNeteaseQr(): Promise<NeteaseQrSession> {
@@ -861,6 +1221,12 @@ class PlatformAccountsService {
     this.cachedFavorites.set(p, []);
     this.cachedRecent.set(p, []);
     this.urlCache.clear();
+    if (p === 'kg') {
+      this.kugouFavListId = '';
+      this.kugouFavListUid = '';
+      this.kugouFileIdByHash.clear();
+    }
+    clearPlatformWebSessionAsync(p).catch(() => {});
     this.save();
     return this.status();
   }
@@ -889,6 +1255,7 @@ class PlatformAccountsService {
       next.lastError = ((e as Error).message || '刷新失败').slice(0, 140);
     }
     this.records.set(p, next);
+    this.urlCache.clear();
     this.save();
     return next;
   }
@@ -1075,7 +1442,7 @@ class PlatformAccountsService {
         const pic = asStr(data['headImg']) || asStr(data['avatar']);
         if (pic) avatar = pic;
         const vipLv = asNum(data['vipLevel']) || asNum(data['vip_level']) || asNum(data['isVip']);
-        const svipFlag = asNum(data['isSvip']) > 0 || asNum(data['svip']) > 0 || vipLv >= 2;
+        const svipFlag = asNum(data['isSvip']) > 0 || asNum(data['svip']) > 0 || asNum(data['isLuxuryVip']) > 0 || asNum(data['vipLuxury']) > 0;
         const vipFlag = svipFlag || vipLv > 0 || data['isVip'] === true;
         const expRaw = asNum(data['vipExpireTime']) || asNum(data['expireTime']);
         expiresAt = expRaw > 0 && expRaw < 10000000000 ? expRaw * 1000 : expRaw;
@@ -1128,16 +1495,37 @@ class PlatformAccountsService {
       roleObj = parseJsonObject(resp.text);
     } catch (_) {}
     const mem = evaluateKugouRoleObj(roleObj, playbackReady);
-    let nick = `酷狗用户 ${uid}`;
-    const kgRaw = map['KuGoo'] || '';
-    const nickMatch = /NickName=([^&;]+)/.exec(kgRaw);
-    if (nickMatch && nickMatch[1]) {
-      try { nick = decodeURIComponent(nickMatch[1]); } catch (_) { nick = nickMatch[1]; }
+    const kugoo = parseKuGooCompound(map['KuGoo'] || map['kugou'] || map['Kugou'] || '');
+    let nick = decodeKugouDisplayText(kugoo['NickName'] || kugoo['nickname'] || map['NickName'] || map['nickname'] || '');
+    let avatar = (kugoo['Pic'] || kugoo['pic'] || map['Pic'] || '').trim();
+    if ((!nick || !avatar) && playbackReady) {
+      try {
+        const plDoc = await this.kugouH5GatewayPost(
+          '/v7/get_all_list',
+          cookie,
+          JSON.stringify({ userid: Number(uid) || 0, token, total_ver: 979, type: 2, page: 1, pagesize: 10 }),
+          [['plat', '1']]
+        );
+        const plData = asObj(plDoc['data']);
+        const plArr = plData ? asArr(plData['info']) : [];
+        for (let i = 0; i < plArr.length; i += 1) {
+          const item = asObj(plArr[i]);
+          if (!item) continue;
+          if (!nick) nick = decodeKugouDisplayText(asStr(item['list_create_username']) || asStr(item['nickname']));
+          if (!avatar) {
+            const pic = (asStr(item['create_user_pic']) || asStr(item['pic'])).replace('{size}', '120');
+            if (pic.startsWith('http')) avatar = pic;
+          }
+          if (nick && avatar) break;
+        }
+      } catch (_) {}
     }
+    if (!nick) nick = `酷狗用户 ${uid}`;
     out.loggedIn = true;
     out.playbackReady = playbackReady;
     out.userId = uid;
     out.nickname = nick;
+    if (avatar) out.avatar = avatar;
     out.vipLevel = mem.vipLevel;
     out.isVip = mem.isVip;
     out.isSvip = mem.isSvip;
@@ -1336,34 +1724,55 @@ class PlatformAccountsService {
       const token = kugouTokenFromMap(map);
       if (uid && token && (opts.syncFavorites || opts.syncPlaylists)) {
         try {
-          const resp = await this.httpRequest(
-            `https://gateway.kugou.com/v7/get_all_list?userid=${uid}&token=${encodeURIComponent(token)}&appid=1005&clientver=20489&page=1&pagesize=30`,
-            http.RequestMethod.GET,
-            { 'User-Agent': CHROME_UA, 'x-router': 'cloudlist.service.kugou.com', 'Cookie': cookie },
-            undefined,
-            7000
+          const obj = await this.kugouH5GatewayPost(
+            '/v7/get_all_list',
+            cookie,
+            JSON.stringify({ userid: Number(uid) || 0, token, total_ver: 979, type: 2, page: 1, pagesize: 50 }),
+            [['plat', '1']]
           );
-          const obj = parseJsonObject(resp.text);
           const data = asObj(obj['data']);
-          const arr = data ? asArr(data['info']) : [];
-          const maxPl = Math.min(arr.length, 20);
-          for (let i = 0; i < maxPl; i++) {
-            const pl = asObj(arr[i]);
-            if (!pl) continue;
+          const rawItems: Record<string, Object>[] = [];
+          const collectArr = (arr: Object[]): void => {
+            for (let i = 0; i < arr.length; i += 1) {
+              const o = asObj(arr[i]);
+              if (o) rawItems.push(o);
+            }
+          };
+          if (data) {
+            collectArr(asArr(data['info']));
+            if (rawItems.length === 0) {
+              const infoObj = asObj(data['info']) || data;
+              collectArr(asArr(infoObj['collect']));
+              collectArr(asArr(infoObj['love']));
+              collectArr(asArr(infoObj['self']));
+              collectArr(asArr(infoObj['list']));
+              collectArr(asArr(data['list']));
+            }
+          }
+          const seenListIds = new Set<string>();
+          const maxPl = Math.min(rawItems.length, 25);
+          for (let i = 0; i < maxPl; i += 1) {
+            const pl = rawItems[i];
             const gid = asStr(pl['global_collection_id']);
-            const listid = asStr(pl['listid']) || gid;
-            if (!gid) continue;
-            const name = asStr(pl['name']) || '酷狗歌单';
-            const isFav = name.indexOf('我喜欢') >= 0;
+            const numListId = asStr(pl['list_create_listid']) || asStr(pl['listid']) || parseKugouListId(gid);
+            const listKey = numListId || gid;
+            if (!listKey || seenListIds.has(listKey)) continue;
+            seenListIds.add(listKey);
+            const name = decodeKugouDisplayText(asStr(pl['name']) || asStr(pl['listname'])) || '酷狗歌单';
+            const isFav = numListId === '2' || asNum(pl['is_default']) === 1 || name.indexOf('我喜欢') >= 0 || name.indexOf('我的收藏') >= 0;
+            if (isFav && numListId) {
+              this.kugouFavListId = numListId;
+              this.kugouFavListUid = uid;
+            }
             if (isFav && !opts.syncFavorites) continue;
             if (!isFav && !opts.syncPlaylists) continue;
-            const tracks = await this.fetchKugouPlaylistTracks(gid, uid, token, cookie);
+            const tracks = await this.fetchKugouPlaylistTracks(numListId || gid, uid, token, cookie);
             if (isFav) favorites = tracks;
             else {
               playlists.push({
-                portableId: `kg:owned:${listid}`,
+                portableId: `kg:owned:${listKey}`,
                 name,
-                coverUrl: asStr(pl['pic']).replace('{size}', '300'),
+                coverUrl: (asStr(pl['pic']) || asStr(pl['sizable_cover'])).replace('{size}', '300'),
                 tracks,
               });
             }
@@ -1508,6 +1917,14 @@ class PlatformAccountsService {
           'User-Agent': CHROME_UA, 'Referer': 'https://y.qq.com/', 'Content-Type': 'application/x-www-form-urlencoded', 'Cookie': cookie,
         }, form, 6000);
         ok = asNum(parseJsonObject(res.text)['code']) === 0;
+      } else if (p === 'kg') {
+        const map = parseCookieHeader(cookie);
+        const uid = kugouUserIdFromMap(map);
+        const token = kugouTokenFromMap(map);
+        const listId = await this.resolveKugouFavListId(uid, token, cookie);
+        if (uid && token && listId) {
+          ok = await this.kugouMutateListSong(listId, song, want, uid, token, cookie);
+        }
       } else if (p === 'kw') {
         const map = parseCookieHeader(cookie);
         const uid = kuwoUserIdFromMap(map);
@@ -1553,6 +1970,20 @@ class PlatformAccountsService {
         const dirid = asNum(obj['dirid']);
         const tid = asStr(obj['tid']);
         if (tid) remoteId = dirid > 0 ? `${tid}:${dirid}` : tid;
+      } else if (p === 'kg') {
+        const map = parseCookieHeader(cookie);
+        const uid = kugouUserIdFromMap(map);
+        const token = kugouTokenFromMap(map);
+        if (uid && token) {
+          const doc = await this.kugouH5GatewayPost(
+            '/v4/add_list',
+            cookie,
+            JSON.stringify({ userid: Number(uid) || 0, token, name: clean, is_pri: 0, type: 0 }),
+            [['plat', '1']]
+          );
+          const data = asObj(doc['data']);
+          remoteId = (data ? (asStr(data['listid']) || asStr(data['global_collection_id'])) : '') || asStr(doc['listid']);
+        }
       } else if (p === 'kw') {
         const map = parseCookieHeader(cookie);
         const uid = kuwoUserIdFromMap(map);
@@ -1646,6 +2077,16 @@ class PlatformAccountsService {
           'User-Agent': CHROME_UA, 'Referer': 'https://y.qq.com/', 'Content-Type': 'application/x-www-form-urlencoded', 'Cookie': cookie,
         }, form, 6000);
         return { cloudSynced: asNum(parseJsonObject(res.text)['code']) === 0, note: '' };
+      } else if (p === 'kg') {
+        const map = parseCookieHeader(cookie);
+        const uid = kugouUserIdFromMap(map);
+        const token = kugouTokenFromMap(map);
+        const listId = parseKugouListId(remoteId);
+        if (uid && token && listId) {
+          const ok = await this.kugouMutateListSong(listId, song, add, uid, token, cookie);
+          return { cloudSynced: ok, note: '' };
+        }
+        return { cloudSynced: false, note: '' };
       } else if (p === 'kw') {
         const map = parseCookieHeader(cookie);
         const uid = kuwoUserIdFromMap(map);
@@ -1761,126 +2202,272 @@ class PlatformAccountsService {
     return out;
   }
 
-  private async fetchKugouPlaylistTracks(gid: string, uid: string, token: string, cookie: string): Promise<Song[]> {
+  private async resolveKugouFavListId(uid: string, token: string, cookie: string): Promise<string> {
+    if (this.kugouFavListId && this.kugouFavListUid === uid) return this.kugouFavListId;
     try {
-      const resp = await this.httpRequest(
-        `https://gateway.kugou.com/pubsongs/v2/get_other_list_file_nofilt?global_collection_id=${encodeURIComponent(gid)}&userid=${uid}&token=${encodeURIComponent(token)}&appid=1005&clientver=20489&page=1&pagesize=1000`,
-        http.RequestMethod.GET,
-        { 'User-Agent': CHROME_UA, 'Cookie': cookie },
-        undefined,
-        7000
+      const doc = await this.kugouH5GatewayPost(
+        '/v7/get_all_list',
+        cookie,
+        JSON.stringify({ userid: Number(uid) || 0, token, total_ver: 979, type: 2, page: 1, pagesize: 50 }),
+        [['plat', '1']]
       );
-      const obj = parseJsonObject(resp.text);
-      const data = asObj(obj['data']);
-      const arr = data ? asArr(data['songs']) : [];
-      const out: Song[] = [];
-      for (let i = 0; i < arr.length; i++) {
-        const s = asObj(arr[i]);
-        if (!s) continue;
-        const hash = asStr(s['hash']);
-        const full = asStr(s['name']).trim();
-        if (!hash || !full) continue;
-        const idx = full.indexOf(' - ');
-        const singer = idx > 0 ? full.slice(0, idx).trim() : '';
-        const name = idx > 0 ? full.slice(idx + 3).trim() : full;
-        const albumInfo = asObj(s['albuminfo']);
-        out.push({
-          id: hash,
-          name,
-          singer,
-          albumName: albumInfo ? asStr(albumInfo['name']) : '',
-          albumId: asStr(s['album_id']),
-          coverUrl: asStr(s['cover']).replace('{size}', '300'),
-          durationMs: asNum(s['timelen']),
-          qualitys: ['128k', '320k', 'flac'],
-          source: 'kg',
-          hash,
-        });
+      const data = asObj(doc['data']);
+      const arr = data ? asArr(data['info']) : [];
+      for (let i = 0; i < arr.length; i += 1) {
+        const pl = asObj(arr[i]);
+        if (!pl) continue;
+        const numId = asStr(pl['list_create_listid']) || asStr(pl['listid']) || parseKugouListId(asStr(pl['global_collection_id']));
+        const name = asStr(pl['name']);
+        if (numId === '2' || asNum(pl['is_default']) === 1 || name.indexOf('我喜欢') >= 0) {
+          if (numId) {
+            this.kugouFavListId = numId;
+            this.kugouFavListUid = uid;
+            return numId;
+          }
+        }
       }
+    } catch (_) {}
+    return '2';
+  }
+
+  private async kugouMutateListSong(listId: string, song: Song, add: boolean, uid: string, token: string, cookie: string): Promise<boolean> {
+    const hash = (song.hash || song.id || '').trim().toLowerCase();
+    if (!hash) return false;
+    const numListId = Number(listId);
+    const listVal: number | string = Number.isFinite(numListId) && numListId > 0 ? numListId : listId;
+    if (add) {
+      const addItem: KugouAddSongItem = {
+        number: 1,
+        name: (song.name || '').trim(),
+        hash,
+        size: 0,
+        sort: 0,
+        timelen: song.durationMs || 0,
+        bitrate: 0,
+        album_id: Number(song.albumId || 0) || 0,
+        mixsongid: Number(song.mixSongId || 0) || 0,
+      };
+      const addPayload: KugouAddSongPayload = {
+        userid: Number(uid) || 0,
+        token,
+        listid: listVal,
+        list_ver: 0,
+        type: 0,
+        slow_upload: 1,
+        scene: 'false;null',
+        data: [addItem],
+      };
+      const bodyStr = JSON.stringify(addPayload);
+      const doc = await this.kugouH5GatewayPost(
+        '/v6/add_song',
+        cookie,
+        bodyStr,
+        [['last_time', String(Math.floor(Date.now() / 1000))], ['last_area', 'gztx'], ['userid', uid], ['token', token]]
+      );
+      return asNum(doc['status']) === 1;
+    }
+    let fileId = this.kugouFileIdByHash.get(hash) ?? '';
+    if (!fileId) {
+      await this.fetchKugouPlaylistTracks(listId, uid, token, cookie);
+      fileId = this.kugouFileIdByHash.get(hash) ?? '';
+    }
+    if (!fileId) return false;
+    const numFileId = Number(fileId);
+    const delItem: KugouDeleteSongItem = {
+      fileid: Number.isFinite(numFileId) && numFileId > 0 ? numFileId : fileId,
+    };
+    const delPayload: KugouDeleteSongPayload = {
+      listid: listVal,
+      userid: Number(uid) || 0,
+      token,
+      type: 0,
+      list_ver: 0,
+      data: [delItem],
+    };
+    const bodyStr = JSON.stringify(delPayload);
+    const doc = await this.kugouH5GatewayPost('/v4/delete_songs', cookie, bodyStr);
+    if (asNum(doc['status']) === 1) {
+      this.kugouFileIdByHash.delete(hash);
+      return true;
+    }
+    return false;
+  }
+
+  private async fetchKugouPlaylistTracks(listIdOrGid: string, uid: string, token: string, cookie: string): Promise<Song[]> {
+    try {
+      const listId = parseKugouListId(listIdOrGid);
+      if (!listId) return [];
+      const out: Song[] = [];
+      const seen = new Set<string>();
+      const pageSize = 50;
+      const numListId = Number(listId);
+      const listVal: number | string = Number.isFinite(numListId) && numListId > 0 ? numListId : listId;
+      for (let page = 1; page <= 20; page += 1) {
+        const bodyStr = JSON.stringify({
+          listid: listVal,
+          userid: Number(uid) || 0,
+          area_code: 1,
+          show_relate_goods: 1,
+          pagesize: pageSize,
+          allplatform: 1,
+          show_cover: 1,
+          type: 0,
+          token,
+          page,
+        });
+        const obj = await this.kugouH5GatewayPost('/v4/get_list_all_file', cookie, bodyStr, [['plat', '1']]);
+        const data = asObj(obj['data']);
+        if (!data) break;
+        const arr = asArr(data['info']).length > 0 ? asArr(data['info'])
+          : (asArr(data['songs']).length > 0 ? asArr(data['songs'])
+            : (asArr(data['lists']).length > 0 ? asArr(data['lists']) : asArr(data['file'])));
+        if (arr.length === 0) break;
+        let added = 0;
+        for (let i = 0; i < arr.length; i += 1) {
+          const s = asObj(arr[i]);
+          if (!s) continue;
+          const hash = (asStr(s['hash']) || asStr(s['FileHash'])).trim();
+          const full = decodeKugouDisplayText(asStr(s['name']) || asStr(s['filename']));
+          if (!hash || !full) continue;
+          const lowHash = hash.toLowerCase();
+          if (seen.has(lowHash)) continue;
+          seen.add(lowHash);
+          const fid = asStr(s['fileid']) || asStr(s['file_id']);
+          if (fid) this.kugouFileIdByHash.set(lowHash, fid);
+          const sArr = asArr(s['singerinfo']);
+          const sNames: string[] = [];
+          for (let j = 0; j < sArr.length; j += 1) {
+            const so = asObj(sArr[j]);
+            const sn = so ? asStr(so['name']).trim() : '';
+            if (sn) sNames.push(sn);
+          }
+          const idx = full.indexOf(' - ');
+          const singer = sNames.length > 0 ? sNames.join(' / ') : (idx > 0 ? full.slice(0, idx).trim() : '');
+          const name = idx > 0 ? full.slice(idx + 3).trim() : full;
+          const albumInfo = asObj(s['albuminfo']);
+          const transParam = asObj(s['trans_param']);
+          const durRaw = asNum(s['timelen']) || (asNum(s['duration']) * 1000);
+          const hashes: Record<string, string> = { '128k': hash };
+          const rg = asObj(s['relate_goods']);
+          const h320 = (rg ? asStr(rg['hash_320']) : '') || asStr(s['hash_320']);
+          const hFlac = (rg ? asStr(rg['hash_flac']) : '') || asStr(s['hash_flac']);
+          const hHigh = (rg ? asStr(rg['hash_high']) : '') || asStr(s['hash_high']);
+          if (h320) hashes['320k'] = h320;
+          if (hFlac) hashes['flac'] = hFlac;
+          if (hHigh) hashes['flac24bit'] = hHigh;
+          out.push({
+            id: hash,
+            name,
+            singer,
+            albumName: (albumInfo ? asStr(albumInfo['name']) : '') || asStr(s['album_name']),
+            albumId: (albumInfo ? asStr(albumInfo['id']) : '') || asStr(s['album_id']),
+            coverUrl: (asStr(s['cover']) || (transParam ? asStr(transParam['union_cover']) : '')).replace('{size}', '300'),
+            durationMs: durRaw > 0 && durRaw < 10000 ? durRaw * 1000 : durRaw,
+            qualitys: ['128k', '320k', 'flac'],
+            source: 'kg',
+            hash,
+            hashes,
+            mixSongId: asStr(s['mixsongid']) || asStr(s['album_audio_id']),
+          });
+          added += 1;
+        }
+        const total = asNum(data['count']);
+        if (arr.length < pageSize || added === 0 || (total > 0 && out.length >= total)) break;
+      }
+      out.reverse();
       return out;
     } catch (_) {
       return [];
     }
   }
 
-  private async probeAudioUrl(url: string, expectedDurationMs: number, excludeUrls: string[]): Promise<boolean> {
-    if (!url.startsWith('http://') && !url.startsWith('https://')) return false;
-    if (excludeUrls.indexOf(url) >= 0) return false;
-    if (expectedDurationMs >= 45000 && PREVIEW_URL_RE.test(url)) return false;
+  private async probeAudioUrl(url: string, expectedDurationMs: number, excludeUrls: string[]): Promise<ProbeAudioResult> {
+    if (!url.startsWith('http://') && !url.startsWith('https://')) return { ok: false, contentType: '', totalBytes: 0 };
+    if (excludeUrls.indexOf(url) >= 0) return { ok: false, contentType: '', totalBytes: 0 };
+    if (expectedDurationMs >= 45000 && PREVIEW_URL_RE.test(url)) return { ok: false, contentType: '', totalBytes: 0 };
     const headers: Record<string, string> = { 'User-Agent': CHROME_UA, 'Range': 'bytes=0-1' };
     const low = url.toLowerCase();
     if (low.indexOf('163.com') >= 0 || low.indexOf('126.net') >= 0) headers['Referer'] = 'https://music.163.com/';
     else if (low.indexOf('qq.com') >= 0 || low.indexOf('qqmusic') >= 0) headers['Referer'] = 'https://y.qq.com/';
     else if (low.indexOf('kugou.com') >= 0) headers['Referer'] = 'https://www.kugou.com/';
     else if (low.indexOf('kuwo.cn') >= 0 || low.indexOf('kwcdn') >= 0) headers['Referer'] = 'https://www.kuwo.cn/';
-    const client = http.createHttp();
-    return new Promise<boolean>((resolve) => {
-      let settled = false;
-      const finish = (ok: boolean): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        try { client.destroy(); } catch (_) {}
-        resolve(ok);
-      };
-      const timer = setTimeout(() => finish(true), 2200);
-      let respHeaders: Record<string, Object> = {};
-      const evaluate = (statusCode: number): boolean => {
-        if (statusCode >= 400 && statusCode !== 403 && statusCode !== 405 && statusCode !== 416) return false;
-        let ct = '';
-        let cr = '';
-        let cl = '';
-        const hKeys = Object.keys(respHeaders);
-        for (let i = 0; i < hKeys.length; i++) {
-          const lk = hKeys[i].toLowerCase();
-          if (lk === 'content-type') ct = asStr(respHeaders[hKeys[i]]).toLowerCase();
-          else if (lk === 'content-range') cr = asStr(respHeaders[hKeys[i]]);
-          else if (lk === 'content-length') cl = asStr(respHeaders[hKeys[i]]);
-        }
-        if (ct && (ct.indexOf('text/html') >= 0 || ct.indexOf('application/json') >= 0 || ct.indexOf('text/plain') >= 0)) return false;
-        let total = 0;
-        const m = /\/(\d+)\s*$/.exec(cr);
-        if (m && m[1]) total = Number(m[1]) || 0;
-        else if (statusCode === 200 || statusCode === 0) total = Number(cl) || 0;
-        if (total > 0 && total < 24000) return false;
-        if (expectedDurationMs >= 45000 && total > 0) {
-          const isLossless = low.indexOf('.flac') >= 0 || ct.indexOf('flac') >= 0;
-          const minExpected = Math.min(1450000, Math.floor((expectedDurationMs / 1000) * (isLossless ? 11000 : 5200)));
-          if (total < minExpected) return false;
-        }
-        return true;
-      };
-      client.on('headersReceive', (raw: Object) => {
-        if (raw && typeof raw === 'object') respHeaders = raw as Record<string, Object>;
-        let ct = '';
-        let cl = 0;
-        let hasCr = false;
-        const hKeys = Object.keys(respHeaders);
-        for (let i = 0; i < hKeys.length; i++) {
-          const lk = hKeys[i].toLowerCase();
-          if (lk === 'content-type') ct = asStr(respHeaders[hKeys[i]]).toLowerCase();
-          else if (lk === 'content-length') cl = Number(respHeaders[hKeys[i]]) || 0;
-          else if (lk === 'content-range') hasCr = true;
-        }
-        const badCt = ct.length > 0 && (ct.indexOf('text/html') >= 0 || ct.indexOf('application/json') >= 0 || ct.indexOf('text/plain') >= 0);
-        if (badCt) {
-          finish(false);
-          return;
-        }
-        // 若服务器忽略 Range 返回整首音频流（>64KB），收到头立即校验并销毁连接，彻底杜绝大文件拖慢
-        if (!hasCr && cl > 65536) {
-          finish(evaluate(200));
-        }
+    const probeOnce = (method: http.RequestMethod, hdrs: Record<string, string>): Promise<[number, string, number]> => {
+      const client = http.createHttp();
+      return new Promise<[number, string, number]>((resolve) => {
+        let settled = false;
+        let respHeaders: Record<string, Object> = {};
+        const finish = (res: number, ct: string = '', total: number = 0): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          try { client.destroy(); } catch (_) {}
+          resolve([res, ct, total]);
+        };
+        const timer = setTimeout(() => finish(1, '', 0), 2200);
+        const evaluate = (statusCode: number): [number, string, number] => {
+          if (statusCode === 403 || statusCode === 405 || statusCode === 416) return [2, '', 0];
+          if (statusCode >= 400) return [0, '', 0];
+          let ct = '';
+          let cr = '';
+          let cl = '';
+          const hKeys = Object.keys(respHeaders);
+          for (let i = 0; i < hKeys.length; i += 1) {
+            const lk = hKeys[i].toLowerCase();
+            if (lk === 'content-type') ct = asStr(respHeaders[hKeys[i]]).toLowerCase();
+            else if (lk === 'content-range') cr = asStr(respHeaders[hKeys[i]]);
+            else if (lk === 'content-length') cl = asStr(respHeaders[hKeys[i]]);
+          }
+          if (ct && (ct.indexOf('text/html') >= 0 || ct.indexOf('application/json') >= 0 || ct.indexOf('text/plain') >= 0 || ct.indexOf('application/xml') >= 0)) return [0, ct, 0];
+          let total = 0;
+          const m = /\/(\d+)\s*$/.exec(cr);
+          if (m && m[1]) total = Number(m[1]) || 0;
+          else if (statusCode === 200 || statusCode === 0) total = Number(cl) || 0;
+          if (total > 0 && total < 24000) return [0, ct, total];
+          if (expectedDurationMs >= 45000 && total > 0) {
+            const isLossless = /\.(?:flac|ape|wav)(?:$|\?)/.test(low) || ct.indexOf('flac') >= 0 || ct.indexOf('wav') >= 0;
+            const minExpected = Math.floor((expectedDurationMs / 1000) * (isLossless ? 45000 : 9500));
+            if (total < minExpected) return [0, ct, total];
+          }
+          return [1, ct, total];
+        };
+        client.on('headersReceive', (raw: Object) => {
+          if (raw && typeof raw === 'object') respHeaders = raw as Record<string, Object>;
+          let ct = '';
+          let cl = 0;
+          let hasCr = false;
+          const hKeys = Object.keys(respHeaders);
+          for (let i = 0; i < hKeys.length; i += 1) {
+            const lk = hKeys[i].toLowerCase();
+            if (lk === 'content-type') ct = asStr(respHeaders[hKeys[i]]).toLowerCase();
+            else if (lk === 'content-length') cl = Number(respHeaders[hKeys[i]]) || 0;
+            else if (lk === 'content-range') hasCr = true;
+          }
+          if (ct.length > 0 && (ct.indexOf('text/html') >= 0 || ct.indexOf('application/json') >= 0 || ct.indexOf('text/plain') >= 0)) {
+            finish(0, ct, 0);
+            return;
+          }
+          if (!hasCr && cl > 65536) {
+            const ev = evaluate(200);
+            finish(ev[0], ev[1], ev[2]);
+          }
+        });
+        client.requestInStream(url, {
+          method,
+          header: hdrs,
+          connectTimeout: 2000,
+          readTimeout: 2000,
+        }).then((code: number) => {
+          const ev = evaluate(code);
+          finish(ev[0], ev[1], ev[2]);
+        }).catch(() => finish(1, '', 0));
       });
-      client.requestInStream(url, {
-        method: http.RequestMethod.GET,
-        header: headers,
-        connectTimeout: 2000,
-        readTimeout: 2000,
-      }).then((code: number) => {
-        finish(evaluate(code));
-      }).catch(() => finish(true));
-    });
+    };
+    const r1 = await probeOnce(http.RequestMethod.GET, headers);
+    if (r1[0] !== 2) return { ok: r1[0] === 1, contentType: r1[1], totalBytes: r1[2] };
+    const headHdrs: Record<string, string> = { 'User-Agent': CHROME_UA };
+    if (headers['Referer']) headHdrs['Referer'] = headers['Referer'];
+    const r2 = await probeOnce(http.RequestMethod.HEAD, headHdrs);
+    return { ok: r2[0] === 1, contentType: r2[1], totalBytes: r2[2] };
   }
 
   async resolveNative(
@@ -1902,22 +2489,43 @@ class PlatformAccountsService {
     const isVip = isAccountEntitledVip(rec);
     const isSvip = isAccountEntitledSvip(rec);
     const t0 = Date.now();
-    let url = '';
-    if (p === 'wy') url = await this.resolveNeteaseUrl(cookie, song, quality, isVip, isSvip, excludeUrls);
-    else if (p === 'tx') url = await this.resolveQQUrl(cookie, rec.userId, song, quality, isVip, excludeUrls);
-    else if (p === 'kg') url = await this.resolveKugouUrl(cookie, song, quality, isVip, excludeUrls);
-    else if (p === 'kw') url = await this.resolveKuwoUrl(cookie, song, quality, isVip, excludeUrls);
-    hilog.info(0x0000, 'LxMine', '[OfficialPlay] %{public}s id=%{public}s q=%{public}s vip=%{public}s ok=%{public}s ms=%{public}d', p, song.id, quality, String(isVip), String(url.length > 0), Date.now() - t0);
-    if (!url) return null;
+    let res: ResolvedUrlQuality | null = null;
+    if (p === 'wy') res = await this.resolveNeteaseUrl(cookie, song, quality, isVip, isSvip, excludeUrls);
+    else if (p === 'tx') res = await this.resolveQQUrl(cookie, rec.userId, song, quality, isVip, isSvip, excludeUrls);
+    else if (p === 'kg') res = await this.resolveKugouUrl(cookie, song, quality, isVip, isSvip, excludeUrls);
+    else if (p === 'kw') res = await this.resolveKuwoUrl(cookie, song, quality, isVip, isSvip, excludeUrls);
+    hilog.info(0x0000, 'LxMine', '[OfficialPlay] %{public}s id=%{public}s q=%{public}s actual=%{public}s vip=%{public}s ok=%{public}s ms=%{public}d', p, song.id, quality, res ? res.actualQuality : '', String(isVip), String(res !== null), Date.now() - t0);
+    if (!res || !res.url) return null;
     const hit: RacePlaybackHit = {
-      url,
+      url: res.url,
       origin: 'account',
       sourceId: `account:${p}`,
       sourceName: isVip ? `${platformDisplayName(p)}会员账号` : `${platformDisplayName(p)}账号`,
       switched: false,
+      actualQuality: res.actualQuality,
     };
     this.urlCache.set(cacheKey, { hit, expiresAt: Date.now() + 90000 });
     return hit;
+  }
+
+  private mapNeteaseActualQuality(entry: Record<string, Object>, fallbackQ: string): string {
+    const lvl = asStr(entry['level']).trim().toLowerCase();
+    if (lvl) {
+      if (lvl === 'jymaster') return 'jymaster';
+      if (lvl === 'sky') return 'sky';
+      if (lvl === 'jyeffect') return 'jyeffect';
+      if (lvl === 'hires') return 'flac24bit';
+      if (lvl === 'lossless') return 'flac';
+      if (lvl === 'exhigh') return '320k';
+      if (lvl === 'standard' || lvl === 'higher') return '128k';
+      return fallbackQ;
+    }
+    const tp = asStr(entry['type']).trim().toLowerCase();
+    const br = asNum(entry['br']);
+    if (tp === 'flac' || br >= 600000) return br >= 1400000 ? 'flac24bit' : 'flac';
+    if (br >= 256000) return '320k';
+    if (br > 0) return '128k';
+    return fallbackQ;
   }
 
   private async resolveNeteaseUrl(
@@ -1927,55 +2535,99 @@ class PlatformAccountsService {
     isVip: boolean,
     isSvip: boolean,
     excludeUrls: string[]
-  ): Promise<string> {
+  ): Promise<ResolvedUrlQuality | null> {
     const id = (song.songId || song.id || '').trim();
-    if (!/^\d+$/.test(id)) return '';
-    const reqKey = quality === 'hires' ? 'flac24bit' : (quality === 'lossless' ? 'flac' : quality);
+    if (!/^\d+$/.test(id)) return null;
+    const qLow = (quality || '').trim().toLowerCase();
+    const reqKey = (qLow === 'hires' || qLow === 'master' || qLow === 'ultrahd') ? 'flac24bit'
+      : ((qLow === 'lossless' || qLow === 'spatial') ? 'flac'
+        : ((qLow === 'exhigh' || qLow === 'hq') ? '320k'
+          : (qLow === 'standard' ? '128k' : qLow)));
     let startIdx = NETEASE_QUALITIES.length - 2;
-    for (let i = 0; i < NETEASE_QUALITIES.length; i++) {
+    for (let i = 0; i < NETEASE_QUALITIES.length; i += 1) {
       if (NETEASE_QUALITIES[i].key === reqKey || NETEASE_QUALITIES[i].level === reqKey) { startIdx = i; break; }
     }
-    for (let i = startIdx; i < NETEASE_QUALITIES.length; i++) {
+    let fallbackCandidate: ResolvedUrlQuality | null = null;
+    for (let i = startIdx; i < NETEASE_QUALITIES.length; i += 1) {
       const q = NETEASE_QUALITIES[i];
       if (q.svipOnly && !isSvip) continue;
       if (q.vipOnly && !isVip) continue;
       try {
+        const isHighTier = q.key !== '128k' && q.key !== '320k';
+        const enc = isHighTier ? 'flac' : 'aac';
+        const extra = q.level === 'sky' ? ',"immerseType":"c51"' : '';
         let entry: Record<string, Object> | null = null;
-        let explicitRestricted = false;
         try {
-          const resp = await this.neteaseEapiPost('/api/song/enhance/player/url/v1', `{"ids":"[${id}]","level":${JSON.stringify(q.level)},"encodeType":"flac"}`, cookie);
+          const resp = await this.neteaseEapiPost('/api/song/enhance/player/url/v1', `{"ids":"[${id}]","level":${JSON.stringify(q.level)},"encodeType":${JSON.stringify(enc)}${extra}}`, cookie);
           const obj = parseJsonObject(resp.text);
           const dataArr = asArr(obj['data']);
           entry = dataArr.length > 0 ? asObj(dataArr[0]) : null;
-          if (entry !== null) {
-            const fee = asNum(entry['fee']);
-            const code = asNum(entry['code']);
-            const trial = entry['freeTrialInfo'] !== undefined && entry['freeTrialInfo'] !== null;
-            if (trial || code === -110 || code === 404 || (!asStr(entry['url']) && !isVip && (fee === 1 || fee === 4))) {
-              explicitRestricted = true;
-            }
-          }
         } catch (_) {}
-        if (explicitRestricted) return '';
-        const u1 = entry ? asStr(entry['url']) : '';
-        if (!u1) {
-          const br = q.key === '128k' ? 128000 : (q.key === '320k' ? 320000 : 999000);
-          try {
-            const resp2 = await this.neteaseEapiPost('/api/song/enhance/player/url', `{"ids":"[${id}]","br":${br}}`, cookie);
-            const obj2 = parseJsonObject(resp2.text);
-            const dataArr2 = asArr(obj2['data']);
-            const alt = dataArr2.length > 0 ? asObj(dataArr2[0]) : null;
-            if (alt && alt['freeTrialInfo'] !== undefined && alt['freeTrialInfo'] !== null) return '';
-            if (alt && asStr(alt['url'])) entry = alt;
-          } catch (_) {}
-        }
         if (!entry) continue;
-        const u = asStr(entry['url']);
+        const fee = asNum(entry['fee']);
+        const code = asNum(entry['code']);
         const trial = entry['freeTrialInfo'] !== undefined && entry['freeTrialInfo'] !== null;
-        if (!u || trial) continue;
-        if (await this.probeAudioUrl(u, song.durationMs, excludeUrls)) return u;
+        const u = asStr(entry['url']);
+        if (trial || (!u && !isVip && (fee === 1 || fee === 4))) {
+          if (!isVip || q.key === '128k') return fallbackCandidate;
+          continue;
+        }
+        if (!u || code === -110 || code === 404) continue;
+        const reportedQ = this.mapNeteaseActualQuality(entry, q.key);
+        const entrySize = asNum(entry['size']);
+        const durMs = (song.durationMs && song.durationMs > 0) ? song.durationMs : asNum(entry['time']);
+        if (durMs >= 45000 && entrySize > 0) {
+          const minSize = Math.floor((durMs / 1000) * (isLosslessQualityValue(reportedQ) ? 45000 : 9500));
+          if (entrySize < minSize) continue;
+        }
+        const pr = await this.probeAudioUrl(u, song.durationMs, excludeUrls);
+        if (!pr.ok) continue;
+        const actualQ = inferActualQualityFromStream('wy', reportedQ, u, pr.contentType, pr.totalBytes > 0 ? pr.totalBytes : entrySize, durMs);
+        if (isLosslessQualityValue(q.key) && !isLosslessQualityValue(actualQ)) {
+          if (!fallbackCandidate) fallbackCandidate = { url: u, actualQuality: actualQ };
+          continue;
+        }
+        return { url: u, actualQuality: actualQ };
       } catch (_) {}
     }
+    if (fallbackCandidate) return fallbackCandidate;
+    try {
+      const br = isVip ? 999000 : 320000;
+      const resp2 = await this.neteaseEapiPost('/api/song/enhance/player/url', `{"ids":"[${id}]","br":${br}}`, cookie);
+      const obj2 = parseJsonObject(resp2.text);
+      const dataArr2 = asArr(obj2['data']);
+      const alt = dataArr2.length > 0 ? asObj(dataArr2[0]) : null;
+      const u2 = alt ? asStr(alt['url']) : '';
+      const trial2 = alt !== null && alt['freeTrialInfo'] !== undefined && alt['freeTrialInfo'] !== null;
+      if (alt && u2 && !trial2) {
+        const pr2 = await this.probeAudioUrl(u2, song.durationMs, excludeUrls);
+        if (pr2.ok) {
+          const rep2 = this.mapNeteaseActualQuality(alt, isVip ? 'flac' : '320k');
+          const actualQ2 = inferActualQualityFromStream('wy', rep2, u2, pr2.contentType, pr2.totalBytes > 0 ? pr2.totalBytes : asNum(alt['size']), song.durationMs || asNum(alt['time']));
+          return { url: u2, actualQuality: actualQ2 };
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  private async fetchQQMediaMid(mid: string, uin: string, cookie: string): Promise<string> {
+    const cached = this.qqMediaMidCache.get(mid);
+    if (cached) return cached;
+    try {
+      const body = `{"comm":{"uin":${JSON.stringify(uin)},"format":"json","ct":24,"cv":0},"req_0":{"module":"music.pf_song_detail_svr","method":"get_song_detail_yqq","param":{"song_mid":${JSON.stringify(mid)},"song_type":0}}}`;
+      const doc = await this.qqMusicuPost(body, cookie);
+      const r0 = asObj(doc['req_0']);
+      const data = r0 ? asObj(r0['data']) : null;
+      const trackInfo = data ? asObj(data['track_info']) : null;
+      const fileObj = trackInfo ? asObj(trackInfo['file']) : null;
+      const found = fileObj ? asStr(fileObj['media_mid']).trim() : '';
+      if (found) {
+        if (this.qqMediaMidCache.size > 200) this.qqMediaMidCache.clear();
+        this.qqMediaMidCache.set(mid, found);
+        return found;
+      }
+    } catch (_) {}
     return '';
   }
 
@@ -1985,34 +2637,43 @@ class PlatformAccountsService {
     song: Song,
     quality: string,
     isVip: boolean,
+    isSvip: boolean,
     excludeUrls: string[]
-  ): Promise<string> {
+  ): Promise<ResolvedUrlQuality | null> {
     const mid = (song.id || '').trim();
-    if (!mid) return '';
-    const mediaMid = (song.strMediaMid || mid).trim();
+    if (!mid) return null;
     const map = parseCookieHeader(cookie);
     const uin = qqUinFromMap(map) || userId;
     const key = qqPlaybackKeyFromMap(map);
-    if (!uin || !key) return '';
-    const normQ = quality === 'hires' ? 'flac24bit' : (quality === 'lossless' ? 'flac' : quality);
+    if (!uin || !key) return null;
+    const rawMediaMid = (song.strMediaMid || '').trim();
+    const mediaMid = (rawMediaMid && rawMediaMid !== mid)
+      ? rawMediaMid
+      : ((await this.fetchQQMediaMid(mid, uin, cookie)) || rawMediaMid || mid);
+    const qLow = (quality || '').trim().toLowerCase();
+    const normQ = (qLow === 'hires' || qLow === 'jymaster' || qLow === 'ultrahd') ? 'flac24bit'
+      : ((qLow === 'lossless' || qLow === 'spatial') ? 'flac'
+        : ((qLow === 'exhigh' || qLow === 'hq') ? '320k'
+          : (qLow === 'standard' ? '128k' : qLow)));
     let startIdx = QQ_QUALITIES.length - 2;
-    for (let i = 0; i < QQ_QUALITIES.length; i++) {
+    for (let i = 0; i < QQ_QUALITIES.length; i += 1) {
       if (QQ_QUALITIES[i].key === normQ) { startIdx = i; break; }
     }
     const mediaIds: string[] = mediaMid !== mid ? [mediaMid, mid] : [mid];
     const filenames: string[] = [];
     const mids: string[] = [];
     const types: number[] = [];
-    for (let m = 0; m < mediaIds.length; m++) {
-      for (let i = startIdx; i < QQ_QUALITIES.length; i++) {
-        const q = QQ_QUALITIES[i];
-        if (q.vipOnly && !isVip) continue;
+    for (let i = startIdx; i < QQ_QUALITIES.length; i += 1) {
+      const q = QQ_QUALITIES[i];
+      if (q.svipOnly && !isSvip) continue;
+      if (q.vipOnly && !isVip) continue;
+      for (let m = 0; m < mediaIds.length; m += 1) {
         filenames.push(`${q.prefix}${mediaIds[m]}${q.ext}`);
         mids.push(mid);
         types.push(0);
       }
     }
-    if (!filenames.length) return '';
+    if (!filenames.length) return null;
     const guid = String(10000000 + Math.floor(Math.random() * 90000000));
     const body = `{"comm":{"uin":${JSON.stringify(uin)},"format":"json","ct":19,"cv":0,"authst":${JSON.stringify(key)}},"req_0":{"module":"vkey.GetVkeyServer","method":"CgiGetVkey","param":{"guid":${JSON.stringify(guid)},"songmid":${JSON.stringify(mids)},"songtype":${JSON.stringify(types)},"filename":${JSON.stringify(filenames)},"uin":${JSON.stringify(uin)},"loginflag":1,"platform":"20"}}}`;
     try {
@@ -2022,22 +2683,36 @@ class PlatformAccountsService {
       const infos = data ? asArr(data['midurlinfo']) : [];
       const rawSips = data ? asArr(data['sip']) : [];
       const sips: string[] = [];
-      for (let i = 0; i < rawSips.length; i++) {
+      for (let i = 0; i < rawSips.length; i += 1) {
         const s = asStr(rawSips[i]);
         if (s.startsWith('http')) sips.push(s);
       }
       if (!sips.length) sips.push('https://ws.stream.qqmusic.qq.com/');
-      for (let i = 0; i < infos.length; i++) {
+      for (let i = 0; i < infos.length; i += 1) {
         const info = asObj(infos[i]);
-        const purl = info ? asStr(info['purl']) : '';
-        if (!purl) continue;
-        for (let s = 0; s < Math.min(2, sips.length); s++) {
+        const purl = info ? asStr(info['purl']).trim() : '';
+        const ekey = info ? asStr(info['ekey']).trim() : '';
+        if (!purl || ekey.length > 0) continue;
+        const lowPurl = purl.toLowerCase();
+        if (lowPurl.indexOf('.mflac') >= 0 || lowPurl.indexOf('.mgg') >= 0 || lowPurl.indexOf('.qmc') >= 0) continue;
+        const lastSeg = purl.split('/').pop()?.split('?')[0] ?? '';
+        const rawFname = info ? asStr(info['filename']) : '';
+        const fname = (lastSeg || rawFname).toUpperCase();
+        const reportedQ = fname.indexOf('AI00') >= 0 ? 'master'
+          : (fname.indexOf('RS01') >= 0 ? 'flac24bit'
+            : ((fname.indexOf('F000') >= 0 || lowPurl.indexOf('.flac') >= 0) ? 'flac'
+              : (fname.indexOf('M800') >= 0 ? '320k' : '128k')));
+        for (let s = 0; s < Math.min(2, sips.length); s += 1) {
           const u = `${sips[s]}${purl}`;
-          if (await this.probeAudioUrl(u, song.durationMs, excludeUrls)) return u;
+          const pr = await this.probeAudioUrl(u, song.durationMs, excludeUrls);
+          if (pr.ok) {
+            const actualQ = inferActualQualityFromStream('tx', reportedQ, u, pr.contentType, pr.totalBytes, song.durationMs);
+            return { url: u, actualQuality: actualQ };
+          }
         }
       }
     } catch (_) {}
-    return '';
+    return null;
   }
 
   private async resolveKugouUrl(
@@ -2045,75 +2720,208 @@ class PlatformAccountsService {
     song: Song,
     quality: string,
     isVip: boolean,
+    isSvip: boolean,
     excludeUrls: string[]
-  ): Promise<string> {
+  ): Promise<ResolvedUrlQuality | null> {
     const hashes = song.hashes;
-    const hash = ((hashes && hashes[quality]) || song.hash || song.id || '').trim();
-    if (!hash) return '';
+    const baseHash = (song.hash || song.id || '').trim();
+    if (!baseHash) return null;
     const map = parseCookieHeader(cookie);
     const uid = kugouUserIdFromMap(map);
     const token = kugouTokenFromMap(map);
-    const mid = map['kg_mid'] || map['mid'] || (await md5Hex(`lxmine-${uid}`));
-    const dfid = map['kg_dfid'] || map['dfid'] || '-';
+    const mid = (map['kg_mid'] || map['KG_MID'] || map['mid'] || '').trim() || (await md5Hex(`lxmine-kugou:${uid || 'guest'}`));
+    const dfid = await this.ensureKugouDfid(map, mid, cookie);
     const albumAudioId = (song.mixSongId && /^\d+$/.test(song.mixSongId.trim())) ? song.mixSongId.trim() : '0';
-    if (uid && token) {
-      const qParam = !isVip ? '128' : (quality.indexOf('flac') >= 0 ? 'flac' : (quality === '320k' ? '320' : '128'));
-      const nowSec = String(Math.floor(Date.now() / 1000));
-      const fileHash = hash.toLowerCase();
-      const key = await md5Hex(`${fileHash}${KUGOU_SIGN_KEY_SALT}1014${mid}${uid}`);
-      const pairs: [string, string][] = [
-        ['IsFreePart', isVip ? '0' : '1'],
-        ['album_audio_id', albumAudioId],
-        ['album_id', song.albumId || '0'],
-        ['appid', '1014'],
-        ['area_code', '1'],
-        ['behavior', 'play'],
-        ['cdnBackup', '1'],
-        ['clienttime', nowSec],
-        ['clientver', '20000'],
-        ['cmd', '26'],
-        ['dfid', dfid],
-        ['hash', fileHash],
-        ['key', key],
-        ['mid', mid],
-        ['module', ''],
-        ['pid', '2'],
-        ['pidversion', '3001'],
-        ['quality', qParam],
-        ['srcappid', '2919'],
-        ['ssa_flag', 'is_fromtrack'],
-        ['token', token],
-        ['userid', uid],
-        ['uuid', mid],
-        ['version', '11430'],
-      ];
-      let sigBody = KUGOU_H5_SALT;
-      const qsParts: string[] = [];
-      for (let i = 0; i < pairs.length; i++) {
-        sigBody += `${pairs[i][0]}=${pairs[i][1]}`;
-        qsParts.push(`${pairs[i][0]}=${encodeURIComponent(pairs[i][1])}`);
-      }
-      const sig = await md5Hex(sigBody + KUGOU_H5_SALT);
-      qsParts.push(`signature=${sig}`);
+    const qLowRaw = (quality || '').trim().toLowerCase();
+    const qLow = (qLowRaw === 'hires' || qLowRaw === 'jymaster' || qLowRaw === 'master' || qLowRaw === 'ultrahd') ? 'flac24bit'
+      : ((qLowRaw === 'lossless' || qLowRaw === 'spatial') ? 'flac'
+        : ((qLowRaw === 'exhigh' || qLowRaw === 'hq') ? '320k'
+          : (qLowRaw === 'standard' ? '128k' : qLowRaw)));
+    let h320 = (hashes && hashes['320k']) ? hashes['320k'].trim() : '';
+    let hFlac = (hashes && hashes['flac']) ? hashes['flac'].trim() : '';
+    let hRes = (hashes && hashes['flac24bit']) ? hashes['flac24bit'].trim() : '';
+    if (isVip && qLow !== '128k' && (!h320 || !hFlac || !hRes)) {
       try {
-        const resp = await this.httpRequest(
-          `https://gateway.kugou.com/v5/url?${qsParts.join('&')}`,
+        const infoKey = await md5Hex(`${baseHash}kgcloud`);
+        const infoResp = await this.httpRequest(
+          `https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=${baseHash}&key=${infoKey}&album_id=${song.albumId || '0'}`,
           http.RequestMethod.GET,
-          { 'User-Agent': CHROME_UA, 'x-router': 'trackercdn.kugou.com', 'Referer': 'https://www.kugou.com/', 'Cookie': cookie },
+          { 'User-Agent': CHROME_UA, 'Referer': 'https://m.kugou.com/', 'Cookie': cookie },
           undefined,
-          4500
+          2400
         );
-        const obj = parseJsonObject(resp.text);
-        const data = asObj(obj['data']);
-        const isTrial = asNum(obj['is_free_part']) === 1 || (data !== null && asNum(data['is_free_part']) === 1);
-        const priv = asNum(obj['privilege']) || (data !== null ? asNum(data['privilege']) : 0);
-        const failProc = asNum(obj['fail_process']) || (data !== null ? asNum(data['fail_process']) : 0);
-        if (isTrial || (!isVip && (priv >= 8 || failProc === 4))) return '';
-        const urls = asArr(obj['url']).concat(asArr(obj['backupUrl']));
-        const picked = urls.length > 0 ? asStr(urls[0]) : asStr(obj['url']);
-        if (picked.startsWith('http') && (await this.probeAudioUrl(picked, song.durationMs, excludeUrls))) return picked;
+        const infoObj = parseJsonObject(infoResp.text);
+        const extra = asObj(infoObj['extra']);
+        if (extra) {
+          if (!h320 && asStr(extra['320hash'])) h320 = asStr(extra['320hash']).trim();
+          if (!hFlac && asStr(extra['sqhash'])) hFlac = asStr(extra['sqhash']).trim();
+          if (!hRes && asStr(extra['highhash'])) hRes = asStr(extra['highhash']).trim();
+        }
       } catch (_) {}
-      // 1b) Official H5 signed wwwapi.kugou.com/play/songinfo fallback
+    }
+    const allTiers: KugouTierSpec[] = [
+      { key: 'flac24bit', qParam: 'hires', hash: hRes, vipOnly: true, svipOnly: true },
+      { key: 'flac', qParam: 'flac', hash: hFlac, vipOnly: true, svipOnly: false },
+      { key: '320k', qParam: '320', hash: h320, vipOnly: true, svipOnly: false },
+      { key: '128k', qParam: '128', hash: (hashes && hashes['128k']) || baseHash, vipOnly: false, svipOnly: false },
+    ];
+    let startIdx = 3;
+    for (let i = 0; i < allTiers.length; i += 1) {
+      if (allTiers[i].key === qLow) { startIdx = i; break; }
+    }
+    if (uid && token) {
+      for (let t = startIdx; t < allTiers.length; t += 1) {
+        const tier = allTiers[t];
+        if (tier.svipOnly && !isSvip) continue;
+        if (tier.vipOnly && !isVip) continue;
+        if (!tier.hash) continue;
+        const fileHash = tier.hash.toLowerCase();
+        const nowMs = String(Date.now());
+        const key = await md5Hex(`${fileHash}${KUGOU_SIGN_KEY_SALT}1014${mid}${uid}`);
+        const pairs: [string, string][] = [
+          ['IsFreePart', isVip ? '0' : '1'],
+          ['album_audio_id', albumAudioId],
+          ['album_id', song.albumId || '0'],
+          ['appid', '1014'],
+          ['area_code', '1'],
+          ['behavior', 'play'],
+          ['cdnBackup', '1'],
+          ['clienttime', nowMs],
+          ['clientver', '20000'],
+          ['cmd', '26'],
+          ['dfid', dfid],
+          ['hash', fileHash],
+          ['key', key],
+          ['mid', mid],
+          ['module', ''],
+          ['pid', '2'],
+          ['pidversion', '3001'],
+          ['quality', tier.qParam],
+          ['srcappid', '2919'],
+          ['ssa_flag', 'is_fromtrack'],
+          ['token', token],
+          ['userid', uid],
+          ['uuid', nowMs],
+          ['version', '11430'],
+        ];
+        let sigBody = KUGOU_H5_SALT;
+        const qsParts: string[] = [];
+        for (let i = 0; i < pairs.length; i += 1) {
+          sigBody += `${pairs[i][0]}=${pairs[i][1]}`;
+          qsParts.push(`${pairs[i][0]}=${encodeURIComponent(pairs[i][1])}`);
+        }
+        const sig = await md5Hex(sigBody + KUGOU_H5_SALT);
+        qsParts.push(`signature=${sig}`);
+        try {
+          const resp = await this.httpRequest(
+            `https://gateway.kugou.com/v5/url?${qsParts.join('&')}`,
+            http.RequestMethod.GET,
+            { 'User-Agent': CHROME_UA, 'x-router': 'trackercdn.kugou.com', 'Referer': 'https://www.kugou.com/', 'Cookie': cookie },
+            undefined,
+            4500
+          );
+          const obj = parseJsonObject(resp.text);
+          const data = asObj(obj['data']);
+          const isTrial = asNum(obj['is_free_part']) === 1 || (data !== null && asNum(data['is_free_part']) === 1);
+          const priv = asNum(obj['privilege']) || (data !== null ? asNum(data['privilege']) : 0);
+          const failProc = asNum(obj['fail_process']) || (data !== null ? asNum(data['fail_process']) : 0);
+          if (isTrial || (!isVip && (priv >= 8 || failProc === 4))) {
+            if (!isVip || tier.key === '128k') return null;
+            continue;
+          }
+          const urls = asArr(obj['url']).concat(asArr(obj['backupUrl']));
+          const picked = urls.length > 0 ? asStr(urls[0]) : asStr(obj['url']);
+          if (picked.startsWith('http')) {
+            const pr = await this.probeAudioUrl(picked, song.durationMs, excludeUrls);
+            if (pr.ok) {
+              const ext = asStr(obj['extName']).toLowerCase();
+              const br = asNum(obj['bitRate']);
+              const kbps = br >= 10000 ? br / 1000 : br;
+              const reportedQ = (ext === 'flac' || picked.toLowerCase().indexOf('.flac') >= 0)
+                ? ((tier.key === 'flac24bit' || kbps >= 1400) ? 'flac24bit' : 'flac')
+                : (kbps >= 256 ? '320k' : '128k');
+              const actualQ = inferActualQualityFromStream('kg', reportedQ, picked, pr.contentType, pr.totalBytes, song.durationMs);
+              return { url: picked, actualQuality: actualQ };
+            }
+          }
+        } catch (_) {}
+
+        // 1b) Android gateway signed /v5/url fallback
+        const nowSec = String(Math.floor(Date.now() / 1000));
+        const andKey = await md5Hex(`${fileHash}${KUGOU_SIGN_KEY_SALT}1005${mid}${uid}`);
+        const andPairs: [string, string][] = [
+          ['IsFreePart', isVip ? '0' : '1'],
+          ['album_audio_id', albumAudioId],
+          ['album_id', song.albumId || '0'],
+          ['appid', '1005'],
+          ['area_code', '1'],
+          ['behavior', 'play'],
+          ['cdnBackup', '1'],
+          ['clienttime', nowSec],
+          ['clientver', '20489'],
+          ['cmd', '26'],
+          ['dfid', dfid],
+          ['hash', fileHash],
+          ['key', andKey],
+          ['mid', mid],
+          ['module', ''],
+          ['pid', '2'],
+          ['pidversion', '3001'],
+          ['quality', tier.qParam],
+          ['ssa_flag', 'is_fromtrack'],
+          ['token', token],
+          ['userid', uid],
+          ['uuid', '-'],
+          ['version', '11430'],
+        ];
+        let aSigBody = KUGOU_ANDROID_SALT;
+        const aQs: string[] = [];
+        for (let i = 0; i < andPairs.length; i += 1) {
+          aSigBody += `${andPairs[i][0]}=${andPairs[i][1]}`;
+          aQs.push(`${andPairs[i][0]}=${encodeURIComponent(andPairs[i][1])}`);
+        }
+        aQs.push(`signature=${await md5Hex(aSigBody + KUGOU_ANDROID_SALT)}`);
+        try {
+          const resp = await this.httpRequest(
+            `https://gateway.kugou.com/v5/url?${aQs.join('&')}`,
+            http.RequestMethod.GET,
+            {
+              'User-Agent': KUGOU_GATEWAY_UA,
+              'dfid': dfid,
+              'mid': mid,
+              'clienttime': nowSec,
+              'x-router': 'trackercdn.kugou.com',
+              'Referer': 'https://www.kugou.com/',
+              'Cookie': cookie,
+            },
+            undefined,
+            4500
+          );
+          const obj = parseJsonObject(resp.text);
+          const aData = asObj(obj['data']);
+          const aTrial = asNum(obj['is_free_part']) === 1 || (aData !== null && asNum(aData['is_free_part']) === 1);
+          const aPriv = asNum(obj['privilege']) || (aData !== null ? asNum(aData['privilege']) : 0);
+          const aFail = asNum(obj['fail_process']) || (aData !== null ? asNum(aData['fail_process']) : 0);
+          if (!aTrial && (isVip || (aPriv < 8 && aFail !== 4))) {
+            const urls = asArr(obj['url']).concat(asArr(obj['backupUrl']));
+            const picked = urls.length > 0 ? asStr(urls[0]) : asStr(obj['url']);
+            if (picked.startsWith('http')) {
+              const pr = await this.probeAudioUrl(picked, song.durationMs, excludeUrls);
+              if (pr.ok) {
+                const ext = asStr(obj['extName']).toLowerCase();
+                const br = asNum(obj['bitRate']);
+                const kbps = br >= 10000 ? br / 1000 : br;
+                const reportedQ = (ext === 'flac' || picked.toLowerCase().indexOf('.flac') >= 0)
+                  ? ((tier.key === 'flac24bit' || kbps >= 1400) ? 'flac24bit' : 'flac')
+                  : (kbps >= 256 ? '320k' : '128k');
+                const actualQ = inferActualQualityFromStream('kg', reportedQ, picked, pr.contentType, pr.totalBytes, song.durationMs);
+                return { url: picked, actualQuality: actualQ };
+              }
+            }
+          }
+        } catch (_) {}
+      }
+      // 1c) Official H5 signed wwwapi.kugou.com/play/songinfo fallback
       try {
         const webPairs: [string, string][] = [];
         if (albumAudioId !== '0') webPairs.push(['album_audio_id', albumAudioId]);
@@ -2122,7 +2930,7 @@ class PlatformAccountsService {
         webPairs.push(['clienttime', String(Date.now())]);
         webPairs.push(['clientver', '20000']);
         webPairs.push(['dfid', dfid]);
-        webPairs.push(['hash', hash]);
+        webPairs.push(['hash', baseHash]);
         webPairs.push(['mid', mid]);
         webPairs.push(['platid', '4']);
         webPairs.push(['srcappid', '2919']);
@@ -2132,7 +2940,7 @@ class PlatformAccountsService {
         webPairs.sort((a: [string, string], b: [string, string]) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
         let wSigBody = KUGOU_H5_SALT;
         const wQs: string[] = [];
-        for (let i = 0; i < webPairs.length; i++) {
+        for (let i = 0; i < webPairs.length; i += 1) {
           wSigBody += `${webPairs[i][0]}=${webPairs[i][1]}`;
           wQs.push(`${webPairs[i][0]}=${encodeURIComponent(webPairs[i][1])}`);
         }
@@ -2149,14 +2957,23 @@ class PlatformAccountsService {
         const wTrial = asNum(wObj['is_free_part']) === 1 || (wData !== null && asNum(wData['is_free_part']) === 1);
         if (!wTrial && wData !== null) {
           const wUrl = asStr(wData['play_url']) || asStr(wData['play_backup_url']);
-          if (wUrl.startsWith('http') && (await this.probeAudioUrl(wUrl, song.durationMs, excludeUrls))) return wUrl;
+          if (wUrl.startsWith('http')) {
+            const pr = await this.probeAudioUrl(wUrl, song.durationMs, excludeUrls);
+            if (pr.ok) {
+              const br = asNum(wData['bitrate']);
+              const kbps = br >= 10000 ? br / 1000 : br;
+              const rep = (wUrl.toLowerCase().indexOf('.flac') >= 0 || kbps >= 900) ? 'flac' : (kbps >= 256 ? '320k' : '128k');
+              const actualQ = inferActualQualityFromStream('kg', rep, wUrl, pr.contentType, pr.totalBytes, song.durationMs);
+              return { url: wUrl, actualQuality: actualQ };
+            }
+          }
         }
       } catch (_) {}
     }
     try {
-      const mobKey = await md5Hex(`${hash}kgcloud`);
+      const mobKey = await md5Hex(`${baseHash}kgcloud`);
       const resp = await this.httpRequest(
-        `https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=${hash}&key=${mobKey}&album_id=${song.albumId || '0'}&pid=1&forceDown=0&vip=${isVip ? '1' : '65530'}&userid=${uid}&token=${encodeURIComponent(token)}`,
+        `https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=${baseHash}&key=${mobKey}&album_id=${song.albumId || '0'}&pid=1&forceDown=0&vip=${isVip ? '1' : '65530'}&userid=${uid}&token=${encodeURIComponent(token)}`,
         http.RequestMethod.GET,
         { 'User-Agent': CHROME_UA, 'Referer': 'https://m.kugou.com/', 'Cookie': cookie },
         undefined,
@@ -2165,10 +2982,16 @@ class PlatformAccountsService {
       const obj = parseJsonObject(resp.text);
       if (asNum(obj['is_free_part']) !== 1) {
         const u = asStr(obj['url']);
-        if (u.startsWith('http') && (await this.probeAudioUrl(u, song.durationMs, excludeUrls))) return u;
+        if (u.startsWith('http')) {
+          const pr = await this.probeAudioUrl(u, song.durationMs, excludeUrls);
+          if (pr.ok) {
+            const actualQ = inferActualQualityFromStream('kg', '128k', u, pr.contentType, pr.totalBytes, song.durationMs);
+            return { url: u, actualQuality: actualQ };
+          }
+        }
       }
     } catch (_) {}
-    return '';
+    return null;
   }
 
   private async resolveKuwoUrl(
@@ -2176,21 +2999,25 @@ class PlatformAccountsService {
     song: Song,
     quality: string,
     isVip: boolean,
+    isSvip: boolean,
     excludeUrls: string[]
-  ): Promise<string> {
+  ): Promise<ResolvedUrlQuality | null> {
     const rid = (song.songId || song.id || '').replace(/^MUSIC_/, '').trim();
-    if (!rid) return '';
-    const qLow = quality.toLowerCase();
-    const brs: string[] = (isVip && qLow === 'flac24bit')
-      ? ['4000kflac', '2000kflac', '320kmp3', '128kmp3']
-      : (isVip && qLow.includes('flac'))
-        ? ['2000kflac', '320kmp3', '128kmp3']
-        : (isVip && qLow === '320k' ? ['320kmp3', '128kmp3'] : ['128kmp3']);
+    if (!rid) return null;
+    const qLow = (quality || '').trim().toLowerCase();
+    const brs: KuwoBrSpec[] = (qLow === 'flac24bit' || qLow === 'hires' || qLow === 'jymaster' || qLow === 'master')
+      ? (isSvip ? [{ br: '4000kflac', qTag: 'flac24bit' }, { br: '2000kflac', qTag: 'flac' }, { br: '320kmp3', qTag: '320k' }, { br: '128kmp3', qTag: '128k' }]
+        : (isVip ? [{ br: '2000kflac', qTag: 'flac' }, { br: '320kmp3', qTag: '320k' }, { br: '128kmp3', qTag: '128k' }] : [{ br: '128kmp3', qTag: '128k' }]))
+      : ((qLow.indexOf('flac') >= 0 || qLow === 'lossless' || qLow === 'spatial')
+        ? (isVip ? [{ br: '2000kflac', qTag: 'flac' }, { br: '320kmp3', qTag: '320k' }, { br: '128kmp3', qTag: '128k' }] : [{ br: '128kmp3', qTag: '128k' }])
+        : ((qLow === '320k' || qLow === 'exhigh' || qLow === 'hq') && isVip
+          ? [{ br: '320kmp3', qTag: '320k' }, { br: '128kmp3', qTag: '128k' }]
+          : [{ br: '128kmp3', qTag: '128k' }]));
     let effectiveCookie = cookie;
     const map = parseCookieHeader(effectiveCookie);
     let hmKey = '';
     const keys = Object.keys(map);
-    for (let k = 0; k < keys.length; k++) {
+    for (let k = 0; k < keys.length; k += 1) {
       if (keys[k].startsWith('Hm_Iuvt_')) { hmKey = keys[k]; break; }
     }
     if (!hmKey) {
@@ -2209,7 +3036,7 @@ class PlatformAccountsService {
           );
           const scMap = parseCookieHeader(this.extractSetCookies(home.headers));
           const scKeys = Object.keys(scMap);
-          for (let k = 0; k < scKeys.length; k++) {
+          for (let k = 0; k < scKeys.length; k += 1) {
             if (scKeys[k].startsWith('Hm_Iuvt_') && scMap[scKeys[k]]) {
               hmKey = scKeys[k];
               this.kwHmKey = hmKey;
@@ -2223,8 +3050,9 @@ class PlatformAccountsService {
       }
     }
     const csrf = map['kw_token'] || '';
-    for (let i = 0; i < brs.length; i++) {
+    for (let i = 0; i < brs.length; i += 1) {
       try {
+        const spec = brs[i];
         const secret = hmKey ? computeKuwoSecret(map[hmKey] || '', hmKey) : '';
         const hdrs: Record<string, string> = {
           'User-Agent': CHROME_UA,
@@ -2235,7 +3063,7 @@ class PlatformAccountsService {
         if (secret) hdrs['Secret'] = secret;
         if (csrf) hdrs['csrf'] = csrf;
         const resp = await this.httpRequest(
-          `https://www.kuwo.cn/api/v1/www/music/playUrl?mid=${encodeURIComponent(rid)}&type=music&httpsStatus=1&br=${brs[i]}`,
+          `https://www.kuwo.cn/api/v1/www/music/playUrl?mid=${encodeURIComponent(rid)}&type=music&httpsStatus=1&br=${spec.br}`,
           http.RequestMethod.GET,
           hdrs,
           undefined,
@@ -2246,19 +3074,23 @@ class PlatformAccountsService {
         const u = data ? asStr(data['url']) : '';
         if (!u.startsWith('http')) {
           const msgStr = asStr(respObj['msg']) || asStr(respObj['message']);
-          if ((!isVip || brs[i] === '128kmp3') && /收费|付费|会员|版权|下架|vip/i.test(msgStr)) {
-            return '';
+          if ((!isVip || spec.br === '128kmp3') && /收费|付费|会员|版权|下架|vip/i.test(msgStr)) {
+            return null;
           }
           continue;
         }
-        if (await this.probeAudioUrl(u, song.durationMs, excludeUrls)) return u;
+        const pr = await this.probeAudioUrl(u, song.durationMs, excludeUrls);
+        if (pr.ok) {
+          const actualQ = inferActualQualityFromStream('kw', spec.qTag, u, pr.contentType, pr.totalBytes, song.durationMs);
+          return { url: u, actualQuality: actualQ };
+        }
       } catch (_) {}
     }
     try {
       const mResp = await this.httpRequest(
         `https://mobi.kuwo.cn/mobi.s?f=web&source=kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&from=pc&type=convert_url_with_sign&br=128kmp3&rid=${encodeURIComponent(rid)}`,
         http.RequestMethod.GET,
-        { 'User-Agent': 'okhttp/3.10.0', 'Cookie': effectiveCookie },
+        { 'User-Agent': CHROME_UA, 'Referer': 'https://www.kuwo.cn/', 'Cookie': effectiveCookie },
         undefined,
         3800
       );
@@ -2267,9 +3099,14 @@ class PlatformAccountsService {
       const retRid = mData ? asStr(mData['rid']) : '';
       const isErrClip = !mData || asNum(mData['type']) === 1 || asNum(mData['bitrate']) <= 1 ||
         (retRid.length > 0 && retRid !== rid) || /\/kw-er|kw-er\./i.test(u);
-      if (!isErrClip && u.startsWith('http') && (await this.probeAudioUrl(u, song.durationMs, excludeUrls))) return u;
+      if (!isErrClip && u.startsWith('http')) {
+        const pr = await this.probeAudioUrl(u, song.durationMs, excludeUrls);
+        if (pr.ok) {
+          return { url: u, actualQuality: inferActualQualityFromStream('kw', '128k', u, pr.contentType, pr.totalBytes, song.durationMs) };
+        }
+      }
     } catch (_) {}
-    return '';
+    return null;
   }
 
   createResolver(
@@ -2309,8 +3146,9 @@ class PlatformAccountsService {
             url: hwHit.url,
             origin: 'account',
             sourceId: 'account:hw',
-            sourceName: hwHit.isVip ? '华为音乐会员账号' : '华为音乐账号',
+            sourceName: hwHit.isSuperDiamond ? '华为音乐超钻会员' : (hwHit.isVip ? '华为音乐会员账号' : '华为音乐账号'),
             switched: (song.source ?? '').toLowerCase() !== 'hw',
+            actualQuality: hwHit.actualQuality,
           };
         }
         return this.resolveNative(platform, song, quality, excludeUrls, forceResolve);
@@ -2325,9 +3163,10 @@ class PlatformAccountsService {
               url: hwHit.url,
               origin: 'account',
               sourceId: 'account:hw',
-              sourceName: hwHit.isVip ? '华为音乐会员账号' : '华为音乐账号',
+              sourceName: hwHit.isSuperDiamond ? '华为音乐超钻会员' : (hwHit.isVip ? '华为音乐会员账号' : '华为音乐账号'),
               switched: true,
               switchedPlatform: 'hw',
+              actualQuality: hwHit.actualQuality,
             };
             return res;
           }).catch(() => null));
@@ -2359,6 +3198,7 @@ class PlatformAccountsService {
                 switched: true,
                 switchedPlatform: candSrc,
                 matchedSong: cand,
+                actualQuality: hit.actualQuality,
               };
               return out;
             }).catch(() => null));

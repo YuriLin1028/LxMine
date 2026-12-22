@@ -261,31 +261,75 @@ class LxHost(private val http: OkHttpClient) {
                 }
 
                 override fun onResponse(call: Call, response: Response) {
-                    response.use { result ->
-                        val text = if (probeOnly) "" else runCatching { result.body?.string() ?: "" }.getOrDefault("")
-                        val headerMap = JSONObject()
-                        result.headers.names().forEach { name ->
-                            val joined = result.headers.values(name).joinToString(", ")
-                            headerMap.put(name, joined)
-                            headerMap.put(name.lowercase(), joined)
+                    try {
+                        response.use { result ->
+                            val headerMap = JSONObject()
+                            result.headers.names().forEach { name ->
+                                val joined = result.headers.values(name).joinToString(", ")
+                                headerMap.put(name, joined)
+                                headerMap.put(name.lowercase(), joined)
+                            }
+                            val finalUrl = result.request.url.toString()
+                            if (!headerMap.has("location") && (result.priorResponse != null || finalUrl != url)) {
+                                headerMap.put("location", finalUrl)
+                            }
+                            val respContentType = (result.header("Content-Type") ?: "").lowercase()
+                            val isBinaryMedia = respContentType.startsWith("audio/") ||
+                                respContentType.startsWith("video/") ||
+                                respContentType.startsWith("image/") ||
+                                respContentType.contains("application/octet-stream")
+                            val contentLength = result.body?.contentLength() ?: -1L
+                            val maxBodyBytes = 8 * 1024 * 1024
+                            val text = if (probeOnly || isBinaryMedia || contentLength > maxBodyBytes) {
+                                ""
+                            } else {
+                                readBoundedUtf8(result.body, maxBodyBytes)
+                            }
+                            val trimmed = text.trimStart()
+                            val parsed: Any = if (trimmed.startsWith("{")) {
+                                runCatching { JSONObject(trimmed) }.getOrElse { text }
+                            } else if (trimmed.startsWith("[")) {
+                                runCatching { org.json.JSONArray(trimmed) }.getOrElse { text }
+                            } else {
+                                text
+                            }
+                            val payloadOut = JSONObject()
+                            val responseJson = JSONObject()
+                            responseJson.put("statusCode", result.code)
+                            responseJson.put("headers", headerMap)
+                            responseJson.put("body", parsed)
+                            payloadOut.put("response", responseJson)
+                            finishHttp(id, payloadOut.toString())
                         }
-                        val finalUrl = result.request.url.toString()
-                        if (!headerMap.has("location") && (result.priorResponse != null || finalUrl != url)) {
-                            headerMap.put("location", finalUrl)
-                        }
-                        val parsed: Any = runCatching { JSONObject(text) }.getOrElse { runCatching { org.json.JSONArray(text) }.getOrElse { text } }
-                        val payloadOut = JSONObject()
-                        val responseJson = JSONObject()
-                        responseJson.put("statusCode", result.code)
-                        responseJson.put("headers", headerMap)
-                        responseJson.put("body", parsed)
-                        payloadOut.put("response", responseJson)
-                        finishHttp(id, payloadOut.toString())
+                    } catch (_: Throwable) {
+                        finishHttp(id, JSONObject().put("error", "响应体过大或解析失败").toString())
                     }
                 }
             })
         } catch (error: Throwable) {
             finishHttp(id, JSONObject().put("error", "HTTP 请求格式错误").toString())
+        }
+    }
+
+    private fun readBoundedUtf8(body: okhttp3.ResponseBody?, maxBytes: Int): String {
+        if (body == null) return ""
+        return try {
+            val source = body.source()
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(16384)
+            var total = 0
+            while (true) {
+                val n = source.read(buf, 0, buf.size)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) {
+                    return ""
+                }
+                out.write(buf, 0, n)
+            }
+            out.toString("UTF-8")
+        } catch (_: Throwable) {
+            ""
         }
     }
 

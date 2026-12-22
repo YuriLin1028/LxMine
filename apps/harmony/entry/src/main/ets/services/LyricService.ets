@@ -45,21 +45,85 @@ export async function publicLyricBundle(song: Song): Promise<PublicLyricBundle> 
     return { lines, translation: parseLrc((data.trans || '').replace(/&#(\d+);/g, (_value: string, code: string) => String.fromCharCode(Number(code))).replace(/&amp;/g, '&')), romaji: [] };
   }
   if (song.source === 'kg') {
-    const search = JSON.parse(await json(`https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=${encodeURIComponent(song.name)}&duration=${song.durationMs}&hash=${encodeURIComponent(song.hash || song.id)}`)) as KgCandidates;
-    const candidate = search.candidates?.[0]; if (!candidate) return { lines: [], translation: [], romaji: [] };
-    const data = JSON.parse(await json(`https://lyrics.kugou.com/download?ver=1&client=pc&id=${encodeURIComponent(candidate.id)}&accesskey=${encodeURIComponent(candidate.accesskey)}&fmt=lrc&charset=utf8`)) as KgLyric;
-    return { lines: parseLrc(data.content ? buffer.from(data.content, 'base64').toString() : ''), translation: [], romaji: [] };
+    return await fetchValidatedKugouLyric(song, true);
   }
   if (song.source === 'kw') {
     const data = JSON.parse(await json(`https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=${id}`, 'https://m.kuwo.cn/')) as KwLyric;
     const lines = (data.data?.lrclist ?? []).map((line: KwLine) => { return { timeMs: Math.round(Number(line.time) * 1000), text: line.lineLyric, words: [] } as LyricLine; });
     return { lines, translation: [], romaji: [] };
   }
-  // 华为音乐（hw）及其他平台：不误查酷我，改用酷狗公开歌词直查作为首屏秒出通道（精确封面与逐字由 song-assets 并发补齐）。
-  const kw = [song.name || '', (song.singer || '').split(/[、,&/;，]/)[0].trim()].filter((s: string) => s.length > 0).join(' ').trim();
-  if (!kw) return { lines: [], translation: [], romaji: [] };
-  const search = JSON.parse(await json(`https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=${encodeURIComponent(kw)}&duration=${song.durationMs || 0}`)) as KgCandidates;
-  const candidate = search.candidates?.[0]; if (!candidate) return { lines: [], translation: [], romaji: [] };
-  const data = JSON.parse(await json(`https://lyrics.kugou.com/download?ver=1&client=pc&id=${encodeURIComponent(candidate.id)}&accesskey=${encodeURIComponent(candidate.accesskey)}&fmt=lrc&charset=utf8`)) as KgLyric;
+  return await fetchValidatedKugouLyric(song, false);
+}
+
+interface KgCandidateItem { id: string; accesskey: string; song?: string; singer?: string; duration?: number; score?: number; }
+
+function normCoreLyricTitle(text: string): string {
+  return text
+    .replace(/\([^)]*\)|（[^）]*）|\[[^\]]*\]|【[^】]*】/g, '')
+    .replace(/[\s\-_.,!?;:'"`~·•/|\\]/g, '')
+    .toLowerCase();
+}
+
+function normArtistList(text: string): string[] {
+  return text
+    .split(/[、,&/;，+×]/)
+    .map((s: string) => s.replace(/[\s\-_.,!?;:'"`~·•/|\\]/g, '').toLowerCase())
+    .filter((s: string) => s.length > 0);
+}
+
+async function fetchValidatedKugouLyric(song: Song, includeHash: boolean): Promise<PublicLyricBundle> {
+  const primaryArtist = (song.singer || '').split(/[、,&/;，]/)[0].trim();
+  const kw = [song.name || '', primaryArtist].filter((s: string) => s.length > 0).join(' ').trim();
+  const rawHash = (song.hash || (song.source === 'kg' ? song.id : '') || '').trim();
+  const validHash = /^[0-9a-f]{32}$/i.test(rawHash) ? rawHash : '';
+  if (!kw && !(includeHash && validHash)) return { lines: [], translation: [], romaji: [] };
+  const hashParam = (includeHash && validHash) ? `&hash=${encodeURIComponent(validHash)}` : '';
+  const search = JSON.parse(await json(`https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=${encodeURIComponent(kw || song.name)}&duration=${song.durationMs || 0}${hashParam}`)) as KgCandidates;
+  const list = (search.candidates ?? []) as KgCandidateItem[];
+  if (!list.length) return { lines: [], translation: [], romaji: [] };
+  const origCore = normCoreLyricTitle(song.name || '');
+  const origArtists = normArtistList(song.singer || '');
+  const origDur = song.durationMs || 0;
+  const origHasInst = /伴奏|inst\.?\b|instrumental|karaoke|纯音乐/i.test(song.name || '');
+  const instRe = /伴奏|inst\.?\b|instrumental|karaoke|卡拉ok/i;
+  let best: KgCandidateItem | null = null;
+  let bestScore = -1;
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (!item || !item.id || !item.accesskey) continue;
+    const cSong = item.song || '';
+    const cSinger = item.singer || '';
+    if (!origHasInst && instRe.test(cSong)) continue;
+    const cCore = normCoreLyricTitle(cSong);
+    if (origCore && cCore) {
+      const ok = cCore === origCore || (Math.min(origCore.length, cCore.length) >= 4 && (cCore.startsWith(origCore) || origCore.startsWith(cCore)));
+      if (!ok) continue;
+    } else if (origCore && !cCore && !(includeHash && validHash)) {
+      continue;
+    }
+    const cArtists = normArtistList(cSinger);
+    const artistHit = origArtists.length > 0 && cArtists.length > 0 && origArtists.some((a: string) => cArtists.some((b: string) => a === b || (Math.min(a.length, b.length) >= 2 && (a.includes(b) || b.includes(a)))));
+    if (origArtists.length > 0) {
+      if (!cArtists.length && !(includeHash && validHash)) continue;
+      if (cArtists.length > 0 && !artistHit) continue;
+    }
+    const cDur = Number(item.duration || 0);
+    if (origDur > 0 && cDur > 0 && Math.abs(origDur - cDur) > 10000) continue;
+    let score = 50;
+    if (origCore && cCore === origCore) score += 30;
+    if (artistHit) score += 35;
+    if (origDur > 0 && cDur > 0) {
+      const diff = Math.abs(origDur - cDur);
+      if (diff <= 2500) score += 20;
+      else if (diff <= 6000) score += 10;
+    }
+    score += Math.min(12, Math.floor((Number(item.score || 0)) / 10));
+    if (score > bestScore) {
+      bestScore = score;
+      best = item;
+    }
+  }
+  if (!best) return { lines: [], translation: [], romaji: [] };
+  const data = JSON.parse(await json(`https://lyrics.kugou.com/download?ver=1&client=pc&id=${encodeURIComponent(best.id)}&accesskey=${encodeURIComponent(best.accesskey)}&fmt=lrc&charset=utf8`)) as KgLyric;
   return { lines: parseLrc(data.content ? buffer.from(data.content, 'base64').toString() : ''), translation: [], romaji: [] };
 }

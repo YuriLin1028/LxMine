@@ -19,7 +19,7 @@ async function fixture(t, handler) {
 function terminal(downloads, start) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(Error('download timed out')), 4000);
-    downloads.onChange = jobs => { const job = jobs[0]; if (job && job.state !== 'downloading') { clearTimeout(timer); resolve(job); } };
+    downloads.onChange = jobs => { const job = jobs[0]; if (job && ['complete', 'failed', 'cancelled'].includes(job.state)) { clearTimeout(timer); resolve(job); } };
     start();
   });
 }
@@ -50,4 +50,15 @@ test('cancelling an active download removes only its partial file', async t => {
   });
   assert.equal((await done).state, 'cancelled');
   assert.equal(fs.readdirSync(root).some(name => name.endsWith('.part')), false);
+});
+
+test('download rejects an unrecognized response instead of writing a fake FLAC', async t => {
+  const bytes = Buffer.alloc(65536, 0);
+  const { root, url } = await fixture(t, (req, res) => { res.writeHead(200, { 'Content-Type': 'audio/flac' }); res.end(bytes); });
+  const downloads = new MusicDownloads({ userDataPath: root });
+  const filePath = path.join(root, 'test.flac');
+  const job = await terminal(downloads, () => downloads.start({ url, song: { id: 'a', name: 'Song' }, quality: 'flac', filePath }));
+  assert.equal(job.state, 'failed');
+  assert.equal(fs.existsSync(filePath), false);
+  assert.equal(fs.readdirSync(root).some(n => n.endsWith('.part')), false);
 });

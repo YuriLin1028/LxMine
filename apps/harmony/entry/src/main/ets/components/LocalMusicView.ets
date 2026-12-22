@@ -25,6 +25,8 @@ export struct LocalMusicView {
   onPlayNext: (song: Song) => void = () => {};
   onLike: (song: Song) => void = () => {};
   onMore: (song: Song) => void = () => {};
+  onRemove: (song: Song) => void = () => {};
+  onClearAll: () => void = () => {};
   onBatchCollect: (songs: Song[]) => void = () => {};
   onScroll: (offset: number) => void = () => {};
   likedSong: (song: Song) => boolean = () => false;
@@ -50,6 +52,8 @@ export struct LocalMusicView {
         Column({ space: 10 }) {
           SongListTools({ countText: `${this.songs.length} 首本地歌曲`, disabled: !this.songs.length,
             wide: this.wide, showBatchCollect: this.songs.length > 0,
+            showDelete: this.songs.length > 0, deleteLabel: '清空',
+            onDelete: () => this.onClearAll(),
             onPlayAll: () => this.onPlayAll(), onSort: (mode: string) => this.onSort(mode),
             onManual: () => this.onManualSort(), onBatchCollect: () => this.onBatchCollect(this.songs) })
         }.width('100%')
@@ -57,12 +61,13 @@ export struct LocalMusicView {
       LazyForEach(this.source, (song: Song, index: number) => {
         ListItem() {
           SongRow({ song, index, wide: this.wide, showDownload: false, hideDownload: true,
-            showPlayNext: true,
+            showPlayNext: true, showRemove: true, removeLabel: '从本地音乐移除',
             active: this.selectedKey === songKey(song), liked: this.likedSong(song),
             onPlay: () => this.onPlay(song), onPlayNext: () => this.onPlayNext(song),
-            onLike: () => this.onLike(song), onMore: () => this.onMore(song) })
+            onLike: () => this.onLike(song), onMore: () => this.onMore(song),
+            onRemove: () => this.onRemove(song) })
         }
-      }, (song: Song) => `${songKey(song)}|${song.coverUrl ?? ''}`)
+      }, (song: Song, index: number) => `${songKey(song)}|${song.coverUrl ?? ''}#${index}`)
       if (!this.songs.length) {
         ListItem() {
           Column({ space: 8 }) {

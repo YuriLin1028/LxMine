@@ -182,7 +182,7 @@ object SearchApi {
     private fun searchKugou(keyword: String, page: Int, limit: Int): SearchResult {
         val url = "https://songsearch.kugou.com/song_search_v2?platform=AndroidFilter&iscorrection=1&keyword=" +
             java.net.URLEncoder.encode(keyword, "UTF-8") +
-            "&hifiquality=0&pagesize=$limit&PrivilegeFilter=0&page=$page"
+            "&hifiquality=1&pagesize=$limit&PrivilegeFilter=0&page=$page"
         val payload = JSONObject(Http.get(url, timeoutMs = 15000))
         if (payload.optInt("error_code", 0) != 0) throw IllegalStateException("酷狗搜索失败")
         val items = mutableListOf<Song>()
@@ -209,6 +209,8 @@ object SearchApi {
                         put("128k", hash)
                         entry.optString("HQFileHash").takeIf { it.isNotEmpty() }?.let { put("320k", it) }
                         entry.optString("SQFileHash").takeIf { it.isNotEmpty() }?.let { put("flac", it) }
+                        val resHash = entry.optString("ResFileHash").ifEmpty { entry.optString("SuperFileHash") }
+                        if (resHash.isNotEmpty()) put("flac24bit", resHash)
                     },
                     id = hash,
                     name = decodeName(entry.optString("SongName")),
@@ -221,6 +223,7 @@ object SearchApi {
                         add("128k")
                         if (entry.optString("HQFileHash").isNotEmpty()) add("320k")
                         if (entry.optString("SQFileHash").isNotEmpty()) add("flac")
+                        if (entry.optString("ResFileHash").isNotEmpty() || entry.optString("SuperFileHash").isNotEmpty()) add("flac24bit")
                     },
                     coverUrl = image,
                 )

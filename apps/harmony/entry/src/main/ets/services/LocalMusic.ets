@@ -17,6 +17,7 @@ export interface LocalTrack {
 export interface DownloadTrack {
   song: Song;
   path: string;
+  lyric?: string;
 }
 
 interface LocalMetadata {
@@ -33,6 +34,7 @@ export class LocalMusic {
   private context: common.UIAbilityContext | null = null;
   private dir: string = '';
   private items: LocalTrack[] = [];
+  private dismissedDownloadKeys: Set<string> = new Set<string>();
   onChange: (songs: Song[]) => void = () => {};
   onError: (message: string) => void = () => {};
 
@@ -56,6 +58,16 @@ export class LocalMusic {
     } catch (_) {
       this.items = [];
     }
+    this.dismissedDownloadKeys.clear();
+    try {
+      const rawDismissed = fileIo.readTextSync(`${this.dir}/dismissed_downloads.json`);
+      const arr = JSON.parse(rawDismissed) as string[];
+      if (Array.isArray(arr)) {
+        for (const k of arr) {
+          if (typeof k === 'string' && k.length > 0) this.dismissedDownloadKeys.add(k);
+        }
+      }
+    } catch (_) {}
     this.onChange(this.songs());
     this.refreshMissingMetadata().catch((error: Error) => this.onError(error.message));
   }
@@ -104,6 +116,30 @@ export class LocalMusic {
     return item?.lyric ?? '';
   }
 
+  private persistDismissed(): void {
+    if (!this.dir) return;
+    try {
+      const list: string[] = [];
+      this.dismissedDownloadKeys.forEach((k: string) => list.push(k));
+      const tmp = `${this.dir}/dismissed_downloads.json.tmp`;
+      const f = fileIo.openSync(tmp, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+      try {
+        fileIo.writeSync(f.fd, JSON.stringify(list));
+      } finally {
+        fileIo.closeSync(f);
+      }
+      fileIo.renameSync(tmp, `${this.dir}/dismissed_downloads.json`);
+    } catch (_) {}
+  }
+
+  unmarkDismissedDownloads(keys: string[]): void {
+    let changed = false;
+    for (const k of keys) {
+      if (k && this.dismissedDownloadKeys.delete(k)) changed = true;
+    }
+    if (changed) this.persistDismissed();
+  }
+
   /** 软件内下载完成的歌曲自动并入本地音乐；只登记路径，不重复复制文件。 */
   adoptDownloads(downloads: DownloadTrack[]): void {
     if (!this.dir) return;
@@ -112,15 +148,67 @@ export class LocalMusic {
       let exists = false;
       try { exists = !!(download && download.path && fileIo.accessSync(download.path)); } catch (_) { exists = false; }
       if (!download || !download.song || !exists) continue;
-      if (this.items.some((item: LocalTrack) => songKey(item.song) === songKey(download.song))) continue;
+      const dKey = songKey(download.song);
+      if (this.dismissedDownloadKeys.has(dKey)) continue;
+      const existing = this.items.find((item: LocalTrack) => songKey(item.song) === dKey);
+      if (existing) {
+        if (download.lyric && download.lyric.length > 0 && !existing.lyric) {
+          existing.lyric = download.lyric;
+          changed = true;
+        }
+        continue;
+      }
       this.items.push({ song: download.song, path: download.path,
-        sourceUri: `download:${songKey(download.song)}`, addedAt: Date.now(), lyric: '' });
+        sourceUri: `download:${dKey}`, addedAt: Date.now(), lyric: download.lyric || '' });
       changed = true;
     }
     if (changed) {
       this.persist();
       this.onChange(this.songs());
     }
+  }
+
+  removeSongs(keys: string[]): number {
+    const targetSet = new Set<string>(keys.filter((k: string) => k.length > 0));
+    if (!targetSet.size) return 0;
+    const removed: LocalTrack[] = [];
+    const kept: LocalTrack[] = [];
+    let dismissedDirty = false;
+    for (const item of this.items) {
+      const k = songKey(item.song);
+      if (targetSet.has(k)) {
+        removed.push(item);
+        if (item.sourceUri.startsWith('download:') && !this.dismissedDownloadKeys.has(k)) {
+          this.dismissedDownloadKeys.add(k);
+          dismissedDirty = true;
+        }
+      } else {
+        kept.push(item);
+      }
+    }
+    if (!removed.length) return 0;
+    this.items = kept;
+    const sandboxPrefix = `${this.dir}/`;
+    for (const item of removed) {
+      if (!item.sourceUri.startsWith('download:') && item.path.startsWith(sandboxPrefix)) {
+        try { if (fileIo.accessSync(item.path)) fileIo.unlinkSync(item.path); } catch (_) {}
+      }
+      const cover = item.song.coverUrl || '';
+      if (cover.startsWith('file://')) {
+        const coverPath = cover.slice('file://'.length);
+        if (coverPath.startsWith(sandboxPrefix)) {
+          try { if (fileIo.accessSync(coverPath)) fileIo.unlinkSync(coverPath); } catch (_) {}
+        }
+      }
+    }
+    this.persist();
+    if (dismissedDirty) this.persistDismissed();
+    this.onChange(this.songs());
+    return removed.length;
+  }
+
+  clear(): number {
+    return this.removeSongs(this.items.map((item: LocalTrack) => songKey(item.song)));
   }
 
   removeAdoptedPaths(paths: string[], songKeys: string[] = []): void {

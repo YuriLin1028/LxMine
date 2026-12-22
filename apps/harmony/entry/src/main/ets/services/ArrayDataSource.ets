@@ -18,21 +18,36 @@ export class ArrayDataSource<T> implements IDataSource {
   reset(items: T[]): void {
     if (this.items === items) return;
     // Preserve existing LazyForEach nodes and the active scroll gesture as pages arrive.
+    if (this.items.length === 0 || items.length === 0) {
+      this.items = items;
+      for (const listener of this.listeners) {
+        listener.onDataReloaded();
+      }
+      return;
+    }
     const added: number[] = [];
     const changed: number[] = [];
     let previous = 0;
     for (let index = 0; index < items.length; index++) {
       const oldItem = this.items[previous];
-      if (previous < this.items.length && (items[index] === oldItem ||
-        (this.identity !== null && this.identity(items[index]) === this.identity(oldItem)))) {
-        if (items[index] !== oldItem) changed.push(index);
-        previous++;
-      } else added.push(index);
+      if (previous < this.items.length) {
+        if (items[index] === oldItem) {
+          previous++;
+          continue;
+        }
+        if (this.identity !== null && this.identity(items[index]) === this.identity(oldItem)) {
+          previous++;
+          continue;
+        }
+      }
+      added.push(index);
     }
     const retainsPrevious = previous === this.items.length;
     this.items = items;
+    if (retainsPrevious && added.length === 0 && changed.length === 0) return;
+    const batchReload = !retainsPrevious || added.length > 48 || changed.length > 32;
     for (const listener of this.listeners) {
-      if (retainsPrevious) {
+      if (!batchReload) {
         for (const index of added) listener.onDataAdd(index);
         for (const index of changed) listener.onDataChange(index);
       } else {

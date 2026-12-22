@@ -568,6 +568,15 @@ function createLanSyncTransport(options) {
         jsonResponse(res, 200, { protocol: PROTOCOL, id: deviceId, name: deviceName, platform, port });
         return;
       }
+      if (req.method === 'GET' && (url === '/soundfield/lyrics' || url.startsWith('/soundfield/lyrics?'))) {
+        try {
+          const data = typeof options.getSoundfieldLyrics === 'function' ? options.getSoundfieldLyrics() : null;
+          jsonResponse(res, 200, data && typeof data === 'object' ? { ok: true, ...data } : { ok: false, lines: [], translation: [], romaji: [] });
+        } catch (_) {
+          jsonResponse(res, 200, { ok: false, lines: [], translation: [], romaji: [] });
+        }
+        return;
+      }
       if (req.method === 'POST' && url === '/lxlia-sync/announce') {
         void readBody(req).then(raw => {
           const msg = JSON.parse(raw);

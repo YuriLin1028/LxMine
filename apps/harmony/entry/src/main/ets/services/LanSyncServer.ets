@@ -178,6 +178,7 @@ export class LanSyncServer {
   private unpairHandler: ((peerId: string) => void) | null = null;
   private peerAnnounceHandler: ((peer: AnnounceMessage, remoteAddress: string) => void) | null = null;
   private handoffClaimHandler: ((claim: LanHandoffClaimRequest) => HandoffClaimServerReply | null) | null = null;
+  private soundfieldLyricsHandler: (() => string) | null = null;
   private autoSyncEnabled: boolean = false;
   private queue: SyncIncoming[] = [];
   private connections: Map<number, socket.TCPSocketConnection> = new Map();
@@ -191,6 +192,7 @@ export class LanSyncServer {
   onUnpair(handler: (peerId: string) => void): void { this.unpairHandler = handler; }
   onPeerAnnounce(handler: (peer: AnnounceMessage, remoteAddress: string) => void): void { this.peerAnnounceHandler = handler; }
   onHandoffClaim(handler: (claim: LanHandoffClaimRequest) => HandoffClaimServerReply | null): void { this.handoffClaimHandler = handler; }
+  onSoundfieldLyrics(handler: () => string): void { this.soundfieldLyricsHandler = handler; }
   onAutoPlaylists(handler: (peerId: string, peerName: string, peerDigest: string, playlistsJson: string) => AutoSyncServerReply): void { this.autoPlaylistHandler = handler; }
 
   private isTrusted(peerId: string, token: string): boolean {
@@ -421,6 +423,11 @@ export class LanSyncServer {
     }
     if (head.method === 'GET' && head.path === '/lxlia-sync/ping') {
       this.reply(conn, 200, JSON.stringify({ protocol: PROTOCOL, id: this.deviceId, name: this.deviceName, platform: 'harmony', port: this.port }));
+      return;
+    }
+    if (head.method === 'GET' && (head.path === '/soundfield/lyrics' || head.path.startsWith('/soundfield/lyrics?'))) {
+      const payload = this.soundfieldLyricsHandler ? this.soundfieldLyricsHandler() : '{"ok":false,"lines":[],"translation":[],"romaji":[]}';
+      this.reply(conn, 200, payload || '{"ok":false,"lines":[],"translation":[],"romaji":[]}');
       return;
     }
     if (head.method === 'POST' && head.path === '/lxlia-sync/announce') {

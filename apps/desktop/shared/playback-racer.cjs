@@ -122,25 +122,31 @@ async function raceAccountAndLx({
   const preferCross = opts.preferCrossPlatform === true;
   const rawPreferred = String(opts.preferredBucket || '').trim().toLowerCase();
   const preferredBucket = rawPreferred === 'lx' ? 'lx' : normalizeAccountPlatform(rawPreferred);
+  const preferredPlatform = normalizeAccountPlatform(opts.preferredPlatform || '');
 
   const nativePlatform = normalizeAccountPlatform(song && (song.lxSource || song.source || song.provider));
   const nativeAccountId = accountIdFor(nativePlatform);
 
+  const altByPlatform = new Map();
+  if (song && !preferCross && nativePlatform) altByPlatform.set(nativePlatform, song);
+  if (song && Array.isArray(song.altSongs)) {
+    for (const alt of song.altSongs) {
+      if (!alt || typeof alt !== 'object') continue;
+      const ap = normalizeAccountPlatform(alt.lxSource || alt.source || alt.provider);
+      if (ap && !altByPlatform.has(ap)) altByPlatform.set(ap, alt);
+    }
+  }
+
   const hasAccountSupport = Boolean(accountResolver && typeof accountResolver.isLoggedIn === 'function');
-  const nativeLoggedIn = Boolean(
-    hasAccountSupport &&
-    nativePlatform &&
-    !preferCross &&
-    !excludeSet.has(nativeAccountId) &&
-    accountResolver.isLoggedIn(nativePlatform)
-  );
-  const nativeHasVip = Boolean(
-    nativeLoggedIn &&
-    accountVipPriority &&
-    typeof accountResolver.isVip === 'function' &&
-    accountResolver.isVip(nativePlatform)
-  );
-  const otherVipPlatforms = (hasAccountSupport && accountVipPriority && typeof accountResolver.vipPlatforms === 'function')
+  const isPlatEligible = (p) => Boolean(hasAccountSupport && p && !excludeSet.has(accountIdFor(p)) && accountResolver.isLoggedIn(p));
+  const isPlatVip = (p) => Boolean(isPlatEligible(p) && accountVipPriority && typeof accountResolver.isVip === 'function' && accountResolver.isVip(p));
+
+  const preferredPlatformEligible = Boolean(preferredPlatform && isPlatEligible(preferredPlatform));
+  const preferredPlatformVip = Boolean(preferredPlatform && isPlatVip(preferredPlatform));
+  const nativeLoggedIn = Boolean(nativePlatform && !preferCross && isPlatEligible(nativePlatform));
+  const nativeHasVip = Boolean(nativeLoggedIn && isPlatVip(nativePlatform));
+
+  const rawOtherVips = (hasAccountSupport && accountVipPriority && typeof accountResolver.vipPlatforms === 'function')
     ? accountResolver.vipPlatforms().filter((p) => {
         const norm = normalizeAccountPlatform(p);
         if (!norm) return false;
@@ -148,9 +154,17 @@ async function raceAccountAndLx({
         return !excludeSet.has(accountIdFor(norm));
       })
     : [];
+  const otherVipPlatforms = preferredPlatform
+    ? [
+        ...rawOtherVips.filter((p) => normalizeAccountPlatform(p) === preferredPlatform),
+        ...rawOtherVips.filter((p) => normalizeAccountPlatform(p) !== preferredPlatform),
+      ]
+    : rawOtherVips;
 
-  const hasVipLane = nativeHasVip || otherVipPlatforms.length > 0;
-  const hasAnyAccountLane = hasVipLane || nativeLoggedIn;
+  const altLoggedInPlatforms = Array.from(altByPlatform.keys()).filter((p) => p !== nativePlatform && isPlatEligible(p));
+
+  const hasVipLane = nativeHasVip || preferredPlatformVip || otherVipPlatforms.length > 0;
+  const hasAnyAccountLane = hasVipLane || nativeLoggedIn || preferredPlatformEligible || altLoggedInPlatforms.length > 0;
   const hasLxSources = Boolean(lxResolver && typeof lxResolver.hasSources === 'function' && lxResolver.hasSources());
   const qualityPrefs = opts.qualityPrefs && typeof opts.qualityPrefs === 'object' ? opts.qualityPrefs : null;
   const qualityFor = (bucket) => (qualityPrefs ? qualityForBucket(qualityPrefs, bucket, quality) : quality);
@@ -160,13 +174,20 @@ async function raceAccountAndLx({
   if (preferredBucket === 'lx' && hasLxSources && typeof lxResolver.resolve === 'function') {
     const pinnedLx = await Promise.resolve(lxResolver.resolve(song, qualityFor('lx'), { ...opts, isCancelled: () => false })).catch(() => null);
     if (isValidPlayableHit(pinnedLx)) return pinnedLx;
+    throw new Error('第三方音源暂不支持该音质或暂不可播放');
   } else if (preferredBucket && preferredBucket !== 'lx' && hasAccountSupport && !excludeSet.has(accountIdFor(preferredBucket)) && accountResolver.isLoggedIn(preferredBucket)) {
     const pinnedQ = qualityFor(preferredBucket);
     let pinnedHit = null;
     if (preferredBucket === nativePlatform && !preferCross && typeof accountResolver.resolveNative === 'function') {
       pinnedHit = await Promise.resolve(accountResolver.resolveNative(preferredBucket, song, pinnedQ, opts)).catch(() => null);
-    } else if (typeof accountResolver.resolveCrossPlatform === 'function') {
-      pinnedHit = await Promise.resolve(accountResolver.resolveCrossPlatform([preferredBucket], song, pinnedQ, opts)).catch(() => null);
+    } else {
+      const altTarget = altByPlatform.get(preferredBucket);
+      if (altTarget && typeof accountResolver.resolveNative === 'function') {
+        pinnedHit = await Promise.resolve(accountResolver.resolveNative(preferredBucket, altTarget, pinnedQ, opts)).catch(() => null);
+      }
+      if (!isValidPlayableHit(pinnedHit) && typeof accountResolver.resolveCrossPlatform === 'function') {
+        pinnedHit = await Promise.resolve(accountResolver.resolveCrossPlatform([preferredBucket], song, pinnedQ, opts)).catch(() => null);
+      }
     }
     if (isValidPlayableHit(pinnedHit)) return pinnedHit;
     if (hasLxSources && typeof lxResolver.resolve === 'function') {
@@ -178,33 +199,110 @@ async function raceAccountAndLx({
 
   const safeAccountLane = () => {
     if (!hasAnyAccountLane) return Promise.resolve(null);
+    const runDirectFor = (plat) => {
+      if (!isPlatEligible(plat) || typeof accountResolver.resolveNative !== 'function') return Promise.resolve(null);
+      const target = altByPlatform.get(plat);
+      if (!target) return Promise.resolve(null);
+      return Promise.resolve(accountResolver.resolveNative(plat, target, qualityFor(plat), opts))
+        .then((hit) => {
+          if (!isValidPlayableHit(hit)) return null;
+          if (plat !== nativePlatform && !hit.switched) {
+            return Object.assign({}, hit, { switched: true, switchedPlatform: plat, matchedSong: hit.matchedSong || target });
+          }
+          return hit;
+        })
+        .catch(() => null);
+    };
+    const runPlatformPreferDirect = (plat) => {
+      if (!isPlatEligible(plat)) return Promise.resolve(null);
+      if (altByPlatform.has(plat) && typeof accountResolver.resolveNative === 'function') {
+        return runDirectFor(plat);
+      }
+      if (typeof accountResolver.resolveCrossPlatform === 'function') {
+        return Promise.resolve(accountResolver.resolveCrossPlatform([plat], song, qualityFor(plat), { ...opts, qualityFor })).catch(() => null);
+      }
+      return Promise.resolve(null);
+    };
     const runNative = () => (
       nativeLoggedIn && typeof accountResolver.resolveNative === 'function'
         ? Promise.resolve(accountResolver.resolveNative(nativePlatform, song, qualityFor(nativePlatform), opts)).catch(() => null)
         : Promise.resolve(null)
     );
-    const runCross = () => (
-      otherVipPlatforms.length > 0 && typeof accountResolver.resolveCrossPlatform === 'function'
-        ? Promise.resolve(accountResolver.resolveCrossPlatform(otherVipPlatforms, song, quality, opts)).catch(() => null)
-        : Promise.resolve(null)
-    );
+    const runCrossList = async (platforms) => {
+      const list = (Array.isArray(platforms) ? platforms : []).filter(Boolean);
+      if (!list.length) return null;
+      // First try direct altSongs IDs for any platforms in list (instant, zero search latency)
+      const directPlats = list.filter((p) => altByPlatform.has(p));
+      for (const p of directPlats) {
+        const hit = await runDirectFor(p);
+        if (isValidPlayableHit(hit)) return hit;
+      }
+      const searchPlats = list.filter((p) => !altByPlatform.has(p));
+      if (!searchPlats.length || typeof accountResolver.resolveCrossPlatform !== 'function') return null;
+      return Promise.resolve(accountResolver.resolveCrossPlatform(searchPlats, song, qualityFor(searchPlats[0]), { ...opts, qualityFor })).catch(() => null);
+    };
+    const runAltLoggedIn = async (skipPlat) => {
+      for (const p of altLoggedInPlatforms) {
+        if (p === skipPlat) continue;
+        const hit = await runDirectFor(p);
+        if (isValidPlayableHit(hit)) return hit;
+      }
+      return null;
+    };
+
+    // If user explicitly configured a preferred playback platform and is logged in to it,
+    // try that platform FIRST (direct altSong if available, else cross-platform match),
+    // then seamlessly fall back to native/other VIP/direct alternates.
+    if (preferredPlatformEligible && preferredPlatform !== nativePlatform) {
+      return (async () => {
+        const prefHit = await runPlatformPreferDirect(preferredPlatform);
+        if (isValidPlayableHit(prefHit)) return prefHit;
+        const remainingVips = otherVipPlatforms.filter((p) => normalizeAccountPlatform(p) !== preferredPlatform);
+        if (nativeHasVip) {
+          const nh = await runNative();
+          if (isValidPlayableHit(nh)) return nh;
+          if (remainingVips.length) {
+            const ch = await runCrossList(remainingVips);
+            if (isValidPlayableHit(ch)) return ch;
+          }
+          return runAltLoggedIn(preferredPlatform);
+        }
+        if (remainingVips.length > 0 && nativeLoggedIn) {
+          const hit = await firstValidHit([runNative(), runCrossList(remainingVips)]);
+          if (isValidPlayableHit(hit)) return hit;
+          return runAltLoggedIn(preferredPlatform);
+        }
+        if (remainingVips.length > 0) {
+          const ch = await runCrossList(remainingVips);
+          if (isValidPlayableHit(ch)) return ch;
+        }
+        if (nativeLoggedIn) {
+          const nh = await runNative();
+          if (isValidPlayableHit(nh)) return nh;
+        }
+        return runAltLoggedIn(preferredPlatform);
+      })();
+    }
 
     if (nativeHasVip) {
-      // Native VIP first; if restricted/unavailable on native platform, seamlessly try other VIP platforms.
+      // Native VIP first; if restricted/unavailable on native platform, seamlessly try other VIP platforms, then direct alternates.
       return runNative().then((hit) => {
         if (isValidPlayableHit(hit)) return hit;
-        if (otherVipPlatforms.length > 0) return runCross();
-        return null;
+        if (otherVipPlatforms.length > 0) return runCrossList(otherVipPlatforms).then((ch) => (isValidPlayableHit(ch) ? ch : runAltLoggedIn(nativePlatform)));
+        return runAltLoggedIn(nativePlatform);
       });
     }
     if (otherVipPlatforms.length > 0 && nativeLoggedIn) {
       // Ordinary native account + VIP on another platform: launch concurrently, prefer whichever valid official hit resolves first.
-      return firstValidHit([runNative(), runCross()]);
+      return firstValidHit([runNative(), runCrossList(otherVipPlatforms)]).then((hit) => (isValidPlayableHit(hit) ? hit : runAltLoggedIn(nativePlatform)));
     }
     if (otherVipPlatforms.length > 0) {
-      return runCross();
+      return runCrossList(otherVipPlatforms).then((hit) => (isValidPlayableHit(hit) ? hit : runAltLoggedIn(nativePlatform)));
     }
-    return runNative();
+    if (nativeLoggedIn) {
+      return runNative().then((hit) => (isValidPlayableHit(hit) ? hit : runAltLoggedIn(nativePlatform)));
+    }
+    return runAltLoggedIn('');
   };
 
   let lxCancelled = false;
@@ -228,7 +326,7 @@ async function raceAccountAndLx({
 
   // Prefer official account when accountVipPriority is enabled (both VIP and ordinary logged-in accounts).
   // Keep explicit vipGraceMs on non-VIP backward-compatible with strict head-to-head race tests.
-  const useOfficialPriority = accountVipPriority && (hasVipLane || (nativeLoggedIn && opts.vipGraceMs == null));
+  const useOfficialPriority = accountVipPriority && (hasVipLane || ((nativeLoggedIn || preferredPlatformEligible || altLoggedInPlatforms.length > 0) && opts.vipGraceMs == null));
 
   // Case B: Third-party priority (accountVipPriority === false) or explicit non-VIP head-to-head race.
   if (!useOfficialPriority) {

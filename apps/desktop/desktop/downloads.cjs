@@ -2,18 +2,91 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { isLosslessQuality } = require('../shared/quality-catalog.cjs');
+const { isLosslessQuality, readFlacInfo } = require('../shared/quality-catalog.cjs');
 const { Readable, Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 
 const MAX_CONCURRENT_DOWNLOADS = 2;
 const PROGRESS_EMIT_INTERVAL_MS = 500;
 
+function cleanLrcLineText(raw) {
+  return String(raw || '')
+    .replace(/<\d+,\d+(?:,\d+)?>/g, '')
+    .replace(/\(\d+,\d+(?:,\d+)?\)/g, '')
+    .replace(/<\d{1,3}:\d{2}(?:\.\d{1,3})?>/g, '')
+    .trim();
+}
+
+function formatStandardLrc(song, bundle) {
+  if (!bundle || typeof bundle !== 'object') return '';
+  const rawMain = String(bundle.lyric || '').trim();
+  if (!rawMain) return '';
+  const lines = [];
+  const title = String((song && song.name) || '').trim();
+  const artist = String((song && (song.artist || song.singer)) || '').trim();
+  const album = String((song && (song.albumName || song.album)) || '').trim();
+  if (title) lines.push(`[ti:${title}]`);
+  if (artist) lines.push(`[ar:${artist}]`);
+  if (album) lines.push(`[al:${album}]`);
+  const transByTime = new Map();
+  const rawTrans = String(bundle.tlyric || '').trim();
+  if (rawTrans) {
+    for (const row of rawTrans.split(/\r?\n/)) {
+      const m = /^(\[\d{1,3}:\d{2}(?:\.\d{1,3})?\])(.*)$/.exec(row.trim());
+      if (!m) continue;
+      const t = cleanLrcLineText(m[2]);
+      if (t) transByTime.set(m[1], t);
+    }
+  }
+  const tsRe = /\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/g;
+  const wordLineRe = /^\[(\d+),(\d+)\](.*)$/;
+  let bodyCount = 0;
+  for (const rawRow of rawMain.split(/\r?\n/)) {
+    const trimmed = rawRow.trim();
+    if (!trimmed) continue;
+    const wm = wordLineRe.exec(trimmed);
+    if (wm) {
+      const ms = Math.max(0, Number(wm[1]) || 0);
+      const min = String(Math.floor(ms / 60000)).padStart(2, '0');
+      const sec = String(Math.floor((ms % 60000) / 1000)).padStart(2, '0');
+      const cs = String(Math.floor((ms % 1000) / 10)).padStart(2, '0');
+      const text = cleanLrcLineText(wm[3]);
+      if (text) {
+        const tag = `[${min}:${sec}.${cs}]`;
+        lines.push(`${tag}${text}`);
+        bodyCount += 1;
+      }
+      continue;
+    }
+    const tags = [];
+    tsRe.lastIndex = 0;
+    let m;
+    while ((m = tsRe.exec(trimmed)) !== null) {
+      const min = String(Number(m[1]) || 0).padStart(2, '0');
+      const sec = String(Number(m[2]) || 0).padStart(2, '0');
+      const fracRaw = (m[3] || '00').slice(0, 2).padEnd(2, '0');
+      tags.push(`[${min}:${sec}.${fracRaw}]`);
+    }
+    if (!tags.length) continue;
+    const content = cleanLrcLineText(trimmed.replace(/\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]/g, ''));
+    if (!content) continue;
+    for (const tag of tags) {
+      lines.push(`${tag}${content}`);
+      bodyCount += 1;
+      const tr = transByTime.get(tag);
+      if (tr && tr !== content) lines.push(`${tag}${tr}`);
+    }
+  }
+  return bodyCount > 0 ? lines.join('\n') + '\n' : '';
+}
+
 class MusicDownloads {
-  constructor({ userDataPath, onChange = () => {}, resolveUrl = null }) {
+  constructor({ userDataPath, onChange = () => {}, resolveUrl = null, resolveLyric = null }) {
     this.file = path.join(userDataPath, 'lxmine-downloads.json');
     this.onChange = onChange;
     this.resolveUrl = resolveUrl;
+    this.resolveLyric = resolveLyric;
+    this.syncLyricsEnabled = false;
     this.jobs = [];
     this.active = new Map();
     this.activeMeta = new Map(); // id -> { reason: 'pause' | 'cancel' | '' }
@@ -92,7 +165,12 @@ class MusicDownloads {
     return job.filePath + '.' + job.id + '.part';
   }
 
-  start({ url = '', song, quality = '128k', filePath }) {
+  setSyncLyricsEnabled(enabled) {
+    this.syncLyricsEnabled = Boolean(enabled);
+    return this.syncLyricsEnabled;
+  }
+
+  start({ url = '', song, quality = '128k', qualityPrefs = null, filePath, syncLyrics = undefined }) {
     if (!path.isAbsolute(filePath)) throw new Error('保存路径无效');
     if (url && !/^https?:\/\//i.test(url)) throw new Error('下载地址无效');
     const id = crypto.randomUUID();
@@ -120,6 +198,9 @@ class MusicDownloads {
         durationMs: Number(song.durationMs || song.duration || 0) || 0,
       },
       quality,
+      qualityPrefs: qualityPrefs && typeof qualityPrefs === 'object' ? { ...qualityPrefs } : null,
+      syncLyrics: syncLyrics !== undefined ? Boolean(syncLyrics) : this.syncLyricsEnabled,
+      lyricPath: '',
       filePath,
       sourceUrl: url || '',
       exportedPaths: [],
@@ -168,6 +249,8 @@ class MusicDownloads {
         },
         quality: entry.quality || '128k',
         qualityPrefs: entry.qualityPrefs && typeof entry.qualityPrefs === 'object' ? entry.qualityPrefs : null,
+        syncLyrics: entry.syncLyrics !== undefined ? Boolean(entry.syncLyrics) : this.syncLyricsEnabled,
+        lyricPath: '',
         filePath: entry.filePath,
         sourceUrl: entry.url || '',
         exportedPaths: [],
@@ -432,10 +515,17 @@ class MusicDownloads {
           const outcome = await this.deleteFileVerified(entry.filePath, trashFallback);
           if (outcome.status === 'deleted') {
             deletedPaths.push(entry.filePath);
+            const sidecarLrc = entry.filePath.replace(/\.[^.]+$/, '.lrc');
+            if (sidecarLrc !== entry.filePath && fs.existsSync(sidecarLrc)) {
+              await this.deleteFileVerified(sidecarLrc, trashFallback).catch(() => {});
+            }
           } else if (outcome.status === 'failed') {
             failedPaths.push({ path: entry.filePath, name: path.basename(entry.filePath), reason: outcome.reason || '无法删除' });
             if (entry.primary) primaryFailed = true;
           }
+        }
+        if (job.lyricPath && path.isAbsolute(job.lyricPath) && fs.existsSync(job.lyricPath)) {
+          await this.deleteFileVerified(job.lyricPath, trashFallback).catch(() => {});
         }
       }
       if (primaryFailed) {
@@ -486,6 +576,13 @@ class MusicDownloads {
         'Accept': '*/*',
         'Accept-Encoding': 'identity',
       };
+      try {
+        const host = new URL(url).hostname.toLowerCase();
+        if (host.includes('163.com') || host.includes('126.net')) headers.Referer = 'https://music.163.com/';
+        else if (host.includes('qq.com') || host.includes('qqmusic')) headers.Referer = 'https://y.qq.com/';
+        else if (host.includes('kugou.com')) headers.Referer = 'https://www.kugou.com/';
+        else if (host.includes('kuwo.cn') || host.includes('kwcdn')) headers.Referer = 'https://www.kuwo.cn/';
+      } catch (_) {}
       if (resumeOffset > 0) headers.Range = `bytes=${resumeOffset}-`;
 
       const response = await fetch(url, {
@@ -541,7 +638,68 @@ class MusicDownloads {
       });
       await pipeline(Readable.fromWeb(response.body), meter, output, { signal: controller.signal });
       if (!job.received || (!encoded && job.total && job.received < job.total)) throw new Error('下载文件不完整');
+      // 校验实际音频文件魔数与体积：绝不把 HTML/错误页/MP3/M4A 伪装成 .flac 保存
+      const fd = fs.openSync(temp, 'r');
+      const head = Buffer.alloc(64);
+      let headLen = 0;
+      try { headLen = fs.readSync(fd, head, 0, head.length, 0); } finally { fs.closeSync(fd); }
+      const headAscii = head.slice(0, headLen).toString('latin1').trimStart();
+      if (headAscii.startsWith('<') || headAscii.startsWith('{') || headAscii.startsWith('[')) {
+        try { fs.unlinkSync(temp); } catch (_) {}
+        throw new Error('音源返回的不是有效音频文件');
+      }
+      const statSize = fs.statSync(temp).size;
+      const durMs = Number((job.songSnapshot && job.songSnapshot.durationMs) || 0) || 0;
+      const flac = readFlacInfo(head.subarray(0, headLen));
+      if (statSize < 16384 || (durMs >= 45000 && (flac?.durationMs
+        ? flac.durationMs < durMs * 0.85 : statSize < Math.floor((durMs / 1000) * 8000)))) {
+        try { fs.unlinkSync(temp); } catch (_) {}
+        throw new Error('下载到的音频疑似试听片段或已损坏，请切换音质/平台重试');
+      }
+      let detectedExt = '';
+      if (headLen >= 4 && head[0] === 0x66 && head[1] === 0x4c && head[2] === 0x61 && head[3] === 0x43) detectedExt = '.flac';
+      else if (headLen >= 12 && head.slice(4, 8).toString('latin1') === 'ftyp') detectedExt = '.m4a';
+      else if (headLen >= 4 && head.slice(0, 4).toString('latin1') === 'OggS') detectedExt = '.ogg';
+      else if (headLen >= 12 && head.slice(0, 4).toString('latin1') === 'RIFF' && head.slice(8, 12).toString('latin1') === 'WAVE') detectedExt = '.wav';
+      else if ((headLen >= 3 && head[0] === 0x49 && head[1] === 0x44 && head[2] === 0x33) || (headLen >= 2 && head[0] === 0xff && (head[1] & 0xe0) === 0xe0)) detectedExt = '.mp3';
+      if ((detectedExt === '.flac' && !flac) || (!detectedExt && (isLosslessQuality(job.quality) || /\.flac$/i.test(job.filePath)))) {
+        fs.unlinkSync(temp);
+        throw new Error('无法验证音频格式，请切换音质或平台重试');
+      }
+      if (flac) {
+        job.quality = flac.bits >= 24 && flac.sampleRate >= 44100 ? 'flac24bit' : 'flac';
+      } else if (detectedExt === '.wav') {
+        job.quality = 'flac';
+      } else if (detectedExt && isLosslessQuality(job.quality)) {
+        const kbps = durMs > 1000 ? Math.round((statSize * 8) / durMs) : 0;
+        job.quality = kbps >= 230 ? '320k' : '128k';
+      }
+      if (detectedExt && job.filePath && !job.filePath.toLowerCase().endsWith(detectedExt)) {
+        const corrected = path.join(path.dirname(job.filePath), path.parse(job.filePath).name + detectedExt);
+        if (fs.existsSync(corrected)) {
+          fs.unlinkSync(temp);
+          throw new Error('同名音频已存在，请更换保存位置');
+        }
+        job.filePath = corrected;
+      }
       fs.renameSync(temp, job.filePath);
+      if ((job.syncLyrics || this.syncLyricsEnabled) && typeof this.resolveLyric === 'function') {
+        try {
+          const songArg = job.songSnapshot || { id: job.songId, name: job.name, artist: job.artist, singer: job.artist, source: job.source };
+          const bundle = await Promise.race([
+            this.resolveLyric(songArg),
+            new Promise(resolve => setTimeout(() => resolve(null), 6500)),
+          ]);
+          const lrcText = formatStandardLrc(songArg, bundle);
+          if (lrcText && job.filePath) {
+            const lrcPath = job.filePath.replace(/\.[^.]+$/, '.lrc');
+            if (lrcPath !== job.filePath) {
+              fs.writeFileSync(lrcPath, lrcText, 'utf8');
+              job.lyricPath = lrcPath;
+            }
+          }
+        } catch (_) {}
+      }
       job.state = 'complete';
       job.speedBytesPerSec = 0;
       job.error = '';
@@ -569,7 +727,7 @@ class MusicDownloads {
       this.active.delete(job.id);
       this.activeMeta.delete(job.id);
       this.speedWindows.delete(job.id);
-      this.save(false);
+      this.save(true);
       this.pumpQueue();
     }
   }
@@ -586,4 +744,4 @@ class MusicDownloads {
   }
 }
 
-module.exports = { MusicDownloads };
+module.exports = { MusicDownloads, formatStandardLrc };

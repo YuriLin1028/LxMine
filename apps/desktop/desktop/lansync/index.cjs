@@ -156,6 +156,7 @@ function createLanSync(deps) {
   let trustCircleTransitive = loadedTrust.transitive;
   let pendingVouches = loadedTrust.pendingVouches;
   let started = false;
+  let soundfieldLyricsProvider = null;
   let autoSyncTimer = null;
   let reconcileTimer = null;
   let suppressAutoSyncUntil = 0;
@@ -490,6 +491,9 @@ function createLanSync(deps) {
         playlists: [],
       });
     },
+    getSoundfieldLyrics() {
+      return typeof soundfieldLyricsProvider === 'function' ? soundfieldLyricsProvider() : null;
+    },
   });
 
   const start = async () => {
@@ -615,6 +619,8 @@ function createLanSync(deps) {
     stop,
     status,
     devices: () => transport.listDevices(),
+    getPort: () => transport.getPort(),
+    setSoundfieldLyricsProvider: (fn) => { soundfieldLyricsProvider = typeof fn === 'function' ? fn : null; },
     getIdentity: () => ({ id: identity.id, name: identity.name, platform: process.platform }),
     getDevices: () => transport.listDevices(),
     getTrustTokenFor: (peerId) => {

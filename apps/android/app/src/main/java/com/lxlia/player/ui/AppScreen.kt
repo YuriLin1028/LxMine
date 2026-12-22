@@ -340,7 +340,12 @@ fun AppScreen(
 
     BackHandler {
         if (!viewModel.onBackPress()) {
-            (view.context as? android.app.Activity)?.finish()
+            val act = view.context as? android.app.Activity
+            if (viewModel.playing || com.lxlia.player.audio.SoundfieldEngine.isActive()) {
+                act?.moveTaskToBack(true)
+            } else {
+                act?.finish()
+            }
         }
     }
 
@@ -410,10 +415,7 @@ fun AppScreen(
                               // Capture the native cover/background once and draw
                               // the two cached WebViews as ordinary siblings.
                               Box(Modifier.fillMaxSize().layerBackdrop(innerBackdrop)) {
-                                val needPlayerAmbient = showPlayer && !viewModel.commentsOpen && (
-                                    !((effectiveStyle == "sonic-workshop" || effectiveStyle.startsWith("folia-")) && viewModel.dynamicStageReady) ||
-                                        glassOverlay.modals.isNotEmpty() || glassOverlay.menu != null
-                                )
+                                val needPlayerAmbient = showPlayer && !viewModel.commentsOpen
                                 if (needPlayerAmbient) AmbientBackdrop(
                                     playing = viewModel.playing,
                                     styleName = if (viewModel.dynamicStageFailed) "off" else effectiveStyle,
@@ -737,6 +739,13 @@ fun AppScreen(
                             }
                             if (viewModel.commentsOpen) {
                                 CommentsOverlay(viewModel)
+                            }
+                            if (viewModel.roamIpodMode) {
+                                RoamIpodOverlay(
+                                    vm = viewModel,
+                                    statusInset = statusInsetDp.toInt(),
+                                    bottomInset = bottomInsetDp.toInt(),
+                                )
                             }
                             if (viewModel.scanOpen) {
                                 LocalScanDialog(

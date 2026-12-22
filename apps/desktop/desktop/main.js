@@ -196,7 +196,17 @@ const { createLanSync, registerLanSyncIpc } = require('./lansync/index.cjs');
 const lanSyncManager = createLanSync({ userDataPath: STABLE_USER_DATA_PATH, data: lanSyncData, library: builtInPlaylistLibrary });
 registerLanSyncIpc(lanSyncManager, isTrustedMainWindowIpc);
 const { createSoundfieldManager } = require('./soundfield/engine.cjs');
-const soundfieldManager = createSoundfieldManager({ userDataPath: STABLE_USER_DATA_PATH, lanSync: lanSyncManager });
+let localAudioPlayingGuard = false;
+let soundfieldActiveGuard = false;
+const soundfieldManager = createSoundfieldManager({
+  userDataPath: STABLE_USER_DATA_PATH,
+  lanSync: lanSyncManager,
+  onActiveChanged: (active) => {
+    soundfieldActiveGuard = Boolean(active);
+    setAudioPlaybackPowerGuard(localAudioPlayingGuard || soundfieldActiveGuard);
+  },
+});
+lanSyncManager.setSoundfieldLyricsProvider(() => soundfieldManager.getLeaderLyricsPayload());
 soundfieldManager.registerIpc(isTrustedMainWindowIpc);
 const localMusicImportCapabilities = new Map();
 const wallpaperEngineLibrary = new WallpaperEngineLibrary({ userDataPath: STABLE_USER_DATA_PATH });
@@ -2060,7 +2070,9 @@ function getWindowState(win) {
     isWindowFullScreen: windowFullscreenActive,
     isFullScreen: win.isFullScreen() || htmlFullscreenActive || windowFullscreenActive,
     isMinimized: win.isMinimized(),
-    isVisible: win.isVisible(),
+    // The minimize event can precede the native visibility query on Windows.
+    // The show/restore handlers clear this flag before notifying the renderer.
+    isVisible: win.isVisible() && !(win === mainWindow && mainWindowWasHidden),
     isFocused: win.isFocused(),
     isDesktopEmbedded: win === fullDesktopModeRuntime.window && desktopMode.enabled === true,
     isDesktopInteractive: win === fullDesktopModeRuntime.window && desktopMode.interactive === true,
@@ -5618,6 +5630,24 @@ ipcMain.handle('mineradio-local-library-list', async (event) => {
   }
 });
 
+ipcMain.handle('mineradio-local-library-remove', async (event, ids) => {
+  if (!isTrustedMainWindowIpc(event)) return { ok: false, count: 0, tracks: [], error: 'UNTRUSTED_SENDER' };
+  try {
+    return await localMusicLibrary.removeTracks(Array.isArray(ids) ? ids : [ids]);
+  } catch (error) {
+    return { ok: false, count: 0, tracks: [], error: error.message || 'LOCAL_LIBRARY_REMOVE_FAILED' };
+  }
+});
+
+ipcMain.handle('mineradio-local-library-clear', async (event) => {
+  if (!isTrustedMainWindowIpc(event)) return { ok: false, count: 0, tracks: [], error: 'UNTRUSTED_SENDER' };
+  try {
+    return await localMusicLibrary.clearAll();
+  } catch (error) {
+    return { ok: false, count: 0, tracks: [], error: error.message || 'LOCAL_LIBRARY_CLEAR_FAILED' };
+  }
+});
+
 ipcMain.handle('mineradio-built-in-playlists-list', async (event) => {
   if (!isTrustedMainWindowIpc(event)) return { ok: false, count: 0, playlists: [], error: 'UNTRUSTED_SENDER' };
   return builtInPlaylistLibrary.listSync();
@@ -7203,7 +7233,8 @@ if (!gotSingleInstanceLock) {
   });
 
   ipcMain.on('desktop-audio-playing-state', (_event, playing) => {
-    setAudioPlaybackPowerGuard(playing === true);
+    localAudioPlayingGuard = playing === true;
+    setAudioPlaybackPowerGuard(localAudioPlayingGuard || soundfieldActiveGuard);
   });
   ipcMain.handle('desktop-window-recover-surface', (event, reason) => {
     const win = getSenderWindow(event) || mainWindow;

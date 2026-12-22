@@ -404,7 +404,10 @@ function testDesktopReauthCookieSelectionAndBudgets() {
     /const initialCookie = await readQQLoginCookieHeader\(cookieSession\);[\s\S]{0,220}qqCookieHasPlaybackLogin\(initialCookie\)[\s\S]{0,260}options\.forceReauth[\s\S]{0,180}clearStorageData/.test(mainSource),
     'an already-complete QQ playback partition must be recovered before force reauthorization clears partial state'
   );
-  assert(/ipcRenderer\.invoke\('qq-music-open-login', options \|\| \{\}\)/.test(preloadSource));
+  // LxMine uses the shared platform login bridge. Check both sides of the actual IPC.
+  const ipcSource = fs.readFileSync(path.join(ROOT, 'desktop/lxmine-ipc.cjs'), 'utf8');
+  assert(/accountsBrowserLogin: platform => ipcRenderer\.invoke\('lxmine-accounts-browser-login', String\(platform/.test(preloadSource));
+  assert(/handle\('accounts-browser-login',[\s\S]{0,260}platformAccounts\.startBrowserLogin\(p, ownerWindow\(\)\)/.test(ipcSource));
   assert(
     /forceReauth:\s*!!\(qqLoginStatus && qqLoginStatus\.authorizationIncomplete && qqLoginStatus\.playbackKeyReady === false\)/.test(loginSource),
     'QQ reauthorization must not clear a valid partition merely because the account is logged in'

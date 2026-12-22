@@ -487,7 +487,7 @@ private fun DockTimeline(
 }
 
 @Composable
-private fun TimelineSlider(
+internal fun TimelineSlider(
     modifier: Modifier = Modifier,
     songKey: String?,
     valueProvider: () -> Long,

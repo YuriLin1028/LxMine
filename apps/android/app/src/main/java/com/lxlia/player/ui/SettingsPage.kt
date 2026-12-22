@@ -131,6 +131,7 @@ fun SettingsTab(vm: AppViewModel) {
                             "playback" -> PlaybackSettingsPanel(vm)
                             "appearance" -> AppearanceSettingsPanel(vm)
                             "lyrics" -> LyricSettingsPanel(vm)
+                            "developer" -> DeveloperSettingsPanel()
                             "general" -> GeneralSettingsPanel(vm)
                             "sync" -> SyncPanel(vm)
                             else -> SettingsMainPanel(vm)
@@ -175,7 +176,7 @@ private fun RowCopy(title: String, detail: String, modifier: Modifier = Modifier
 @Composable
 private fun LinkRow(title: String, detail: String, label: String = "›", onClick: () -> Unit) {
     Row(
-        modifier = Modifier.fillMaxWidth().clickable { onClick() }.padding(18.dp),
+        modifier = Modifier.fillMaxWidth().pressDeform().clickable { onClick() }.padding(18.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -207,6 +208,7 @@ private fun SelectRow(
     labels: List<String>,
     values: List<String>,
     current: String,
+    onRefresh: (() -> Unit)? = null,
     onSelect: (String) -> Unit,
 ) {
     val index = values.indexOf(current).coerceAtLeast(0)
@@ -223,6 +225,9 @@ private fun SelectRow(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         RowCopy(title, detail, Modifier.weight(1f))
+        if (onRefresh != null) {
+            MaterialIconButton(icon = "refresh.svg", label = "刷新${title}音质", diameter = 38.dp, onClick = onRefresh)
+        }
         GlassSurface(
             modifier = Modifier.width(148.dp).height(40.dp).then(menu.modifier).tapNoRipple { menu.show() },
             shape = RoundedCornerShape(20.dp),
@@ -297,7 +302,7 @@ private fun SettingsMainPanel(vm: AppViewModel) {
         )
         LinkRow(
             title = "局域网同步",
-            detail = if (vm.lanAutoSync) "已开启信任圈自动同步 · 手机、平板与电脑双向合并" else "设备信任圈 · 手机、平板与电脑之间双向同步歌单、音源与设置",
+            detail = if (vm.lanAutoSync) "信任圈自动同步已开启 · 跨设备接续播放" else "设备信任圈 · 跨设备接续播放 · 同步歌单、音源与设置",
             onClick = { vm.openSettingsPanel("sync") },
         )
         LinkRow(
@@ -317,9 +322,9 @@ private fun SettingsMainPanel(vm: AppViewModel) {
     SettingsCard {
         LinkRow(
             title = "LxMine",
-            detail = "LX 音源 · MineRadio 视觉 · 全端统一体验",
+            detail = "软件介绍与开发者信息",
             label = vm.currentAppVersion(),
-            onClick = { },
+            onClick = { vm.openSettingsPanel("developer") },
         )
         LinkRow(
             title = "检查更新",
@@ -331,23 +336,39 @@ private fun SettingsMainPanel(vm: AppViewModel) {
 }
 
 @Composable
+private fun DeveloperSettingsPanel() {
+    androidx.compose.foundation.text.selection.SelectionContainer {
+        SettingsCard {
+            Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("LxMine", color = TEXT, fontSize = 16.sp)
+                Text("LxMine 是一款跨设备音乐播放器，支持 Windows、Android 和 HarmonyOS。你可以在同一个曲库里管理本地音乐，以及来自华为音乐、QQ 音乐、网易云音乐、酷狗音乐和酷我音乐的收藏与歌单。\n\n在几个平台收藏了同一首歌？你可以把重复的收藏合并起来，选择常用的平台播放。录音室版和现场版各有味道，也可以分开保留，随时切换。\n\n听到喜欢的那一句，点一下歌词就能重听。你可以安静地看逐字歌词，也可以打开随音乐变化的 3D 舞台。电脑和手机连在同一局域网时，轻点手机上的接续提示，就能从电脑刚刚播到的地方继续听。", color = MUTED, fontSize = 14.sp, lineHeight = 22.sp)
+            }
+            RowCopy("开发者", "咩霸01", Modifier.fillMaxWidth().padding(18.dp))
+            RowCopy("GitHub 项目地址", "https://github.com/YuriLin1028/LxMine", Modifier.fillMaxWidth().padding(18.dp))
+            RowCopy("QQ 群", "569560804", Modifier.fillMaxWidth().padding(18.dp))
+            RowCopy("抖音", "@咩霸01", Modifier.fillMaxWidth().padding(18.dp))
+            RowCopy("抖音号", "mieba01", Modifier.fillMaxWidth().padding(18.dp))
+        }
+    }
+}
+
+@Composable
 private fun PlaybackSettingsPanel(vm: AppViewModel) {
     val effectiveBands = com.lxlia.player.audio.AudioFxPresets.effectiveBands(vm.audioFx)
     SectionLabel("分源音质设置")
     SettingsCard {
         com.lxlia.player.model.QualityCatalog.BUCKETS.forEach { bucket ->
-            val opts = com.lxlia.player.model.QualityCatalog.optionsFor(bucket)
-            val currentVal = com.lxlia.player.model.QualityCatalog.qualityFor(vm.qualityPrefs, bucket, vm.quality)
+            val maxTier = vm.entitlementTierForBucket(bucket)
+            val opts = com.lxlia.player.model.QualityCatalog.optionsFor(bucket, maxTier)
+            val rawVal = com.lxlia.player.model.QualityCatalog.qualityFor(vm.qualityPrefs, bucket, vm.quality)
+            val currentVal = com.lxlia.player.model.QualityCatalog.clampForTier(bucket, rawVal, maxTier, "128k")
             SelectRow(
                 title = com.lxlia.player.model.QualityCatalog.bucketLabel(bucket),
-                detail = if (bucket == "lx") {
-                    "已导入第三方 LX 音源脚本播放与下载优先档位"
-                } else {
-                    "官方账号播放与下载优先档位（超限自动向下兼容）"
-                },
+                detail = vm.bucketQualityDetail(bucket),
                 labels = opts.map { it.label },
                 values = opts.map { it.value },
                 current = currentVal,
+                onRefresh = { vm.refreshQualityOptions(bucket) },
                 onSelect = { vm.setQuality(it, bucketOverride = bucket, showToast = true) },
             )
         }
@@ -367,6 +388,12 @@ private fun PlaybackSettingsPanel(vm: AppViewModel) {
             detail = "默认关闭，保留上次歌曲和进度，打开软件保持暂停",
             value = vm.resumeOnStartup,
             onChange = { vm.setResumeOnStartup(it) },
+        )
+        ToggleRow(
+            title = "下载音乐同步下载歌词",
+            detail = "下载歌曲时自动在同目录保存同名 .lrc 歌词文件（含翻译）",
+            value = vm.downloadSyncLyrics,
+            onChange = { vm.setDownloadSyncLyrics(it) },
         )
         var autoMixTipOpen by remember { mutableStateOf(false) }
         Row(
@@ -752,194 +779,6 @@ private fun AppearanceSettingsPanel(vm: AppViewModel) {
                     }
                 }
                 GlassSlider(value = (vm.pageBgOpacity * 100f).roundToInt().coerceIn(10, 85).toFloat(), onValueChange = { vm.updatePageBgOpacity(it / 100f) }, valueRange = 10f..85f, step = 1f)
-            }
-        }
-    }
-
-    androidx.compose.runtime.DisposableEffect(Unit) {
-        onDispose {
-            if (vm.islandPreviewActive) vm.setIslandPreviewActive(false)
-        }
-    }
-
-    val islandModified = vm.islandAlign != "auto" ||
-        vm.islandWidthDelta != 0 ||
-        vm.islandHeightDelta != 0 ||
-        vm.islandOffsetX != 0 ||
-        vm.islandOffsetY != 0
-    fun fmtDelta(v: Int, pos: String = "+", neg: String = "-"): String = when {
-        v == 0 -> "默认"
-        v > 0 -> "$pos$v dp"
-        else -> "$neg${-v} dp"
-    }
-
-    SectionLabel("灵动岛")
-    SettingsCard {
-        ToggleRow(
-            title = "跨设备接续灵动岛",
-            detail = "同局域网在线的 LxMine 设备处于播放或暂停状态时，在顶部前摄/中央弹出灵动岛，支持一键接续播放或关闭",
-            value = vm.lanHandoffEnabled,
-            onChange = { vm.setLanHandoffEnabled(it) },
-        )
-        if (vm.lanHandoffEnabled) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                RowCopy(
-                    title = "缩小态实时校准与复原",
-                    detail = "开启预览或拖动下方滑块即可实时微调缩小态尺寸与位置",
-                    modifier = Modifier.weight(1f),
-                )
-                Box(
-                    modifier = Modifier
-                        .height(32.dp)
-                        .pressDeform()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(if (vm.islandPreviewActive) ACCENT else ACCENT.copy(alpha = 0.14f))
-                        .clickable { vm.setIslandPreviewActive(!vm.islandPreviewActive) }
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        if (vm.islandPreviewActive) "结束预览" else "预览",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = if (vm.islandPreviewActive) ON_ACCENT else ACCENT,
-                        maxLines = 1,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .height(32.dp)
-                        .then(if (islandModified) Modifier.pressDeform() else Modifier)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(CHIP_BG)
-                        .then(if (islandModified) Modifier.clickable { vm.resetIslandPrefs() } else Modifier)
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        "恢复默认",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = if (islandModified) TEXT else MUTED.copy(alpha = 0.55f),
-                        maxLines = 1,
-                    )
-                }
-            }
-
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                RowCopy(
-                    title = "停靠位置（左 / 中 / 右）",
-                    detail = "自动模式按硬件前摄位置识别；左/右侧模式下摄像头一端不放内容",
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    listOf("auto" to "自动", "left" to "左侧", "center" to "居中", "right" to "右侧").forEach { (id, label) ->
-                        val active = vm.islandAlign == id
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(34.dp)
-                                .pressDeform()
-                                .clip(RoundedCornerShape(17.dp))
-                                .background(if (active) ACCENT else CHIP_BG)
-                                .clickable { vm.setIslandAlign(id) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                label,
-                                fontSize = 13.sp,
-                                fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
-                                color = if (active) ON_ACCENT else TEXT,
-                                maxLines = 1,
-                            )
-                        }
-                    }
-                }
-            }
-
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    RowCopy("长度（横向）", "微调缩小态胶囊的横向长度", Modifier.weight(1f))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(fmtDelta(vm.islandWidthDelta), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ACCENT)
-                        SliderResetIcon(active = vm.islandWidthDelta != 0, onClick = { vm.setIslandWidthDelta(0) })
-                    }
-                }
-                GlassSlider(
-                    value = vm.islandWidthDelta.toFloat(),
-                    onValueChange = { vm.setIslandWidthDelta(it.roundToInt()) },
-                    valueRange = -40f..120f,
-                    step = 1f,
-                )
-            }
-
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    RowCopy("宽度（纵向粗细）", "微调缩小态胶囊的纵向高度，封面与音波条尺寸按比例同步缩放", Modifier.weight(1f))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(fmtDelta(vm.islandHeightDelta), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ACCENT)
-                        SliderResetIcon(active = vm.islandHeightDelta != 0, onClick = { vm.setIslandHeightDelta(0) })
-                    }
-                }
-                GlassSlider(
-                    value = vm.islandHeightDelta.toFloat(),
-                    onValueChange = { vm.setIslandHeightDelta(it.roundToInt()) },
-                    valueRange = -8f..24f,
-                    step = 1f,
-                )
-            }
-
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    RowCopy("水平位置偏移", "向左或向右微调以精确对准前摄挖孔", Modifier.weight(1f))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(fmtDelta(vm.islandOffsetX, "右 +", "左 -"), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ACCENT)
-                        SliderResetIcon(active = vm.islandOffsetX != 0, onClick = { vm.setIslandOffsetX(0) })
-                    }
-                }
-                GlassSlider(
-                    value = vm.islandOffsetX.toFloat(),
-                    onValueChange = { vm.setIslandOffsetX(it.roundToInt()) },
-                    valueRange = -80f..80f,
-                    step = 1f,
-                )
-            }
-
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    RowCopy("垂直位置偏移", "向上或向下微调以精确覆盖物理镜头上下边缘", Modifier.weight(1f))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(fmtDelta(vm.islandOffsetY, "下 +", "上 -"), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ACCENT)
-                        SliderResetIcon(active = vm.islandOffsetY != 0, onClick = { vm.setIslandOffsetY(0) })
-                    }
-                }
-                GlassSlider(
-                    value = vm.islandOffsetY.toFloat(),
-                    onValueChange = { vm.setIslandOffsetY(it.roundToInt()) },
-                    valueRange = -16f..40f,
-                    step = 1f,
-                )
             }
         }
     }
@@ -1345,6 +1184,208 @@ private fun ColorPickerTriggerRow(label: String, value: String, onClick: () -> U
 }
 
 @Composable
+private fun HandoffSettings(vm: AppViewModel) {
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            if (vm.islandPreviewActive) vm.setIslandPreviewActive(false)
+        }
+    }
+
+    val islandModified = vm.islandAlign != "auto" ||
+        vm.islandWidthDelta != 0 ||
+        vm.islandHeightDelta != 0 ||
+        vm.islandOffsetX != 0 ||
+        vm.islandOffsetY != 0
+    fun fmtDelta(v: Int, pos: String = "+", neg: String = "-"): String = when {
+        v == 0 -> "默认"
+        v > 0 -> "$pos$v dp"
+        else -> "$neg${-v} dp"
+    }
+
+    SectionLabel("跨设备接续播放")
+    SettingsCard {
+        ToggleRow(
+            title = "接续播放提醒",
+            detail = "同一局域网内有其他设备正在播放或暂停时，提醒我接着听",
+            value = vm.lanHandoffEnabled,
+            onChange = { vm.setLanHandoffEnabled(it) },
+        )
+        if (vm.lanHandoffEnabled) {
+            SelectRow(
+                title = "接续提示方式",
+                detail = if (vm.systemHandoff && vm.handoffNoticeBlocked) "系统通知不可用，已回到应用内模拟岛"
+                    else "原生岛需系统和应用权限支持，不支持时使用系统通知",
+                labels = listOf("模拟灵动岛", "原生灵动岛优先"),
+                values = listOf("simulated", "system"),
+                current = if (vm.systemHandoff) "system" else "simulated",
+                onSelect = { vm.selectHandoffPresentation(it == "system") },
+            )
+        }
+        if (vm.lanHandoffEnabled && !vm.systemHandoff) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RowCopy(
+                    title = "缩小态实时校准与复原",
+                    detail = "开启预览或拖动下方滑块即可实时微调缩小态尺寸与位置",
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    modifier = Modifier
+                        .height(32.dp)
+                        .pressDeform()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(if (vm.islandPreviewActive) ACCENT else ACCENT.copy(alpha = 0.14f))
+                        .clickable { vm.setIslandPreviewActive(!vm.islandPreviewActive) }
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (vm.islandPreviewActive) "结束预览" else "预览",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (vm.islandPreviewActive) ON_ACCENT else ACCENT,
+                        maxLines = 1,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .height(32.dp)
+                        .then(if (islandModified) Modifier.pressDeform() else Modifier)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(CHIP_BG)
+                        .then(if (islandModified) Modifier.clickable { vm.resetIslandPrefs() } else Modifier)
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        "恢复默认",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (islandModified) TEXT else MUTED.copy(alpha = 0.55f),
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                RowCopy(
+                    title = "停靠位置（左 / 中 / 右）",
+                    detail = "自动模式按硬件前摄位置识别；左/右侧模式下摄像头一端不放内容",
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf("auto" to "自动", "left" to "左侧", "center" to "居中", "right" to "右侧").forEach { (id, label) ->
+                        val active = vm.islandAlign == id
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(34.dp)
+                                .pressDeform()
+                                .clip(RoundedCornerShape(17.dp))
+                                .background(if (active) ACCENT else CHIP_BG)
+                                .clickable { vm.setIslandAlign(id) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                label,
+                                fontSize = 13.sp,
+                                fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                                color = if (active) ON_ACCENT else TEXT,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    RowCopy("长度（横向）", "微调缩小态胶囊的横向长度", Modifier.weight(1f))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(fmtDelta(vm.islandWidthDelta), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ACCENT)
+                        SliderResetIcon(active = vm.islandWidthDelta != 0, onClick = { vm.setIslandWidthDelta(0) })
+                    }
+                }
+                GlassSlider(
+                    value = vm.islandWidthDelta.toFloat(),
+                    onValueChange = { vm.setIslandWidthDelta(it.roundToInt()) },
+                    valueRange = -40f..120f,
+                    step = 1f,
+                )
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    RowCopy("宽度（纵向粗细）", "微调缩小态胶囊的纵向高度，封面与音波条尺寸按比例同步缩放", Modifier.weight(1f))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(fmtDelta(vm.islandHeightDelta), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ACCENT)
+                        SliderResetIcon(active = vm.islandHeightDelta != 0, onClick = { vm.setIslandHeightDelta(0) })
+                    }
+                }
+                GlassSlider(
+                    value = vm.islandHeightDelta.toFloat(),
+                    onValueChange = { vm.setIslandHeightDelta(it.roundToInt()) },
+                    valueRange = -8f..24f,
+                    step = 1f,
+                )
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    RowCopy("水平位置偏移", "向左或向右微调以精确对准前摄挖孔", Modifier.weight(1f))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(fmtDelta(vm.islandOffsetX, "右 +", "左 -"), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ACCENT)
+                        SliderResetIcon(active = vm.islandOffsetX != 0, onClick = { vm.setIslandOffsetX(0) })
+                    }
+                }
+                GlassSlider(
+                    value = vm.islandOffsetX.toFloat(),
+                    onValueChange = { vm.setIslandOffsetX(it.roundToInt()) },
+                    valueRange = -80f..80f,
+                    step = 1f,
+                )
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    RowCopy("垂直位置偏移", "向上或向下微调以精确覆盖物理镜头上下边缘", Modifier.weight(1f))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(fmtDelta(vm.islandOffsetY, "下 +", "上 -"), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = ACCENT)
+                        SliderResetIcon(active = vm.islandOffsetY != 0, onClick = { vm.setIslandOffsetY(0) })
+                    }
+                }
+                GlassSlider(
+                    value = vm.islandOffsetY.toFloat(),
+                    onValueChange = { vm.setIslandOffsetY(it.roundToInt()) },
+                    valueRange = -16f..40f,
+                    step = 1f,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun SyncPanel(vm: AppViewModel) {
     var manualInput by rememberSaveable(vm.lanManualTarget) { mutableStateOf(vm.lanManualTarget) }
     val localEndpoint = when {
@@ -1385,6 +1426,8 @@ private fun SyncPanel(vm: AppViewModel) {
             onClick = { vm.openSheet("自组声场") },
         )
     }
+
+    HandoffSettings(vm)
 
     val trustedIds = remember(vm.trustedDevices) { vm.trustedDevices.map { it.id }.toSet() }
     val onlineMap = remember(vm.devices) { vm.devices.associateBy { it.id } }
@@ -1728,8 +1771,17 @@ internal fun AccountsPlatformChips(
     fun AccountPill(item: AccountChipTileInfo, modifier: Modifier) {
         val selected = activeTab == item.id
         val loggedIn = if (item.id == "hw") hw.loggedIn else (accMap[item.id]?.loggedIn == true)
-        val badge = if (item.isVip) {
-            if (item.id != "hw" && accMap[item.id]?.isSvip == true) "SVIP" else "VIP"
+        val badge = if (item.id == "hw") {
+            val m = hw.membership
+            when {
+                !hw.loggedIn || m == null -> ""
+                m.isSuperDiamond || m.tier >= 3 -> "超钻"
+                m.isSvip || m.tier >= 2 -> "SVIP"
+                m.isVip || m.tier >= 1 -> "VIP"
+                else -> ""
+            }
+        } else if (item.isVip) {
+            if (accMap[item.id]?.isSvip == true) "SVIP" else "VIP"
         } else ""
         val inner: @Composable () -> Unit = {
             Box(
@@ -2012,6 +2064,26 @@ private fun AccountsSettingsPanel(vm: AppViewModel, horizontalPadding: Dp = if (
             detail = "开启后与本机最近播放实时合并；关闭后拆分为独立平台最近播放歌单",
             value = vm.isMergedPlatformRecent(),
             onChange = { v -> vm.updateAccountsSettings(mergeRecent = v) },
+        )
+        ToggleRow(
+            title = "合并多平台同名歌曲",
+            detail = "合并收藏与最近播放时，将多个平台同名同歌手歌曲自动去重合并为 1 条（自动区分 Live、伴奏等版本）",
+            value = accState.settings.mergeDuplicateSongs,
+            onChange = { v -> vm.updateAccountsSettings(mergeDuplicateSongs = v) },
+        )
+        SelectRow(
+            title = "优先播放平台",
+            detail = "合并同名歌曲选主源与在线播放时优先使用该已登录平台，无版权或不可播时自动切换其他平台",
+            labels = listOf("自动（按歌曲原平台）", "华为音乐", "QQ 音乐", "网易云音乐", "酷狗音乐", "酷我音乐"),
+            values = listOf("", "hw", "tx", "wy", "kg", "kw"),
+            current = accState.settings.preferredPlayPlatform,
+            onSelect = { v -> vm.updateAccountsSettings(preferredPlayPlatform = v) },
+        )
+        ToggleRow(
+            title = "同步听歌时长到原平台",
+            detail = "累计实听满 30 秒，或实听满 15 秒后自然播完，仅向该歌曲所属的已登录平台同步一次（QQ 音乐、网易云音乐）",
+            value = accState.settings.scrobbleEnabled,
+            onChange = { v -> vm.updateAccountsSettings(scrobbleEnabled = v) },
         )
     }
     }

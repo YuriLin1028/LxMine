@@ -44,6 +44,9 @@ import com.lxlia.player.audio.AudioFxConfig
 import com.lxlia.player.audio.AudioFxPresets
 import kotlin.math.roundToInt
 
+private val MoreRowGap = 14.dp
+private val QualityActionGap = 8.dp
+
 /**
  * 播控栏「更多」固定玻璃独立页内容（严格对齐鸿蒙 PlayerMoreSheet 顺序与样式）：
  * 音质采用与设置页一致的轻弹窗菜单，音效 / 定时关闭以独立固定玻璃页打开。
@@ -149,8 +152,11 @@ fun PlayerMoreSheet(
                 subtitle = if (song?.source == "local") "当前已是本地音频" else "按当前音质（$qualityLabel）下载保存",
                 onClick = { song?.let { vm.closeSheet(); vm.downloadSong(it) } },
             )
-            // 6. 音质（按当前实际播放的官方平台或第三方音源自动切换可选音质）
-            val qualityOptions = com.lxlia.player.model.QualityCatalog.optionsFor(activeBucket)
+            // 6. 音质（按当前实际播放的官方平台或第三方音源与账号真实会员等级过滤可选音质）
+            val qualityOptions = com.lxlia.player.model.QualityCatalog.optionsFor(
+                activeBucket,
+                vm.entitlementTierForBucket(activeBucket),
+            )
             val qualitySelectLabel = qualityLabel
             val qualityMenu = rememberGlassMenuTrigger {
                 qualityOptions.map { opt ->
@@ -166,10 +172,10 @@ fun PlayerMoreSheet(
                     .clickable { qualityMenu.show() }
                     .padding(start = 14.dp, end = 12.dp, top = 9.dp, bottom = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalArrangement = Arrangement.spacedBy(QualityActionGap),
             ) {
                 AssetIcon("ic_music.svg", size = 20.dp, tint = TEXT, systemSymbol = false)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(Modifier.weight(1f).padding(start = MoreRowGap - QualityActionGap), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         "音质",
                         fontSize = 15.sp,
@@ -179,13 +185,17 @@ fun PlayerMoreSheet(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        "当前通道：${vm.activeQualityChannelLabel(activeBucket)}",
+                        vm.activeQualityChannelLabel(activeBucket),
                         fontSize = 11.sp,
                         color = MUTED,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                MaterialIconButton(
+                    icon = "refresh.svg", label = "刷新音质", diameter = 38.dp,
+                    onClick = { vm.refreshQualityOptions(activeBucket) },
+                )
                 GlassSurface(
                     modifier = Modifier.width(148.dp).height(40.dp).then(qualityMenu.modifier).tapNoRipple { qualityMenu.show() },
                     shape = RoundedCornerShape(20.dp),
@@ -693,7 +703,7 @@ private fun MoreSheetItem(
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalArrangement = Arrangement.spacedBy(MoreRowGap),
     ) {
         AssetIcon(
             icon,
