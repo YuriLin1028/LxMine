@@ -1,0 +1,24 @@
+PRODUCT_NAME = LxMine
+PRODUCT_BUNDLE_IDENTIFIER = com.lxmine.player.mac
+PRODUCT_BUNDLE_IDENTIFIER[sdk=iphone*] = com.lxmine.player.ios
+MARKETING_VERSION = 1.4.3
+CURRENT_PROJECT_VERSION = 1403000
+SWIFT_VERSION = 5.0
+MACOSX_DEPLOYMENT_TARGET = 14.0
+IPHONEOS_DEPLOYMENT_TARGET = 17.0
+SUPPORTED_PLATFORMS = macosx iphoneos iphonesimulator
+TARGETED_DEVICE_FAMILY = 1,2
+SUPPORTS_MACCATALYST = NO
+GENERATE_INFOPLIST_FILE = YES
+INFOPLIST_FILE[sdk=iphone*] = Config/Mobile.plist
+INFOPLIST_KEY_CFBundleDisplayName = LxMine
+INFOPLIST_KEY_LSApplicationCategoryType = public.app-category.music
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphone*] = YES
+INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphone*] = YES
+INFOPLIST_KEY_UISupportedInterfaceOrientations[sdk=iphone*] = UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+CODE_SIGN_STYLE = Automatic
+ENABLE_APP_SANDBOX[sdk=macosx*] = YES
+ENABLE_USER_SELECTED_FILES[sdk=macosx*] = readonly
+ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
+ENABLE_OUTGOING_NETWORK_CONNECTIONS[sdk=macosx*] = YES
+INFOPLIST_KEY_NSLocalNetworkUsageDescription = 仅用于与已选择的设备配对、同步歌单和接续播放。

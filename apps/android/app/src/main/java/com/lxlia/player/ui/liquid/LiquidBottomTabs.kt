@@ -228,9 +228,11 @@ fun LiquidBottomTabs(
                         shape = { CircleShape },
                         effects = {
                             val progress = dampedDragAnimation.pressProgress
+                            // Frost the sampled page before drawing the labels. At rest the
+                            // selected pill must not replay the unfiltered page over the rail.
+                            if (progress > 0.001f) vibrancy()
+                            blur(8.dp.toPx())
                             if (progress > 0.001f) {
-                                vibrancy()
-                                blur(8.dp.toPx())
                                 lens(24.dp.toPx() * progress, 24.dp.toPx() * progress)
                             }
                         },

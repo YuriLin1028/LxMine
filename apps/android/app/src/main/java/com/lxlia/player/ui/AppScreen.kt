@@ -79,6 +79,11 @@ import androidx.compose.runtime.CompositionLocalProvider
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.backdrops.rememberCombinedBackdrop
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.GraphicsLayerScope
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.unit.Density
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
@@ -327,6 +332,7 @@ fun AppScreen(
     }
     val pageBackdrop = rememberCombinedBackdrop(innerBackdrop, levelBackdrop)
     val backdrop = if (viewModel.showPlayer) innerBackdrop else pageBackdrop
+    val playerDockBackdrop = remember(innerBackdrop) { PlayerDockBackdrop(innerBackdrop) }
     // 菜单/弹窗走应用内宿主，才能拿到主窗口 backdrop 做真玻璃。
     val glassOverlay = remember { GlassOverlayState() }
     val pageStates = rememberSaveableStateHolder()
@@ -726,16 +732,22 @@ fun AppScreen(
                             // 底栏永远在最上层（板块浮层/详情之上），独立作用域隔离 dockCollapsed / likedKeys / playing 重组。
                             Box(Modifier.align(Alignment.BottomCenter).padding(bottom = navInset + 8.dp)
                                 .playerChromeVisibility(playerControlsVisible, playerControlsReveal, 24.dp)) {
-                                RootDockOverlay(
-                                    viewModel = viewModel,
-                                    liveWidth = liveWidth,
-                                    liveHeight = liveHeight,
-                                    liveLandscape = liveLandscape,
-                                    playerControlsVisible = playerControlsVisible,
-                                    colorFirst = colorFirst,
-                                    colorLast = colorLast,
-                                    stageDark = !light || (effectiveStyle != "off" && !effectiveStyle.startsWith("folia-") && !viewModel.dynamicStageFailed),
-                                )
+                                // Keep the same dock composition when entering or leaving playback.
+                                val dockSample = if (showPlayer && !viewModel.commentsOpen && supportsFullLiquidGlass()) {
+                                    playerDockBackdrop
+                                } else backdrop
+                                CompositionLocalProvider(LocalBackdrop provides dockSample) {
+                                    RootDockOverlay(
+                                        viewModel = viewModel,
+                                        liveWidth = liveWidth,
+                                        liveHeight = liveHeight,
+                                        liveLandscape = liveLandscape,
+                                        playerControlsVisible = playerControlsVisible,
+                                        colorFirst = colorFirst,
+                                        colorLast = colorLast,
+                                        stageDark = !light || (effectiveStyle != "off" && !effectiveStyle.startsWith("folia-") && !viewModel.dynamicStageFailed),
+                                    )
+                                }
                             }
                             if (viewModel.commentsOpen) {
                                 CommentsOverlay(viewModel)
@@ -1100,6 +1112,30 @@ private fun HomeStickyChipsOverlay(
             initialWidthDp = viewModel.viewportWidth.toFloat(),
             onChip = { anchor -> viewModel.onHomeChip(anchor); viewModel.requestScrollToAnchor(anchor) },
         )
+    }
+}
+
+// A full-alpha replay of the ambient layer (which starts with INK) erases
+// the sibling WebGL stage under the glass. Blend only the *sample* with
+// the live stage. The rim, native lens, highlight and controls stay at full
+// opacity. Recording the WebView or sampling the final window would capture
+// lyrics or the dock itself. This layer is bounded by Kyant's sampling canvas.
+private class PlayerDockBackdrop(private val ambient: Backdrop) : Backdrop {
+    override val isCoordinatesDependent: Boolean get() = ambient.isCoordinatesDependent
+
+    override fun DrawScope.drawBackdrop(
+        density: Density,
+        coordinates: LayoutCoordinates?,
+        layerBlock: (GraphicsLayerScope.() -> Unit)?,
+    ) {
+        val scope = this
+        val target = drawContext.canvas.nativeCanvas
+        val checkpoint = target.saveLayerAlpha(null, 76)
+        try {
+            with(ambient) { scope.drawBackdrop(density, coordinates, layerBlock) }
+        } finally {
+            target.restoreToCount(checkpoint)
+        }
     }
 }
 

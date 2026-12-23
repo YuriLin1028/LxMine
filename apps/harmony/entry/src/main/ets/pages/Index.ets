@@ -8827,10 +8827,18 @@ struct Index {
     if (this.openedPlaylist) return () => this.closeOpenedPlaylist();
     return () => {};
   }
+  private pcWideHome(): boolean {
+    return isHarmonyPc() && this.viewportWidth >= 760 && this.viewportWidth / Math.max(1, this.viewportHeight) >= 0.87;
+  }
+  private pcInlineSearch(): boolean {
+    return this.tab === '发现' && !this.searchOpen && this.pcWideHome();
+  }
   private headerHeight(): number {
+    if (this.pcInlineSearch()) return 76 + this.statusInset;
     return (this.tab === '发现' && !this.compactHeader() ? (this.searchOpen ? 180 : 138) : 82) + this.statusInset;
   }
   private homeContentTop(): number {
+    if (isHarmonyPc()) return (this.pcWideHome() ? 76 : 118) + this.statusInset;
     return 138 + this.statusInset;
   }
   private homeHasBanner(): boolean {
@@ -8842,7 +8850,7 @@ struct Index {
     return this.statusInset + 74;
   }
   private homeChipsSlotRestVisualTop(): number {
-    return this.homeContentTop() + 12 + (this.homeHasBanner() ? (238 + 24) : 0);
+    return this.homeContentTop() + 12 + (this.homeHasBanner() ? (isHarmonyPc() ? 248 + 44 : 238 + 24) : 0);
   }
   private homeChipsStickyHostY(): number {
     return this.homeChipsStickyVisualTop() - HOME_CHIPS_VERTICAL_PAD;
@@ -8850,12 +8858,18 @@ struct Index {
   private homeChipsSlotRestHostY(): number {
     return this.homeChipsSlotRestVisualTop() - HOME_CHIPS_VERTICAL_PAD;
   }
-  private searchPad(): number { return this.wide ? 32 : 20; }
-  private searchBarWidth(): number { return Math.max(160, this.viewportWidth - this.searchPad() * 2); }
-  private searchBarY(): number { return this.statusInset + 64; }
+  private searchPad(): number {
+    if (this.pcInlineSearch()) return this.viewportWidth <= 1120 ? 26 : 40;
+    return this.wide ? 32 : 20;
+  }
+  private searchBarWidth(): number { return this.pcInlineSearch() ? 340 : Math.max(160, this.viewportWidth - this.searchPad() * 2); }
+  private searchBarY(): number { return this.statusInset + (this.pcInlineSearch() ? 6 : 64); }
   private searchBallX(): number { return this.viewportWidth - this.searchPad() - 38; }
   private searchBallY(): number { return this.statusInset + 6; }
-  private searchEntryX(): number { return this.searchPad() + (this.searchBallX() - this.searchPad()) * this.searchMorph; }
+  private searchEntryX(): number {
+    const start = this.pcInlineSearch() ? this.viewportWidth - this.searchPad() - this.searchBarWidth() : this.searchPad();
+    return start + (this.searchBallX() - start) * this.searchMorph;
+  }
   private searchEntryY(): number { return this.searchBarY() + (this.searchBallY() - this.searchBarY()) * this.searchMorph; }
   private searchEntryWidth(): number { return this.searchBarWidth() + (38 - this.searchBarWidth()) * this.searchMorph; }
   private searchEntryHeight(): number { return 38; }
@@ -8950,7 +8964,7 @@ struct Index {
                 .animation({ curve: curves.springMotion(0.36, 0.86) })
             }
           }.width('100%').alignItems(VerticalAlign.Top)
-        }.width('100%').padding({ left: this.wide ? 32 : 20, right: this.wide ? 32 : 20, top: this.statusInset + 6, bottom: 12 })
+        }.width('100%').padding({ left: this.searchPad(), right: this.searchPad(), top: this.statusInset + 6, bottom: 12 })
           .transition(TransitionEffect.OPACITY.animation({ duration: 200, curve: Curve.EaseOut }))
       }
       if (this.secondaryHeader() && this.openedPlaylist?.kind === 'local') {
@@ -8982,7 +8996,7 @@ struct Index {
           Text('搜索').fontSize(13).fontColor(TEXT).onClick(() => { this.search(); })
         } else if (this.searchMorph < 0.5) {
           Text('歌曲、歌手、歌词').fontSize(15).fontColor(MUTED).layoutWeight(1).opacity(this.searchEntryFade())
-          Text('搜索').fontSize(13).fontColor(MUTED).opacity(this.searchEntryFade())
+          if (!this.pcInlineSearch()) { Text('搜索').fontSize(13).fontColor(MUTED).opacity(this.searchEntryFade()) }
         }
       }
         .width('100%').height('100%')
@@ -9137,7 +9151,7 @@ struct Index {
   @Builder private discover() {
     Column({ space: 14 }) {
       if (!this.searchOpen) {
-        MineHome({ song: this.selected, wide: this.wide, sourceCount: this.sources.length, scroller: this.homeScroller, contentTop: this.homeContentTop(),
+        MineHome({ song: this.selected, wide: this.wide, pcRowWidth: isHarmonyPc() ? this.viewportWidth : 0, pcRowHeight: isHarmonyPc() ? this.viewportHeight : 0, sourceCount: this.sources.length, scroller: this.homeScroller, contentTop: this.homeContentTop(),
           platform:this.homePlatform,
           onEdge: (edge: Edge) => { this.homeAtBottom = edge === Edge.Bottom; this.scheduleHomeChipAnchorUpdate(24); },
           onVisibleRange: (start: number, end: number) => { this.homeVisibleStart = start; this.homeVisibleEnd = end; },

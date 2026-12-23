@@ -378,7 +378,7 @@ function isAdoptableExecDir(execDir) {
   const trimmed = String(execDir).replace(/[\\/]+$/, '');
   if (!trimmed) return false;
   if (fs.existsSync(path.join(trimmed, '.lxmine-install-root'))) return true;
-  if (/\\lxmine$/i.test(trimmed)
+  if (trimmed.toLowerCase().endsWith(path.sep + 'lxmine')
     && fs.existsSync(path.join(trimmed, 'LxMine.exe'))
     && fs.existsSync(path.join(trimmed, 'resources', 'app', 'package.json'))) {
     return true;

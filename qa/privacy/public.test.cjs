@@ -32,3 +32,13 @@ test('Public provider files contain no account transport or storage implementati
   assert.equal(fs.existsSync(path.join(root, 'apps/desktop/shared/huawei-music-catalog.cjs')), false);
 });
 
+
+test('Apple public login excludes the offline provider from navigation and persistent storage', () => {
+  const source = fs.readFileSync(path.join(root, 'apps/apple/Sources/Accounts.swift'), 'utf8');
+  assert.match(source, /未安装华为音乐接入模块/);
+  for (const property of ['officialPage', 'webPartition']) {
+    const implementation = source.split('var ' + property + ':')[1].split('\n    }')[0];
+    assert.match(implementation, /case \.lm, \.hw: return nil/);
+  }
+  assert.doesNotMatch(source, /https?:\/\/[^/\s"]*huawei|hms:\/\//i);
+});

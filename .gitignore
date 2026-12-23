@@ -114,3 +114,11 @@ apps/harmony/entry/src/main/resources/rawfile/mine-stage/
 **/private-test-sources.json
 .env
 .env.*
+
+# Apple local test builds and screenshots
+/release-local/
+*.mobileprovision
+*.provisionprofile
+*.ipa
+*.xcarchive/
+*.xcresult/

@@ -205,7 +205,38 @@ export struct MineHome {
     return items;
   }
   /** 横向行出血：静止时左右留距，滑动时贴屏幕物理边缘；平板与手机同一套规则。 */
-  private bleed(): number { return 20; }
+  @Prop pcRowWidth: number = 0;
+  @Prop pcRowHeight: number = 0;
+  private rowScrollers: Map<string, Scroller> = new Map();
+
+  private bleed(): number {
+    if (!isHarmonyPc() || this.pcRowWidth < 760 || this.pcRowWidth / Math.max(1, this.pcRowHeight) < 0.87) return 20;
+    return this.pcRowWidth <= 1120 ? 26 : 40;
+  }
+  private rowScroller(key: string): Scroller {
+    const existing = this.rowScrollers.get(key);
+    if (existing) return existing;
+    const created = new Scroller();
+    this.rowScrollers.set(key, created);
+    return created;
+  }
+  private scrollRow(key: string, direction: number): void {
+    const row = this.rowScrollers.get(key);
+    if (!row || !isHarmonyPc()) return;
+    const distance = Math.max(360, this.pcRowWidth * 0.6);
+    row.scrollTo({ xOffset: Math.max(0, row.currentOffset().xOffset + direction * distance), yOffset: 0,
+      animation: { duration: 360, curve: Curve.EaseInOut } });
+  }
+  @Builder private rowButtons(key: string) {
+    Row() {
+      MaterialBall({ icon: $r('app.media.pc_row_left'), label: '向左滑动', diameter: 40,
+        componentId: 'home-row-left-' + key, action: () => this.scrollRow(key, -1) })
+      Blank().hitTestBehavior(HitTestMode.None)
+      MaterialBall({ icon: $r('app.media.pc_row_right'), label: '向右滑动', diameter: 40,
+        componentId: 'home-row-right-' + key, action: () => this.scrollRow(key, 1) })
+    }.width('100%').height(40).clip(false).hitTestBehavior(HitTestMode.Transparent)
+      .padding({ left: this.bleed() + 12, right: this.bleed() + 12 })
+  }
   /** 华为音乐样式的头图：竖向长卡片并排（大融合榜单），角标只在单一来源时出现。 */
   @Builder private homeBanner(item: FeedPlaylist) {
     Stack({ alignContent: Alignment.TopEnd }) {
@@ -240,13 +271,16 @@ export struct MineHome {
     }.width('100%').height('100%').borderRadius(20).hoverEffect(HoverEffect.Highlight).onClick(() => this.onOpenFeed(item))
   }
   @Builder private homeBannerRow() {
-    List({ space: 12 }) {
-      LazyForEach(this.rowSource('banner', this.cachedBannerItems), (item: Object) => {
-        ListItem() { this.homeBanner(item as FeedPlaylist) }.width('46%')
-      }, (item: Object, idx: number) => { const p = item as FeedPlaylist; return `${p.id}|${p.cover ?? ''}|${p.count}#${idx}`; })
-    }.listDirection(Axis.Horizontal).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).cachedCount(3)
-      .width('100%').height(238)
-      .contentStartOffset(this.bleed()).contentEndOffset(this.bleed())
+    Stack({ alignContent: Alignment.Center }) {
+      List({ space: isHarmonyPc() ? 14 : 12, scroller: this.rowScroller('banner') }) {
+        LazyForEach(this.rowSource('banner', this.cachedBannerItems), (item: Object) => {
+          ListItem() { this.homeBanner(item as FeedPlaylist) }.width(isHarmonyPc() ? Math.min(460, Math.max(240, (this.pcRowWidth - 2 * this.bleed()) * 0.46)) : '46%')
+        }, (item: Object, idx: number) => { const p = item as FeedPlaylist; return `${p.id}|${p.cover ?? ''}|${p.count}#${idx}`; })
+      }.listDirection(Axis.Horizontal).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).cachedCount(3)
+        .width('100%').height(isHarmonyPc() ? 248 : 238)
+        .contentStartOffset(this.bleed()).contentEndOffset(this.bleed())
+      if (isHarmonyPc()) { this.rowButtons('banner') }
+    }.width('100%').height(isHarmonyPc() ? 248 : 238).clip(false)
   }
   @Builder private songCardMenu(song: Song, queue: Song[]) {
     Menu() {
@@ -310,22 +344,28 @@ export struct MineHome {
     }.width(108).height(132).alignItems(HorizontalAlign.Start).borderRadius(14).hoverEffect(HoverEffect.Highlight).onClick(() => this.onOpen(playlist))
   }
   @Builder private feedPlaylistRow(key: string, items: FeedPlaylist[]) {
-    List({ space: 12 }) {
-      LazyForEach(this.rowSource('p:' + key, items), (item: Object) => {
-        ListItem() { this.feedPlaylistCard(item as FeedPlaylist) }
-      }, (item: Object, idx: number) => { const p = item as FeedPlaylist; return `${p.source ?? ''}:${p.id}|${p.cover ?? ''}#${idx}`; })
-    }.listDirection(Axis.Horizontal).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).cachedCount(3)
-      .width('100%').height(216)
-      .contentStartOffset(this.bleed()).contentEndOffset(this.bleed())
+    Stack({ alignContent: Alignment.Center }) {
+      List({ space: isHarmonyPc() ? 16 : 12, scroller: this.rowScroller('p:' + key) }) {
+        LazyForEach(this.rowSource('p:' + key, items), (item: Object) => {
+          ListItem() { this.feedPlaylistCard(item as FeedPlaylist) }
+        }, (item: Object, idx: number) => { const p = item as FeedPlaylist; return `${p.source ?? ''}:${p.id}|${p.cover ?? ''}#${idx}`; })
+      }.listDirection(Axis.Horizontal).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).cachedCount(3)
+        .width('100%').height(216)
+        .contentStartOffset(this.bleed()).contentEndOffset(this.bleed())
+      if (isHarmonyPc()) { this.rowButtons('p:' + key) }
+    }.width('100%').height(216).clip(false)
   }
   @Builder private feedSongCardRow(key: string, items: Song[]) {
-    List({ space: 12 }) {
-      LazyForEach(this.rowSource('s:' + key, items), (item: Object) => {
-        ListItem() { this.feedSongCard(item as Song, items) }
-      }, (item: Object, idx: number) => { const song = item as Song; return `${song.source}:${song.id}|${song.coverUrl ?? ''}#${idx}`; })
-    }.listDirection(Axis.Horizontal).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).cachedCount(3)
-      .width('100%').height(194)
-      .contentStartOffset(this.bleed()).contentEndOffset(this.bleed())
+    Stack({ alignContent: Alignment.Center }) {
+      List({ space: isHarmonyPc() ? 16 : 12, scroller: this.rowScroller('s:' + key) }) {
+        LazyForEach(this.rowSource('s:' + key, items), (item: Object) => {
+          ListItem() { this.feedSongCard(item as Song, items) }
+        }, (item: Object, idx: number) => { const song = item as Song; return `${song.source}:${song.id}|${song.coverUrl ?? ''}#${idx}`; })
+      }.listDirection(Axis.Horizontal).scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring).cachedCount(3)
+        .width('100%').height(194)
+        .contentStartOffset(this.bleed()).contentEndOffset(this.bleed())
+      if (isHarmonyPc()) { this.rowButtons('s:' + key) }
+    }.width('100%').height(194).clip(false)
   }
 
   build() {
@@ -353,7 +393,7 @@ export struct MineHome {
         if (this.feed && this.cachedHasVisibleChip) {
           ListItem() {
             Row().width('100%').height(40)
-              .margin({ top: this.cachedBannerItems.length ? 24 : 0 })
+              .margin({ top: this.cachedBannerItems.length ? (isHarmonyPc() ? 44 : 24) : 0 })
               .id('home-chips-slot')
           }
         }

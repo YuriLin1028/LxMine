@@ -124,6 +124,7 @@ https://appgallery.huawei.com/apptest/3kIyWVXaPlA
 ```
 apps/desktop/                Electron 桌面端（Mineradio 基座 + LX 音源层）
 apps/android/                Android Kotlin / Compose 原生客户端
+apps/apple/                  macOS、iOS、iPadOS 共用 SwiftUI 工程（开发中）
 apps/harmony/                HarmonyOS ArkTS 工程（手机 / 平板 / 车机）
 apps/watch-wearable/         华为 WATCH 手表端（ArkTS / ArkUI）
 apps/watch-lite/             华为 GT / FIT 手表端（Lite Wearable）
@@ -135,7 +136,9 @@ qa/                          材质门禁与 UI 验收脚本、参考基线
 
 ## 构建与运行
 
-需要 Node.js 20+ 与 PowerShell 7。
+苹果端的云端准备、公开版检查、Mac 打包与 iPhone / iPad 编译见 [苹果端开发记录](docs/APPLE.md)。日常开发以 `dev` 为准。
+
+Windows 构建需要 Node.js 20+ 与 PowerShell 7。
 
 ```powershell
 npm --prefix apps/desktop ci
