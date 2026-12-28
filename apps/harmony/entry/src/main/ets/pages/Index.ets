@@ -7,7 +7,8 @@ import { avSession, AVCastPickerStyle } from '@kit.AVSessionKit';
 import { ShareService } from '../services/ShareService';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { picker, fileIo, fileUri } from '@kit.CoreFileKit';
-import { buffer } from '@kit.ArkTS';
+import { buffer, taskpool, util } from '@kit.ArkTS';
+import { prepareBackgroundImage } from '../services/BackgroundImage';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { uiMaterial, window, curves, LengthMetrics, display } from '@kit.ArkUI';
 import { hdsMaterial } from '@kit.UIDesignKit';
@@ -1722,6 +1723,8 @@ struct Index {
     this.savePlayback(true);
     this.grip.stop();
     this.disposed = true; this.playToken++; this.searchToken++;
+    this.stageBgRequest = '';
+    this.pageBgRequest = '';
     clearInterval(this.pollTimer);
     clearTimeout(this.chipAnchorTimer);
     clearTimeout(this.areaSettleTimer);
@@ -2912,10 +2915,13 @@ struct Index {
       }
     } catch (_) {}
   }
-  private async pickStageBgImage(): Promise<void> {
+  private stageBgRequest: string = '';
+  private pageBgRequest: string = '';
+  private async pickBackgroundImage(stage: boolean): Promise<void> {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
     if (!ctx) return;
-    let file: fileIo.File | null = null;
+    let tempPath: string = '';
+    const current = (): boolean => !this.disposed && (!tempPath || tempPath === (stage ? this.stageBgRequest : this.pageBgRequest));
     try {
       const docPicker = new picker.DocumentViewPicker(ctx);
       const opts = new picker.DocumentSelectOptions();
@@ -2923,32 +2929,37 @@ struct Index {
       opts.fileSuffixFilters = ['.jpg', '.jpeg', '.png', '.webp'];
       const uris = await docPicker.select(opts);
       if (!uris || !uris.length) return;
-      const uri = uris[0];
-      file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
-      const stat = fileIo.statSync(file.fd);
-      if (stat.size <= 0 || stat.size > 12 * 1024 * 1024) {
+      if (this.disposed) return;
+      const target: string = stage ? this.stageBgFilePath() : this.pageBgFilePath();
+      if (!target) return;
+      // 先写独立临时文件，避免旧任务覆盖后选的图片或撤销“恢复默认”。
+      tempPath = `${target}.${util.generateRandomUUID(true)}.tmp`;
+      if (stage) this.stageBgRequest = tempPath;
+      else this.pageBgRequest = tempPath;
+      const dataUrl: string = await taskpool.execute(prepareBackgroundImage, uris[0], tempPath) as string;
+      if (!current()) return;
+      if (!dataUrl) {
         this.notify('图片不能超过 12MB');
         return;
       }
-      const bytes = new ArrayBuffer(stat.size);
-      fileIo.readSync(file.fd, bytes);
-      const lower = uri.toLowerCase();
-      const mime = lower.endsWith('.png') ? 'image/png' : (lower.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
-      const dataUrl = `data:${mime};base64,${buffer.from(bytes).toString('base64')}`;
-      const target = this.stageBgFilePath();
-      if (target) {
-        const out = fileIo.openSync(target, fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
-        try { fileIo.writeSync(out.fd, dataUrl); } finally { fileIo.closeSync(out.fd); }
+      fileIo.renameSync(tempPath, target);
+      tempPath = '';
+      if (stage) {
+        this.stageBgImage = dataUrl;
+        this.syncHarmonyPcWallpaperState();
+        this.notify('已更新播放页自定义背景图');
+      } else {
+        this.pageBgImage = dataUrl;
+        this.notify('已更新非播放页自定义背景');
       }
-      this.stageBgImage = dataUrl;
-      this.notify('已更新播放页自定义背景图');
     } catch (_) {
-      this.notify('选择背景图失败');
+      if (current()) this.notify('选择背景图失败');
     } finally {
-      if (file) { try { fileIo.closeSync(file.fd); } catch (_) {} }
+      if (tempPath) { try { await fileIo.unlink(tempPath); } catch (_) {} }
     }
   }
   private clearStageBgImage(): void {
+    this.stageBgRequest = '';
     const path = this.stageBgFilePath();
     if (path) { try { if (fileIo.accessSync(path)) fileIo.unlinkSync(path); } catch (_) {} }
     this.stageBgImage = '';
@@ -2968,43 +2979,8 @@ struct Index {
       }
     } catch (_) {}
   }
-  private async pickPageBgImage(): Promise<void> {
-    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-    if (!ctx) return;
-    let file: fileIo.File | null = null;
-    try {
-      const docPicker = new picker.DocumentViewPicker(ctx);
-      const opts = new picker.DocumentSelectOptions();
-      opts.maxSelectNumber = 1;
-      opts.fileSuffixFilters = ['.jpg', '.jpeg', '.png', '.webp'];
-      const uris = await docPicker.select(opts);
-      if (!uris || !uris.length) return;
-      const uri = uris[0];
-      file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
-      const stat = fileIo.statSync(file.fd);
-      if (stat.size <= 0 || stat.size > 12 * 1024 * 1024) {
-        this.notify('图片不能超过 12MB');
-        return;
-      }
-      const bytes = new ArrayBuffer(stat.size);
-      fileIo.readSync(file.fd, bytes);
-      const lower = uri.toLowerCase();
-      const mime = lower.endsWith('.png') ? 'image/png' : (lower.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
-      const dataUrl = `data:${mime};base64,${buffer.from(bytes).toString('base64')}`;
-      const target = this.pageBgFilePath();
-      if (target) {
-        const out = fileIo.openSync(target, fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
-        try { fileIo.writeSync(out.fd, dataUrl); } finally { fileIo.closeSync(out.fd); }
-      }
-      this.pageBgImage = dataUrl;
-      this.notify('已更新非播放页自定义背景');
-    } catch (_) {
-      this.notify('选择背景图失败');
-    } finally {
-      if (file) { try { fileIo.closeSync(file.fd); } catch (_) {} }
-    }
-  }
   private clearPageBgImage(): void {
+    this.pageBgRequest = '';
     const path = this.pageBgFilePath();
     if (path) { try { if (fileIo.accessSync(path)) fileIo.unlinkSync(path); } catch (_) {} }
     this.pageBgImage = '';
@@ -10226,13 +10202,13 @@ struct Index {
         onStageBgMode: (value: string) => { this.stageBgMode = normalizeBgMode(value); this.save(); this.syncHarmonyPcWallpaperState(); },
         onStageBgBlur: (value: number) => { this.stageBgBlur = Math.max(0, Math.min(24, Math.round(value))); this.scheduleSave(); this.syncHarmonyPcWallpaperState(); },
         onStageBgScale: (value: number) => { this.stageBgScale = Math.max(1.0, Math.min(1.6, value)); this.scheduleSave(); this.syncHarmonyPcWallpaperState(); },
-        onPickStageBgImage: () => { this.pickStageBgImage().then(() => this.syncHarmonyPcWallpaperState()).catch(() => {}); },
+        onPickStageBgImage: () => { this.pickBackgroundImage(true).catch(() => {}); },
         onClearStageBgImage: () => { this.clearStageBgImage(); this.syncHarmonyPcWallpaperState(); },
         onPageBgOpacity: (value: number) => { this.pageBgOpacity = Math.max(0.1, Math.min(0.85, value)); this.scheduleSave(); },
         onPageBgMode: (value: string) => { this.pageBgMode = normalizeBgMode(value); this.save(); },
         onPageBgBlur: (value: number) => { this.pageBgBlur = Math.max(0, Math.min(24, Math.round(value))); this.scheduleSave(); },
         onPageBgScale: (value: number) => { this.pageBgScale = Math.max(1.0, Math.min(1.6, value)); this.scheduleSave(); },
-        onPickPageBgImage: () => { this.pickPageBgImage().catch(() => {}); },
+        onPickPageBgImage: () => { this.pickBackgroundImage(false).catch(() => {}); },
         onClearPageBgImage: () => { this.clearPageBgImage(); },
         onAppearance: (value: string) => { this.appearance = value; this.save(); this.syncHarmonyPcWallpaperState(); },
         onResume: (value: boolean) => { this.resumeOnStartup = value; this.save(); }, onStartup: (value: boolean) => { this.startupAnimation = value; this.save(); },
