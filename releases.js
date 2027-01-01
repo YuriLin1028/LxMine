@@ -40,7 +40,7 @@ export const platforms = Object.freeze({
   macos: {
     name: 'LxMine for Mac',
     requirements: 'macOS 14 或更高版本 · DMG',
-    note: '打开磁盘映像，将 LxMine 拖到“应用程序”文件夹。',
+    note: '未公证、仅供测试。打开磁盘映像，将 LxMine 拖到“应用程序”文件夹。',
     action: '下载 Mac 版',
     appleFile: 'macOS.dmg',
   },
@@ -129,6 +129,15 @@ export function selectAsset(release, platform, variant = 'setup') {
   const version = release.tag.replace(/^v/, '');
   const filename = `LxMine-${version}-${suffix}`.toLowerCase();
   return release.assets.find((asset) => asset.name.toLowerCase() === filename) ?? null;
+}
+
+// A release may ship in stages. Keep the version, links and hashes together.
+export function releaseForPlatform(snapshots, platform, variant = 'setup') {
+  const candidates = snapshots
+    .filter(item => !item.platform || item.platform === platform)
+    .map(item => item.release)
+    .sort((a, b) => b.tag.localeCompare(a.tag, 'en', { numeric: true }));
+  return candidates.find(item => selectAsset(item, platform, variant)) ?? candidates[0] ?? null;
 }
 
 export function makeDownloadUrl(asset, source) {

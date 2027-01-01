@@ -4,12 +4,14 @@ import {
   platforms,
   normalizeRelease,
   selectAsset,
+  releaseForPlatform,
   makeDownloadUrl,
   formatSize,
-} from './releases.js?apple=1';
+} from './releases.js?release=143';
 
 const el = (id) => document.getElementById(id);
 
+const releases = [];
 let currentRelease = null;
 const devicePlatform = detectPlatform(navigator);
 let currentPlatform = linkedPlatform() || devicePlatform;
@@ -45,6 +47,8 @@ function updateHeroCta(apple, pending) {
 }
 
 function renderDownloadConsole() {
+  currentRelease = releaseForPlatform(releases, currentPlatform, currentVariant);
+  applyReleaseHeader();
   const meta = platforms[currentPlatform] || platforms.windows;
   el('platform-name').textContent = meta.name;
   el('platform-req').textContent = meta.requirements;
@@ -120,7 +124,7 @@ function renderDownloadConsole() {
   }
 }
 
-async function loadRelease() {
+async function loadInvite() {
   try {
     const res = await fetch('./store-release.json', { cache: 'no-cache' });
     if (res.ok) {
@@ -131,27 +135,26 @@ async function loadRelease() {
       }
     }
   } catch (_) {}
+}
 
+async function loadSnapshot(url, platform) {
   try {
-    const res = await fetch('./release.json', { cache: 'no-cache' });
-    if (res.ok) {
-      currentRelease = normalizeRelease(await res.json());
-      applyReleaseHeader();
-      renderDownloadConsole();
-    }
+    const res = await fetch(url, url === releaseApi
+      ? { headers: { Accept: 'application/vnd.github+json' } }
+      : { cache: 'no-cache' });
+    if (!res.ok) return;
+    const raw = await res.json();
+    if (platform && raw.platform !== platform) return;
+    releases.push({ release: normalizeRelease(raw), platform });
+    renderDownloadConsole();
   } catch (_) {}
+}
 
-  try {
-    const res = await fetch(releaseApi, {
-      headers: { Accept: 'application/vnd.github+json' },
-    });
-    if (res.ok) {
-      const live = normalizeRelease(await res.json());
-      currentRelease = live;
-      applyReleaseHeader();
-      renderDownloadConsole();
-    }
-  } catch (_) {}
+function loadRelease() {
+  loadInvite();
+  loadSnapshot('./release.json');
+  loadSnapshot('./windows-release.json', 'windows');
+  loadSnapshot(releaseApi);
 }
 
 function applyReleaseHeader() {
