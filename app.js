@@ -1,30 +1,45 @@
 import {
   releaseApi,
+  detectPlatform,
   platforms,
   normalizeRelease,
   selectAsset,
   makeDownloadUrl,
   formatSize,
-} from './releases.js';
+} from './releases.js?apple=1';
 
 const el = (id) => document.getElementById(id);
 
 let currentRelease = null;
-let currentPlatform = detectPlatform();
+const devicePlatform = detectPlatform(navigator);
+let currentPlatform = linkedPlatform() || devicePlatform;
 let currentVariant = 'setup';
 let currentSource = 'gh-proxy';
 
-function detectPlatform() {
-  const ua = navigator.userAgent || '';
-  if (/HarmonyOS|OpenHarmony/i.test(ua)) return 'harmony';
-  if (/Android/i.test(ua)) return 'android';
-  return 'windows';
+function linkedPlatform() {
+  const key = location.hash.slice(1);
+  return Object.hasOwn(platforms, key) && platforms[key].appleFile ? key : null;
 }
 
-function updateHeroCta() {
+function updateHeroCta(apple, pending) {
   const label = el('hero-download-label');
-  if (!label) return;
-  if (currentPlatform === 'android') label.textContent = '下载 Android 版';
+  const appleTab = apple ? currentPlatform : platforms[devicePlatform].appleFile ? devicePlatform : 'ios';
+  const tag = currentRelease?.tag || el('release-tag').textContent;
+  const target = apple ? '#' + currentPlatform : '#download';
+  el('apple-nav').href = '#' + appleTab;
+  el('hero-download').href = target;
+  el('topbar-cta').href = target;
+  el('topbar-cta').textContent = pending ? '查看苹果端' : '获取 ' + tag;
+  el('hero-version').textContent = tag;
+  el('hero-edition').textContent = '当前公开版';
+  if (apple) {
+    const name = { macos: 'Mac', ios: 'iPhone', ipados: 'iPad' }[currentPlatform];
+    label.textContent = pending ? '查看 ' + name + ' 版说明' : '下载 ' + name + ' 版';
+    if (pending) {
+      el('hero-version').textContent = name;
+      el('hero-edition').textContent = el('apple-status').textContent;
+    }
+  } else if (currentPlatform === 'android') label.textContent = '下载 Android 版';
   else if (currentPlatform === 'harmony') label.textContent = '获取 HarmonyOS 版';
   else label.textContent = '下载 Windows 版';
 }
@@ -39,6 +54,7 @@ function renderDownloadConsole() {
     const active = btn.dataset.platform === currentPlatform;
     btn.classList.toggle('is-active', active);
     btn.setAttribute('aria-selected', String(active));
+    btn.tabIndex = active ? 0 : -1;
   });
 
   const variantsEl = el('windows-variants');
@@ -53,16 +69,39 @@ function renderDownloadConsole() {
     btn.setAttribute('aria-checked', String(active));
   });
 
-  if (!currentRelease) return;
-
-  const asset = selectAsset(currentRelease, currentPlatform, currentVariant);
+  const asset = currentRelease && selectAsset(currentRelease, currentPlatform, currentVariant);
+  const apple = Boolean(meta.appleFile);
+  const pending = apple && !asset;
+  const guide = meta.appleFile === 'iOS.ipa';
+  el('harmony-invite-card').hidden = apple;
+  el('apple-info').hidden = !apple;
+  el('release-facts').hidden = pending;
+  el('ipa-guide').hidden = !guide;
+  el('apple-status').hidden = !pending;
+  if (apple) {
+    el('apple-feature').textContent = guide ? '从 iPhone 换到 iPad' : '把歌词留在桌面';
+    el('apple-description').textContent = guide
+      ? '在同一局域网内配对设备，选择正在播放的设备，即可从上次的进度继续听。'
+      : '收起窗口后，从菜单栏控制播放。在桌面上查看滚动歌词，切换应用也能跟上进度。';
+    const firstVersion = !currentRelease || /^v1\.4\.[012]$/.test(currentRelease.tag);
+    el('apple-status').textContent = firstVersion ? '1.4.3 准备中' : '暂未开放下载';
+    if (pending && !guide) el('platform-note').textContent = 'Mac 安装包发布后，可在这里下载并核对 SHA-256 校验值。';
+  }
+  updateHeroCta(apple, pending);
   const btn = el('download-button');
   const btnLabel = el('download-button-label');
   const sizeEl = el('asset-size');
   const nameEl = el('asset-name');
   const digestEl = el('asset-digest');
 
+  const available = Boolean(asset);
+  el('mirror-group').hidden = !available;
+  el('checksum-box').hidden = !available;
+  el('release-page-link').removeAttribute('href');
+  btn.hidden = !available && (apple || !currentRelease);
+  sizeEl.hidden = !available;
   if (asset) {
+    el('release-page-link').href = currentRelease.url;
     btn.href = makeDownloadUrl(asset, currentSource);
     const actionLabel = currentPlatform === 'windows' && currentVariant === 'portable'
       ? '下载 Windows 便携版'
@@ -72,8 +111,9 @@ function renderDownloadConsole() {
     nameEl.textContent = asset.name;
     digestEl.textContent = asset.digest || '未提供校验值';
   } else {
-    btn.href = currentRelease.url;
-    btnLabel.textContent = '前往 GitHub Releases';
+    if (btn.hidden) btn.removeAttribute('href');
+    else btn.href = currentRelease.url;
+    btnLabel.textContent = btn.hidden ? '' : '前往 GitHub Releases';
     sizeEl.textContent = '—';
     nameEl.textContent = '—';
     digestEl.textContent = '—';
@@ -117,11 +157,8 @@ async function loadRelease() {
 function applyReleaseHeader() {
   if (!currentRelease) return;
   const tag = currentRelease.tag;
-  el('hero-version').textContent = tag;
-  el('topbar-cta').textContent = `获取 ${tag}`;
   el('release-tag').textContent = tag;
   el('release-date').textContent = String(currentRelease.publishedAt || '').slice(0, 10) || '—';
-  el('release-page-link').href = currentRelease.url;
 }
 
 function bindEvents() {
@@ -130,10 +167,29 @@ function bindEvents() {
   window.addEventListener('scroll', onScroll, { passive: true });
   onScroll();
 
-  document.querySelectorAll('.platform-tab').forEach((btn) => {
+  window.addEventListener('hashchange', () => {
+    const platform = linkedPlatform();
+    if (platform) {
+      currentPlatform = platform;
+      renderDownloadConsole();
+    }
+  });
+
+  const tabs = Array.from(document.querySelectorAll('.platform-tab'));
+  tabs.forEach((btn, index) => {
     btn.addEventListener('click', () => {
       currentPlatform = btn.dataset.platform;
+      const fragment = platforms[currentPlatform].appleFile ? '#' + currentPlatform : '#download';
+      history.replaceState(null, '', fragment);
       renderDownloadConsole();
+    });
+    btn.addEventListener('keydown', (event) => {
+      const offsets = { ArrowRight: 1, ArrowLeft: -1, ArrowUp: -3, ArrowDown: 3 };
+      if (!Object.hasOwn(offsets, event.key)) return;
+      event.preventDefault();
+      const next = tabs[(index + offsets[event.key] + tabs.length) % tabs.length];
+      next.focus();
+      next.click();
     });
   });
 
@@ -199,7 +255,6 @@ function bindEvents() {
   document.querySelectorAll('.reveal').forEach((node) => observer.observe(node));
 }
 
-updateHeroCta();
-bindEvents();
 renderDownloadConsole();
+bindEvents();
 loadRelease();

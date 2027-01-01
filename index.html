@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LxMine — 把音乐，还给纯粹</title>
-  <meta name="description" content="LxMine 是一款跨 Windows、Android 与 HarmonyOS 的开源音乐播放器，接入自定义 LX 音源，融合 MineRadio 实时 3D 声场与液态玻璃交互。">
+  <meta name="description" content="LxMine 是一款开源音乐播放器，提供 Windows、Android、HarmonyOS 下载和 macOS、iOS、iPadOS 版本信息与 IPA 自签安装说明。">
   <meta name="theme-color" content="#fbfbfd">
   <link rel="icon" type="image/png" href="./assets/icon.png">
-  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./styles.css?apple=1">
 </head>
 <body>
   <header class="topbar" id="topbar">
@@ -17,7 +17,8 @@
         <span class="brand-name">LxMine</span>
       </a>
       <nav class="nav" aria-label="主导航">
-        <a href="#showcase">三端体验</a>
+        <a href="#showcase">多端体验</a>
+        <a id="apple-nav" href="#ios">苹果端</a>
         <a href="#principles">设计原则</a>
         <a href="#download">下载</a>
         <a href="https://github.com/YuriLin1028/LxMine" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -34,13 +35,13 @@
           <span class="status-dot" aria-hidden="true"></span>
           <span id="hero-version">v1.4.1</span>
           <span class="sep">·</span>
-          <span>Windows · Android · HarmonyOS</span>
+          <span id="hero-edition">当前公开版</span>
         </div>
 
         <h1 class="hero-title reveal">把音乐，还给纯粹。</h1>
         <p class="hero-sub reveal">
           接入自定义 LX 音源，融合 MineRadio 实时 3D 声场与原生液态玻璃交互。<br class="br-desktop">
-          零广告、无内置源、三端同源开源，让每一次聆听都安静顺滑。
+          从电脑切换到手机或平板，接着上次的进度听。
         </p>
 
         <div class="hero-actions reveal">
@@ -71,8 +72,8 @@
       <div class="container">
         <div class="section-head reveal">
           <p class="kicker">CROSS-PLATFORM CRAFT</p>
-          <h2 class="section-title">一套设计语言，三端原生体验。</h2>
-          <p class="section-desc">不妥协于套壳网页，Windows、Android 与 HarmonyOS 各自贴合系统原生质感，同时共享同一套天蓝光感视觉与交互秩序。</p>
+          <h2 class="section-title">换个设备，接着听。</h2>
+          <p class="section-desc">Windows、Android 和 HarmonyOS 可以同步歌单与收藏。苹果端支持 Mac 桌面歌词、iPhone 播放卡片和 iPad 横屏曲库。</p>
         </div>
 
         <div class="bento">
@@ -177,10 +178,10 @@
             <p class="kicker">DOWNLOAD</p>
             <h2 class="section-title">获取 LxMine</h2>
             <p class="section-desc">
-              默认启用中国大陆高速镜像通道，无需额外网络工具即可满速下载；全部安装包均提供 SHA-256 指纹以供核验。
+              选择设备查看系统要求和安装方式。下载后，可在文件详情中核对 SHA-256 校验值。
             </p>
 
-            <dl class="release-facts">
+            <dl class="release-facts" id="release-facts">
               <div>
                 <dt>最新版本</dt>
                 <dd id="release-tag">v1.4.1</dd>
@@ -194,6 +195,11 @@
                 <dd>GPL-3.0-only</dd>
               </div>
             </dl>
+
+            <div class="apple-info" id="apple-info" hidden>
+              <h3 id="apple-feature"></h3>
+              <p id="apple-description"></p>
+            </div>
 
             <div class="invite-banner" id="harmony-invite-card">
               <div class="invite-copy">
@@ -212,23 +218,28 @@
               <button type="button" class="platform-tab is-active" role="tab" aria-selected="true" data-platform="windows">Windows</button>
               <button type="button" class="platform-tab" role="tab" aria-selected="false" data-platform="android">Android</button>
               <button type="button" class="platform-tab" role="tab" aria-selected="false" data-platform="harmony">HarmonyOS</button>
+              <button type="button" class="platform-tab" role="tab" aria-selected="false" id="macos" data-platform="macos">macOS</button>
+              <button type="button" class="platform-tab" role="tab" aria-selected="false" id="ios" data-platform="ios">iOS</button>
+              <button type="button" class="platform-tab" role="tab" aria-selected="false" id="ipados" data-platform="ipados">iPadOS</button>
             </div>
 
             <div class="console-body">
               <div class="console-head">
                 <div>
-                  <h3 id="platform-name">LxMine for Windows</h3>
-                  <p id="platform-req">Windows 10 / 11 · x64</p>
+                  <h3 id="platform-name" aria-live="polite">选择平台</h3>
+                  <p id="platform-req"></p>
                 </div>
-                <span class="file-size" id="asset-size">119.4 MB</span>
+                <span class="file-size" id="asset-size" hidden></span>
               </div>
 
-              <div class="variant-row" id="windows-variants" role="group" aria-label="Windows 安装包类型">
+              <p id="apple-status" role="status" hidden></p>
+
+              <div class="variant-row is-hidden" id="windows-variants" role="group" aria-label="Windows 安装包类型">
                 <button type="button" class="variant-chip is-active" data-variant="setup">安装版 Setup</button>
                 <button type="button" class="variant-chip" data-variant="portable">便携版 Portable</button>
               </div>
 
-              <div class="mirror-group">
+              <div class="mirror-group" id="mirror-group" hidden>
                 <span class="field-label">下载线路</span>
                 <div class="mirror-pills" role="radiogroup" aria-label="下载镜像线路">
                   <button type="button" class="mirror-pill is-active" data-source="gh-proxy" role="radio" aria-checked="true">
@@ -246,19 +257,19 @@
                 </div>
               </div>
 
-              <a class="btn btn-primary btn-full" id="download-button" href="https://gh-proxy.org/https://github.com/YuriLin1028/LxMine/releases/download/v1.4.1/LxMine-1.4.1-Setup.exe" rel="noopener noreferrer">
-                <span id="download-button-label">下载 Windows 安装版</span>
+              <a class="btn btn-primary btn-full" id="download-button" hidden rel="noopener noreferrer">
+                <span id="download-button-label">下载</span>
                 <span class="btn-arrow" aria-hidden="true">↓</span>
               </a>
 
-              <p class="platform-note" id="platform-note">安装包尚未进行商业代码签名，Windows 可能提示“未知发布者”，可放心继续运行。</p>
+              <p class="platform-note" id="platform-note"></p>
 
-              <details class="checksum-box">
+              <details class="checksum-box" id="checksum-box" hidden>
                 <summary>文件详情与 SHA-256 校验</summary>
                 <div class="checksum-content">
                   <div class="checksum-row">
                     <span>文件名</span>
-                    <code id="asset-name">LxMine-1.4.1-Setup.exe</code>
+                    <code id="asset-name">—</code>
                   </div>
                   <div class="checksum-row">
                     <span>SHA-256</span>
@@ -266,10 +277,22 @@
                   </div>
                   <div class="checksum-actions">
                     <button type="button" class="text-link" id="copy-digest">复制 SHA-256</button>
-                    <a class="text-link" id="release-page-link" href="https://github.com/YuriLin1028/LxMine/releases/tag/v1.4.1" target="_blank" rel="noopener noreferrer">前往 GitHub Release ↗</a>
+                    <a class="text-link" id="release-page-link" target="_blank" rel="noopener noreferrer">前往 GitHub Release ↗</a>
                   </div>
                 </div>
               </details>
+
+              <section class="ipa-guide" id="ipa-guide" aria-labelledby="ipa-heading" hidden>
+                <h4 id="ipa-heading">用 AltStore Classic 自签安装</h4>
+                <ol>
+                  <li>在电脑上按 <a href="https://faq.altstore.io/altstore-classic/how-to-install-altstore-macos" target="_blank" rel="noopener noreferrer">Mac 指南</a> 或 <a href="https://faq.altstore.io/altstore-classic/how-to-install-altstore-windows" target="_blank" rel="noopener noreferrer">Windows 指南</a> 安装并运行 AltServer。</li>
+                  <li>用 USB 连接 iPhone 或 iPad，解锁并信任自己的电脑。在 AltServer 中点“Install AltStore”，选择设备，用本人的 Apple 账户安装 AltStore Classic。</li>
+                  <li>在“设置 → 通用 → VPN 与设备管理”中信任自己的开发者账户。阅读安全提示后，在“隐私与安全性”里开启<a href="https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device" target="_blank" rel="noopener noreferrer">开发者模式</a>，重启后确认。</li>
+                  <li>将本页下载的 IPA 保存到“文件”。保持电脑上的 AltServer 运行，在设备上打开 AltStore Classic，进入 My Apps，点“+”选取 IPA 完成签名安装。</li>
+                </ol>
+                <p><strong>续签与更新</strong>　免费个人签名通常 7 天到期。到期前用 USB 连接电脑，或开启无线同步并接入同一 Wi-Fi。保持 AltServer 运行，在 My Apps 点 <a href="https://faq.altstore.io/altstore-classic/your-altstore" target="_blank" rel="noopener noreferrer">Refresh All</a>。更新版本时先备份，再用同一账户导入新版 IPA。</p>
+                <p>移除扩展或缺少共享应用组权限时，桌面卡片和实时活动可能受限。本站无需登录，请勿向本站提交 Apple 账户、密码或验证码。</p>
+              </section>
             </div>
           </div>
         </div>
@@ -292,6 +315,6 @@
     </div>
   </footer>
 
-  <script type="module" src="./app.js"></script>
+  <script type="module" src="./app.js?apple=1"></script>
 </body>
 </html>

@@ -931,3 +931,64 @@ button {
     align-items: flex-start;
   }
 }
+
+/* The desktop and mobile rows stay aligned, including on small phones. */
+#download [hidden] { display: none; }
+#download { scroll-margin-top: 64px; }
+.download-layout > * { min-width: 0; }
+.platform-tab {
+  min-height: 44px;
+  padding-inline: 4px;
+  scroll-margin-top: 150px;
+}
+.platform-tab:focus-visible,
+.ipa-guide a:focus-visible {
+  outline: 2px solid #036a9d;
+  outline-offset: 2px;
+}
+.platform-tab:hover { color: #036a9d; }
+.apple-info { margin-top: 34px; }
+.apple-info h3, .ipa-guide h4 {
+  font-size: 18px;
+  font-weight: 650;
+  line-height: 1.4;
+  margin: 0 0 8px;
+}
+.apple-info p, .ipa-guide {
+  color: var(--ink-secondary);
+  font-size: 15px;
+  line-height: 1.75;
+}
+.apple-info p { margin: 0; max-width: 27em; }
+#apple-status {
+  color: #036a9d;
+  font-size: 16px;
+  font-weight: 620;
+  margin: 0;
+}
+#platform-req, .platform-note {
+  color: var(--ink-secondary);
+  font-size: 14px;
+}
+.ipa-guide { margin-top: 26px; }
+.ipa-guide h4, .ipa-guide strong { color: var(--ink); }
+.ipa-guide ol { margin: 14px 0 20px; padding-inline-start: 1.5em; }
+.ipa-guide li + li { margin-top: 10px; }
+.ipa-guide p { margin: 12px 0 0; }
+.ipa-guide a {
+  white-space: nowrap;
+  color: #036a9d;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+@media (max-width: 680px) {
+  .download-console { padding: 18px; }
+  .apple-info { margin-top: 22px; }
+  .platform-tabs { grid-template-columns: 1fr 1fr 1.2fr; }
+  .platform-tab { font-size: clamp(12px, 3.6vw, 14px); padding-inline: 0; }
+  .console-head { flex-wrap: wrap; gap: 4px 10px; }
+  .hero-title { font-size: clamp(1.9rem, 10.5vw, 2.65rem); }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+}

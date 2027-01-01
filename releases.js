@@ -6,6 +6,18 @@ export const downloadSources = Object.freeze({
   github: '',
 });
 
+export function detectPlatform({ userAgent = '', platform = '', maxTouchPoints = 0 }) {
+  if (/HarmonyOS|OpenHarmony/i.test(userAgent)) return 'harmony';
+  if (/Android/i.test(userAgent)) return 'android';
+  if (/iPhone|iPod/i.test(userAgent)) return 'ios';
+  if (/iPad/i.test(userAgent)) return 'ipados';
+  // iPad Safari can request the desktop site with a Macintosh user agent.
+  if (/Macintosh/i.test(userAgent) || /^Mac/i.test(platform)) {
+    return maxTouchPoints > 1 ? 'ipados' : 'macos';
+  }
+  return 'windows';
+}
+
 export const platforms = Object.freeze({
   windows: {
     name: 'LxMine for Windows',
@@ -24,6 +36,27 @@ export const platforms = Object.freeze({
     requirements: '手机 / 平板 / 车机 · HiCar HAP',
     note: '此 HAP 为未签名车机兼容包，需先自行签名安装；手机与平板用户推荐直接使用上方华为应用市场邀请测试。',
     action: '下载未签名 HAP',
+  },
+  macos: {
+    name: 'LxMine for Mac',
+    requirements: 'macOS 14 或更高版本 · DMG',
+    note: '打开磁盘映像，将 LxMine 拖到“应用程序”文件夹。',
+    action: '下载 Mac 版',
+    appleFile: 'macOS.dmg',
+  },
+  ios: {
+    name: 'LxMine for iPhone',
+    requirements: 'iOS 17 或更高版本 · 通用 IPA',
+    note: 'iPhone 与 iPad 共用一个 IPA 文件，每台设备都需要单独签名安装。',
+    action: '下载通用 IPA',
+    appleFile: 'iOS.ipa',
+  },
+  ipados: {
+    name: 'LxMine for iPad',
+    requirements: 'iPadOS 17 或更高版本 · 通用 IPA',
+    note: 'iPhone 与 iPad 共用一个 IPA 文件，每台设备都需要单独签名安装。',
+    action: '下载通用 IPA',
+    appleFile: 'iOS.ipa',
   },
 });
 
@@ -68,10 +101,24 @@ export function normalizeRelease(data) {
     browser_download_url: asset.browser_download_url,
     digest: /^sha256:[a-f\d]{64}$/i.test(asset.digest || '') ? asset.digest.slice(7).toLowerCase() : null,
   }));
-  return { tag: baseTag, url: releaseUrl.href, publishedAt: data.published_at, assets };
+  return { tag: baseTag, sourceTag: data.tag_name, url: releaseUrl.href, publishedAt: data.published_at, assets };
 }
 
 export function selectAsset(release, platform, variant = 'setup') {
+  const appleFile = platforms[platform]?.appleFile;
+  if (appleFile) {
+    // Existing clients accept revision aliases. Public Apple downloads require a single
+    // exact stable release asset, its own SHA-256 and a matching canonical URL.
+    const tag = release.sourceTag;
+    if (!/^v?\d+\.\d+\.\d+$/.test(tag) || release.tag !== 'v' + tag.replace(/^v/, '')) return null;
+    const base = 'https://github.com/YuriLin1028/LxMine/releases';
+    if (release.url !== `${base}/tag/${tag}`) return null;
+    const name = `LxMine-${release.tag.slice(1)}-${appleFile}`;
+    const matches = release.assets.filter(asset => asset.name === name);
+    const file = matches[0];
+    return matches.length === 1 && /^[a-f\d]{64}$/.test(file.digest)
+      && file.browser_download_url === `${base}/download/${tag}/${name}` ? file : null;
+  }
   const suffixes = {
     windows: variant === 'portable' ? 'Portable.exe' : 'Setup.exe',
     android: 'Android.apk',
