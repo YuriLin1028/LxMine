@@ -22,7 +22,7 @@ export const platforms = Object.freeze({
   windows: {
     name: 'LxMine for Windows',
     requirements: 'Windows 10 / 11 · x64',
-    note: '安装包尚未进行商业代码签名，Windows 可能显示“未知发布者”。',
+    note: '安装版和便携版均未进行代码签名，Windows 可能显示“未知发布者”。',
     action: '下载 Windows 安装版',
   },
   android: {
@@ -34,13 +34,13 @@ export const platforms = Object.freeze({
   harmony: {
     name: 'LxMine for HarmonyOS',
     requirements: '手机 / 平板 / 车机 · HiCar HAP',
-    note: '此 HAP 为未签名车机兼容包，需先自行签名安装；手机与平板用户推荐直接使用上方华为应用市场邀请测试。',
+    note: '此 HiCar 兼容包需自行签名，可能与咪咕音乐的包名冲突。手机和平板推荐使用上方华为应用市场邀请测试。',
     action: '下载未签名 HAP',
   },
   macos: {
     name: 'LxMine for Mac',
     requirements: 'macOS 14 或更高版本 · DMG',
-    note: '未公证、仅供测试。打开磁盘映像，将 LxMine 拖到“应用程序”文件夹。',
+    note: '未公证、仅供测试。支持 Apple 芯片和 Intel。打开磁盘映像，将 LxMine 拖到“应用程序”文件夹。',
     action: '下载 Mac 版',
     appleFile: 'macOS.dmg',
   },

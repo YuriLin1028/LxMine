@@ -7,7 +7,7 @@ import {
   releaseForPlatform,
   makeDownloadUrl,
   formatSize,
-} from './releases.js?release=143b';
+} from './releases.js?release=143c';
 
 const el = (id) => document.getElementById(id);
 

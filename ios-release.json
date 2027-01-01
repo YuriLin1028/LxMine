@@ -1,0 +1,22 @@
+{
+  "platform": "ios",
+  "tag_name": "v1.4.3",
+  "html_url": "https://github.com/YuriLin1028/LxMine/releases/tag/v1.4.3",
+  "published_at": "2027-01-01T09:39:34Z",
+  "body": "> **【连载·第02话《城尾的敲门声》】**\r\n> 总控室删了日志，我把那 11 厘米刻在扳手上。\r\n> 夜班，我爬到 04 号城最后一根横梁底下，想看看是哪组磁靴在拖后腿。图纸上该挂尾灯的地方，竟藏着一台绞盘。一根挂满白霜的钢缆从城底伸出去，一直伸进永夜。\r\n> 零点，绞盘咔哒转了一格。我拿扳手一比，正好放出去 11 厘米。\r\n> 钢缆还在颤。我把耳朵贴了上去。\r\n> 三短，两长，又三短。\r\n> 怕吵醒我妈，我爸下夜班总这么敲门。他跟着 07 号城失联那年，我才九岁。\r\n> 我抡起扳手，照老规矩回了两下。\r\n> 腰间那台只会报气温的检修电台忽然响了。\r\n> “儿子，先别让他们割断。我们这边还有人。”\r\n> （未完待续）\r\n\r\n## LxMine 1.4.3\r\n\r\n- 在「曲库 → 网盘音乐」里打开 HTTPS WebDAV 或已挂载的音乐文件夹。\r\n- 在「设置 → 同步与备份」里连接自己的云同步服务，或选择歌单与收藏、设置、音源脚本进行本地备份和恢复。云同步默认未连接。\r\n- 接续播放时可选择在线设备。收到手动同步请求后，可选择合并或覆盖。覆盖前建议先做备份。\r\n- 随心听转盘支持拖动进度。Android 和鸿蒙桌面卡片跟随歌曲切换封面，点播控键直接控制播放，点歌名或留白进入应用。\r\n\r\n## 选择安装包\r\n\r\n- **Android** 下载安装 `Android.apk`。\r\n- **鸿蒙手机、平板和电脑** 可通过[华为邀请测试](https://appgallery.huawei.com/apptest/3kIyWVXaPlA)加入。\r\n- **鸿蒙 HiCar** 的 `HiCar-unsigned.hap` 需要自行签名。与咪咕音乐使用相同包名，两者可能无法共存。\r\n- **Windows 10 / 11 x64** 选择 `Setup.exe` 安装版或 `Portable.exe` 便携版。安装包未进行商业代码签名，系统可能提示未知发布者。\r\n- **Mac** 的 `macOS.dmg` 支持 macOS 14 及以上版本，兼容 Apple 芯片和 Intel。**未公证、仅供测试**。\r\n- **iPhone 与 iPad** 共用 `iOS.ipa`，需 iOS 或 iPadOS 17 及以上版本。下载后请按[自签安装说明](https://lxmine.cn/#ios)为自己的设备重新签名。自签权限可能影响桌面卡片和实时活动。\r\n\r\n可下载 `SHA256SUMS.txt` 核对文件完整性。\r\n\r\n登录 QQ 音乐或网易云音乐后，听歌时长默认同步至歌曲所属平台，可在音乐平台账号设置中关闭。请仅向可信设备发送备份和音源脚本。\r\n\r\n[各平台下载及安装说明](https://lxmine.cn/) · [移动版隐私政策](https://lxmine.cn/privacy.html)",
+  "draft": false,
+  "prerelease": false,
+  "assets": [
+    {
+      "name": "LxMine-1.4.3-iOS.ipa",
+      "size": 17067519,
+      "browser_download_url": "https://github.com/YuriLin1028/LxMine/releases/download/v1.4.3/LxMine-1.4.3-iOS.ipa",
+      "digest": "sha256:d5ee6f0c646e3ff8518c12cb3557004f3e2dd5f1fbe61b11e607b1e1d1ff9723",
+      "updated_at": "2027-01-01T09:43:33Z"
+    }
+  ],
+  "bundleID": "com.lxmine.player.ios",
+  "version": "1.4.3",
+  "build": 1403000,
+  "revision": 0
+}
