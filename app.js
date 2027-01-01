@@ -7,7 +7,7 @@ import {
   releaseForPlatform,
   makeDownloadUrl,
   formatSize,
-} from './releases.js?release=143';
+} from './releases.js?release=143b';
 
 const el = (id) => document.getElementById(id);
 
@@ -145,7 +145,7 @@ async function loadSnapshot(url, platform) {
     if (!res.ok) return;
     const raw = await res.json();
     if (platform && raw.platform !== platform) return;
-    releases.push({ release: normalizeRelease(raw), platform });
+    releases.push({ release: normalizeRelease(raw), platform, live: url === releaseApi });
     renderDownloadConsole();
   } catch (_) {}
 }

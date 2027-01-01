@@ -98,6 +98,7 @@ export function normalizeRelease(data) {
   }).map((asset) => ({
     name: asset.name,
     size: asset.size,
+    updatedAt: Date.parse(asset.updated_at) || 0,
     browser_download_url: asset.browser_download_url,
     digest: /^sha256:[a-f\d]{64}$/i.test(asset.digest || '') ? asset.digest.slice(7).toLowerCase() : null,
   }));
@@ -135,9 +136,11 @@ export function selectAsset(release, platform, variant = 'setup') {
 export function releaseForPlatform(snapshots, platform, variant = 'setup') {
   const candidates = snapshots
     .filter(item => !item.platform || item.platform === platform)
-    .map(item => item.release)
-    .sort((a, b) => b.tag.localeCompare(a.tag, 'en', { numeric: true }));
-  return candidates.find(item => selectAsset(item, platform, variant)) ?? candidates[0] ?? null;
+    .map(({ release, live }) => ({ release, live, asset: selectAsset(release, platform, variant) }))
+    .sort((a, b) => b.release.tag.localeCompare(a.release.tag, 'en', { numeric: true })
+      || (b.asset?.updatedAt || 0) - (a.asset?.updatedAt || 0)
+      || Number(Boolean(a.live)) - Number(Boolean(b.live)));
+  return (candidates.find(item => item.asset) ?? candidates[0])?.release ?? null;
 }
 
 export function makeDownloadUrl(asset, source) {
